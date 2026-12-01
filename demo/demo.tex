@@ -1,0 +1,60 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,booktabs}
+
+\title{Where the Page Breaks}
+\author{A live Ferritex demonstration}
+\date{1 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+TeX does not lay out a page line by line. It collects boxes, glue and penalties on a vertical list and decides where to break only when it has seen enough material to judge the cost. This note describes that process. One gap in it is a vertical space whose length is set by the slider; everything below the gap moves when you change it.
+\end{abstract}
+
+\section{Boxes, glue and penalties}
+Every line of a paragraph becomes a box with a width, a height and a depth. Between consecutive lines TeX inserts interline glue, so that baselines sit one baseline skip apart whenever the boxes allow it. Headings, displayed equations and explicit commands such as \verb|\vspace| add further glue, and penalties mark places where a break is encouraged or forbidden.
+
+Glue is not a fixed distance. Each glue item has a natural length together with a stretchability and a shrinkability, so the space between two paragraphs can grow a little on a page that is slightly too short and give a little on a page that is slightly too long.\footnote{Both plain TeX and LaTeX set the paragraph skip to 0pt plus 1pt, so even an ordinary paragraph break can stretch.} When the glue on a page has to stretch by a total of $t$ and the available stretchability is $s$, TeX rates the result with its badness,
+\begin{equation}
+b \approx 100\,(t/s)^{3},
+\end{equation}
+which is zero for a perfect fit and grows quickly as the glue is pulled further than it was designed to go. Badness is capped at 10000, a value TeX treats as infinitely bad.
+
+\section{Named vertical skips}
+Plain TeX and LaTeX provide three standard amounts of vertical space. Their stretch and shrink are a third of the natural length, so a page that uses them freely still has room to adjust.
+
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Skip} & \textbf{Natural} & \textbf{Stretch} & \textbf{Shrink} \\
+\midrule
+small & 3pt & 1pt & 1pt \\
+medium & 6pt & 2pt & 2pt \\
+big & 12pt & 4pt & 4pt \\
+\bottomrule
+\end{tabular}
+
+A \verb|\vspace| with a plain length is different: unless you add \emph{plus} or \emph{minus}, the space it inserts neither stretches nor shrinks. Rigid glue like this is exactly what makes a page hard to balance, because all of the adjustment has to come from somewhere else.
+
+\section{The adjustable gap}
+The paragraph you are reading ends just above a \verb|\vspace| whose length comes from the slider. Ferritex keeps a checkpoint of its state at every page boundary. When the source changes, it finds the first byte that differs, restores the last checkpoint before that byte and typesets only from there. Pages before the one that holds the gap are taken over unchanged; that page and the ones after it are rebuilt.
+
+\vspace{12.0mm}
+
+This paragraph begins after the gap. As the gap grows, this paragraph and everything below it move down the page and lines spill onto the next page. Once the gap reaches the bottom of the page, the page breaks at the gap and the gap itself is thrown away, as the next section explains. Negative values pull the text upwards until it overlaps the paragraph above, which TeX allows without complaint.
+
+\section{Choosing a break}
+The page builder moves material from the list of contributions to the current page one item at a time. At each legal breakpoint, usually a glue item that follows a box, or a penalty, it works out how bad the page would be if it were broken there and adds the penalty at that point. It remembers the cheapest break seen so far and stops when the page is overfull or a forced break arrives. The page is then cut at the best breakpoint, and the material after it goes back to the contributions.
+
+Glue that falls at a page break disappears, together with any further glue and penalties at the top of the next page. This is why a vertical space placed near the end of a page can seem to vanish: if the page breaks at the gap, the gap is discarded. The starred form \verb|\vspace*| puts an invisible item in front of the glue so that it survives a break.
+
+Widows and orphans are handled in the same framework. Plain TeX and LaTeX both set the widow and club penalties to 150, which makes it slightly more expensive to break a page where the last or the first line of a paragraph would stand alone. The penalties discourage such breaks; they do not forbid them.
+
+\section{Filling the page}
+When the page is cut, the material above the break is packed into a box as tall as the text block and handed to the output routine. If that material is shorter than the page and its glue cannot stretch far enough, the page is underfull. With flush bottoms, as in two-sided books, LaTeX accepts that and reports it; with ragged bottoms it adds a little stretchable glue below the text, so a short page simply ends early.
+
+Footnotes, floats and two-column layouts all pass through the same mechanism. A footnote is an insertion: it travels with the line that refers to it and claims space at the bottom of the page, and the page builder subtracts that space from the room available for text. A float waits in a queue until a page has room for it, which is why a figure can drift a page or two away from the paragraph that mentions it.
+
+Because the builder commits to a break only once the page is overfull or a break is forced, changing the height of anything on a page can move every break that follows it. That is the effect the slider shows: one rigid gap, and every later page has to be cut again.
+
+\end{document}

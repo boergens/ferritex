@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# TeX run leftovers
+*.log
+*.aux
+
+# Generated files (rebuild them; see README.md)
+/web/ferritex_wasm.wasm
+/web/texlive-core.ftxbundle
+/demo/site/
+/examples/*.pdf
+/examples/*.rtexfmt
+/examples/*.synctex
+/.wrangler/
+/demo/.wrangler/

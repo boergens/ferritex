@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install TeX Live (fonts, plain.tex, latex.ltx, hyphenation patterns)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends texlive-base texlive-latex-base texlive-latex-recommended texlive-fonts-recommended
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --release --workspace
+      - name: Build WebAssembly
+        run: cargo build --release -p ferritex-wasm --target wasm32-unknown-unknown

@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Ferritex Pure-WASM Live Studio (&lt;15ms CoW TeX + SyncTeX + OPFS)</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-alt: #1e293b;
+    --border: #334155;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.22);
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    background: #070d19;
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .badge {
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(74, 222, 128, 0.14);
+    color: var(--ok);
+    font-family: ui-monospace, monospace;
+    font-weight: 600;
+  }
+  .mode-pill {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    font-family: ui-monospace, monospace;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+    flex-wrap: wrap;
+  }
+  select, button, .btn {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  button:hover, .btn:hover { border-color: var(--accent); }
+  .btn-primary {
+    background: var(--accent);
+    color: #08101d;
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .slider-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--panel-alt);
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+  }
+  input[type=range] { accent-color: var(--accent); width: 130px; cursor: pointer; }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 47% 53%;
+    overflow: hidden;
+  }
+  .editor-pane {
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    background: #0d1526;
+    overflow: hidden;
+  }
+  .editor-wrap {
+    flex: 1;
+    position: relative;
+    display: flex;
+    overflow: hidden;
+  }
+  #gutter {
+    width: 46px;
+    padding: 14px 8px 14px 4px;
+    text-align: right;
+    background: #090f1d;
+    color: #475569;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12.5px;
+    line-height: 20px;
+    user-select: none;
+    overflow: hidden;
+    border-right: 1px solid #1e293b;
+    white-space: pre;
+  }
+  .editor-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+  }
+  #line-highlight {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 20px;
+    background: rgba(56, 189, 248, 0.16);
+    border-left: 3px solid var(--accent);
+    pointer-events: none;
+    display: none;
+    transition: top 0.08s ease-out;
+  }
+  #editor {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    color: #e2e8f0;
+    border: none;
+    padding: 14px 14px;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12.5px;
+    line-height: 20px;
+    resize: none;
+    outline: none;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+  }
+  #diag-bar {
+    padding: 5px 12px;
+    font-size: 11.5px;
+    font-family: ui-monospace, monospace;
+    background: #090f1d;
+    border-top: 1px solid #1e293b;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  .diag-warn { color: var(--warn); cursor: pointer; }
+  #viewer {
+    overflow-y: auto;
+    padding: 22px;
+    background: #1b2538;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+  }
+  .page-card {
+    width: min(100%, 740px);
+    background: #ffffff;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+    border-radius: 3px;
+    position: relative;
+    transition: outline 0.16s;
+  }
+  .page-card.dirty-flash { outline: 2px solid var(--accent); }
+  .ftx-page-svg { width: 100%; height: auto; display: block; cursor: crosshair; }
+  .synctex-box {
+    position: absolute;
+    background: var(--accent-soft);
+    border: 1.5px solid #0284c7;
+    border-radius: 2px;
+    pointer-events: none;
+    display: none;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+  }
+  footer {
+    padding: 6px 16px;
+    background: #070d19;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: ui-monospace, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  footer strong { color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Ferritex Studio</span>
+    <span class="mode-pill" id="engine-pill">Booting WASM...</span>
+    <span class="badge" id="lat-badge">Initializing</span>
+  </div>
+  <div class="controls">
+    <label>
+      Paper:
+      <select id="template-select" title="Switch sample arXiv paper">
+        <option value="init">Current Workspace Paper</option>
+        <option value="quantum">arXiv Quantum Algorithms (2-col)</option>
+        <option value="ml">arXiv ML Attention + Figures (2-col)</option>
+        <option value="math">arXiv Pure Mathematics</option>
+        <option value="benchmark">16-Section \vspace Benchmark</option>
+      </select>
+    </label>
+    <label>
+      Runtime:
+      <select id="runtime-select" title="Choose Pure-WASM WebWorker or Native HTTP Engine">
+        <option value="wasm">Pure-WASM WebWorker + OPFS</option>
+        <option value="http">Native Rust HTTP</option>
+      </select>
+    </label>
+    <div class="slider-wrap">
+      <span><code>\vspace</code>:</span>
+      <input type="range" id="vspace-slider" min="-15" max="35" step="0.5" value="2"/>
+      <code id="vspace-val" style="min-width:48px;color:#38bdf8">2.0mm</code>
+    </div>
+    <button id="sync-fwd-btn" title="Forward SyncTeX from cursor line to PDF/SVG (or Alt+Click in editor)">Sync &rarr;</button>
+    <button id="export-synctex-btn" title="Download standard .synctex file">.synctex</button>
+    <button id="export-pdf-btn" class="btn-primary" title="Generate archival PDF 1.7">Export PDF</button>
+  </div>
+</header>
+<main>
+  <div class="editor-pane">
+    <div class="editor-wrap">
+      <div id="gutter">1</div>
+      <div class="editor-stage">
+        <div id="line-highlight"></div>
+        <textarea id="editor" spellcheck="false"></textarea>
+      </div>
+    </div>
+    <div id="diag-bar">
+      <span id="diag-msg">SyncTeX ready: Alt+Click in editor &rarr; highlight page | Click page &rarr; jump to TeX line</span>
+      <span id="cursor-pos">Ln 1, Col 1</span>
+    </div>
+  </div>
+  <div id="viewer"></div>
+</main>
+<footer>
+  <div id="telemetry-left">Waiting for first compilation...</div>
+  <div id="telemetry-right">OPFS Asset Cache: initializing</div>
+</footer>
+
+<script>
+const editor = document.getElementById('editor');
+const gutter = document.getElementById('gutter');
+const lineHighlight = document.getElementById('line-highlight');
+const viewer = document.getElementById('viewer');
+const slider = document.getElementById('vspace-slider');
+const vspaceVal = document.getElementById('vspace-val');
+const badge = document.getElementById('lat-badge');
+const enginePill = document.getElementById('engine-pill');
+const templateSelect = document.getElementById('template-select');
+const runtimeSelect = document.getElementById('runtime-select');
+const diagMsg = document.getElementById('diag-msg');
+const cursorPos = document.getElementById('cursor-pos');
+const telemetryLeft = document.getElementById('telemetry-left');
+const telemetryRight = document.getElementById('telemetry-right');
+
+const LINE_HEIGHT_PX = 20;
+const PAD_TOP_PX = 14;
+
+let pageCards = [];
+let worker = null;
+let wasmReady = false;
+let runtimeMode = 'wasm';
+let inflight = false;
+let queuedCompile = null;
+let compileSeq = 0;
+let activeHighlightLine = 0;
+let currentFilename = 'manuscript.tex';
+
+function updateGutter() {
+  const count = editor.value.split('\n').length;
+  let nums = '';
+  for (let i = 1; i <= count; i++) {
+    nums += i + (i < count ? '\n' : '');
+  }
+  gutter.textContent = nums;
+}
+
+function syncEditorScroll() {
+  gutter.scrollTop = editor.scrollTop;
+  if (activeHighlightLine > 0) {
+    const topPx = PAD_TOP_PX + (activeHighlightLine - 1) * LINE_HEIGHT_PX - editor.scrollTop;
+    lineHighlight.style.top = `${topPx}px`;
+    lineHighlight.style.display = 'block';
+  }
+}
+
+function highlightEditorLine(lineNo, scrollIntoView) {
+  const lines = editor.value.split('\n');
+  const clamped = Math.max(1, Math.min(lineNo, lines.length));
+  activeHighlightLine = clamped;
+  let offset = 0;
+  for (let i = 0; i < clamped - 1; i++) offset += lines[i].length + 1;
+  if (scrollIntoView) {
+    const targetScroll = Math.max(0, (clamped - 6) * LINE_HEIGHT_PX);
+    editor.scrollTop = targetScroll;
+    editor.focus();
+    editor.setSelectionRange(offset, offset + (lines[clamped - 1] || '').length);
+  }
+  syncEditorScroll();
+  updateCursorStatus();
+}
+
+function getCursorLine() {
+  const pos = editor.selectionStart || 0;
+  let line = 1;
+  let col = 1;
+  for (let i = 0; i < pos && i < editor.value.length; i++) {
+    if (editor.value.charCodeAt(i) === 10) {
+      line++;
+      col = 1;
+    } else {
+      col++;
+    }
+  }
+  return { line, col };
+}
+
+function updateCursorStatus() {
+  const { line, col } = getCursorLine();
+  cursorPos.textContent = `Ln ${line}, Col ${col}`;
+}
+
+function showPageSyncRect(rect) {
+  for (const card of pageCards) {
+    const box = card.querySelector('.synctex-box');
+    if (box) box.style.display = 'none';
+  }
+  if (!rect || !rect.found) return;
+  const card = pageCards[rect.page_index];
+  if (!card) return;
+  const svg = card.querySelector('svg');
+  const box = card.querySelector('.synctex-box');
+  if (!svg || !box) return;
+  const vb = svg.viewBox && svg.viewBox.baseVal ? svg.viewBox.baseVal : { width: 612, height: 792 };
+  const pw = vb.width || 612;
+  const ph = vb.height || 792;
+  const padBp = 2.5;
+  box.style.left = `${Math.max(0, (rect.x_bp - padBp) / pw * 100)}%`;
+  box.style.top = `${Math.max(0, (rect.y_bp - padBp) / ph * 100)}%`;
+  box.style.width = `${Math.min(100, (rect.width_bp + padBp * 2) / pw * 100)}%`;
+  box.style.height = `${Math.min(100, (rect.height_bp + padBp * 2) / ph * 100)}%`;
+  box.style.display = 'block';
+  box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function applyDelta(payload, engineMs, wallMs, opfsInfo) {
+  const st = payload.stats;
+  while (pageCards.length > st.total_pages) {
+    pageCards.pop().remove();
+  }
+  while (pageCards.length < st.total_pages) {
+    const card = document.createElement('div');
+    card.className = 'page-card';
+    card.dataset.pageIndex = String(pageCards.length);
+    const svgWrap = document.createElement('div');
+    svgWrap.className = 'svg-holder';
+    const syncOverlay = document.createElement('div');
+    syncOverlay.className = 'synctex-box';
+    card.appendChild(svgWrap);
+    card.appendChild(syncOverlay);
+    viewer.appendChild(card);
+    pageCards.push(card);
+  }
+  for (const dp of payload.dirty_pages) {
+    const card = pageCards[dp.index];
+    if (card) {
+      card.querySelector('.svg-holder').innerHTML = dp.svg;
+      card.classList.add('dirty-flash');
+      setTimeout(() => card.classList.remove('dirty-flash'), 160);
+    }
+  }
+
+  const label = runtimeMode === 'wasm' ? 'WASM Worker' : 'Native Engine';
+  badge.textContent = `${engineMs.toFixed(2)} ms ${label} (${wallMs.toFixed(1)} ms E2E)`;
+
+  telemetryLeft.innerHTML =
+    `Resume: <strong>P${st.resumed_from_page}</strong> &middot; ` +
+    `Recompiled: <strong>${st.pages_recompiled}/${st.total_pages}</strong> &middot; ` +
+    `Cutoff: <strong>${st.cutoff_triggered ? st.pages_reused + 'p reused' : 'end'}</strong> &middot; ` +
+    `Box Memo: <strong>${st.memo_reused || 0}</strong> &middot; ` +
+    `CoW Shared: <strong>${st.cow_shared}/${st.cow_total}</strong>`;
+
+  if (opfsInfo) {
+    telemetryRight.innerHTML =
+      `Storage: <strong>${opfsInfo.available ? 'OPFS' : 'Memory'}</strong> &middot; ` +
+      `Cache Hits: <strong>${opfsInfo.hits}</strong> &middot; ` +
+      `HTTP Fetches: <strong>${opfsInfo.httpFetches}</strong> &middot; ` +
+      `TFMs: <strong>${opfsInfo.loadedTfms}</strong> &middot; ` +
+      `Liang: <strong>${opfsInfo.hyphenPatterns}</strong>`;
+  }
+
+  if (payload.diagnostics && payload.diagnostics.length > 0) {
+    const d0 = payload.diagnostics[0];
+    diagMsg.innerHTML = `<span class="diag-warn" data-diag-line="${d0.line}">Line ${d0.line}: ${d0.msg} (${payload.diagnostics.length} diagnostic${payload.diagnostics.length > 1 ? 's' : ''})</span>`;
+  } else {
+    diagMsg.textContent = '0 errors · SyncTeX active (Alt+Click editor -> page | Click page -> editor)';
+  }
+}
+
+function downloadBlob(buffer, mime, filename) {
+  const blob = new Blob([buffer], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+let pendingWallStart = 0;
+
+function initWorker() {
+  try {
+    worker = new Worker('/worker.js');
+  } catch (_) {
+    runtimeMode = 'http';
+    runtimeSelect.value = 'http';
+    enginePill.textContent = 'Native HTTP Mode';
+    return;
+  }
+
+  worker.onmessage = (ev) => {
+    const msg = ev.data;
+    if (msg.type === 'ready') {
+      wasmReady = true;
+      enginePill.textContent = `Pure-WASM (${(msg.bundleBytes / 1024).toFixed(0)} KB ${msg.bundleSource.toUpperCase()})`;
+      telemetryRight.innerHTML =
+        `Storage: <strong>${msg.opfsAvailable ? 'OPFS' : 'Memory'}</strong> &middot; ` +
+        `Bundle: <strong>${msg.bundleEntries} assets (${msg.bootMs.toFixed(1)} ms)</strong> &middot; ` +
+        `TFMs: <strong>${msg.loadedTfms}</strong> &middot; ` +
+        `Liang: <strong>${msg.hyphenPatterns}</strong>`;
+      if (editor.value) {
+        triggerCompile(editor.value, true);
+      }
+      return;
+    }
+    if (msg.type === 'delta') {
+      const wallMs = performance.now() - pendingWallStart;
+      applyDelta(msg.payload, msg.engineMs, wallMs, msg.opfs);
+      inflight = false;
+      if (queuedCompile) {
+        const next = queuedCompile;
+        queuedCompile = null;
+        triggerCompile(next.source, next.cold);
+      }
+      return;
+    }
+    if (msg.type === 'synctex_forward_result') {
+      showPageSyncRect(msg.rect);
+      return;
+    }
+    if (msg.type === 'synctex_inverse_result') {
+      if (msg.loc && msg.loc.found) {
+        highlightEditorLine(msg.loc.line, true);
+        showPageSyncRect({
+          found: true,
+          page_index: msg.loc.page_index,
+          x_bp: msg.loc.x_bp,
+          y_bp: msg.loc.y_bp,
+          width_bp: msg.loc.width_bp,
+          height_bp: msg.loc.height_bp,
+        });
+      }
+      return;
+    }
+    if (msg.type === 'pdf_ready') {
+      downloadBlob(msg.buffer, 'application/pdf', currentFilename.replace(/\.tex$/i, '') + '.pdf');
+      return;
+    }
+    if (msg.type === 'synctex_file_ready') {
+      downloadBlob(msg.buffer, 'text/plain', currentFilename.replace(/\.tex$/i, '') + '.synctex');
+      return;
+    }
+    if (msg.type === 'error') {
+      inflight = false;
+      if (runtimeMode === 'wasm' && !wasmReady) {
+        runtimeMode = 'http';
+        runtimeSelect.value = 'http';
+        enginePill.textContent = 'Native HTTP Fallback';
+        if (editor.value) triggerCompile(editor.value, true);
+      }
+    }
+  };
+
+  worker.postMessage({
+    type: 'init',
+    wasmUrl: '/ferritex_wasm.wasm',
+    bundleUrl: '/texlive-core.ftxbundle',
+  });
+}
+
+async function triggerCompile(source, cold = false) {
+  if (inflight) {
+    queuedCompile = { source, cold: cold || (queuedCompile && queuedCompile.cold) };
+    return;
+  }
+  if (runtimeMode === 'wasm' && wasmReady && worker) {
+    inflight = true;
+    pendingWallStart = performance.now();
+    worker.postMessage({ type: 'compile', id: ++compileSeq, source, cold });
+    return;
+  }
+  if (runtimeMode === 'wasm' && !wasmReady) {
+    // Wait briefly for worker init; render initial frame from HTTP /api/init in the meantime
+    return;
+  }
+  inflight = true;
+  const t0 = performance.now();
+  try {
+    const endpoint = cold ? '/api/compile?cold=1' : '/api/compile';
+    const res = await fetch(endpoint, { method: 'POST', body: source });
+    const data = await res.json();
+    const wallMs = performance.now() - t0;
+    applyDelta(data.payload, data.e2e_us / 1000, wallMs, null);
+  } finally {
+    inflight = false;
+    if (queuedCompile) {
+      const next = queuedCompile;
+      queuedCompile = null;
+      triggerCompile(next.source, next.cold);
+    }
+  }
+}
+
+async function runForwardSync(line) {
+  highlightEditorLine(line, false);
+  if (runtimeMode === 'wasm' && wasmReady && worker) {
+    worker.postMessage({ type: 'synctex_forward', line });
+  } else {
+    const res = await fetch(`/api/synctex/forward?line=${line}`);
+    const rect = await res.json();
+    showPageSyncRect(rect);
+  }
+}
+
+async function runInverseSync(pageIndex, xBp, yBp) {
+  if (runtimeMode === 'wasm' && wasmReady && worker) {
+    worker.postMessage({ type: 'synctex_inverse', pageIndex, xBp, yBp });
+  } else {
+    const res = await fetch(`/api/synctex/inverse?page=${pageIndex}&x=${xBp.toFixed(2)}&y=${yBp.toFixed(2)}`);
+    const loc = await res.json();
+    if (loc && loc.found) {
+      highlightEditorLine(loc.line, true);
+      showPageSyncRect({
+        found: true,
+        page_index: loc.page_index,
+        x_bp: loc.x_bp,
+        y_bp: loc.y_bp,
+        width_bp: loc.width_bp,
+        height_bp: loc.height_bp,
+      });
+    }
+  }
+}
+
+editor.addEventListener('scroll', syncEditorScroll);
+editor.addEventListener('keyup', updateCursorStatus);
+editor.addEventListener('click', (ev) => {
+  updateCursorStatus();
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+    runForwardSync(getCursorLine().line);
+  }
+});
+editor.addEventListener('input', () => {
+  updateGutter();
+  updateCursorStatus();
+  triggerCompile(editor.value, false);
+});
+
+document.getElementById('sync-fwd-btn').addEventListener('click', () => {
+  runForwardSync(getCursorLine().line);
+});
+
+document.getElementById('export-pdf-btn').addEventListener('click', () => {
+  if (runtimeMode === 'wasm' && wasmReady && worker) {
+    worker.postMessage({ type: 'export_pdf' });
+  } else {
+    window.open('/api/pdf', '_blank');
+  }
+});
+
+document.getElementById('export-synctex-btn').addEventListener('click', () => {
+  if (runtimeMode === 'wasm' && wasmReady && worker) {
+    worker.postMessage({ type: 'export_synctex', filename: currentFilename });
+  } else {
+    window.open('/api/synctex/file', '_blank');
+  }
+});
+
+runtimeSelect.addEventListener('change', () => {
+  runtimeMode = runtimeSelect.value;
+  enginePill.textContent = runtimeMode === 'wasm' ? 'Pure-WASM + OPFS' : 'Native Rust HTTP';
+  triggerCompile(editor.value, true);
+});
+
+templateSelect.addEventListener('change', async () => {
+  const name = templateSelect.value;
+  const res = await fetch(`/api/template?name=${encodeURIComponent(name)}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  currentFilename = data.filename || 'manuscript.tex';
+  editor.value = data.source;
+  activeHighlightLine = 0;
+  lineHighlight.style.display = 'none';
+  updateGutter();
+  triggerCompile(editor.value, true);
+});
+
+slider.addEventListener('input', () => {
+  const v = parseFloat(slider.value).toFixed(1) + 'mm';
+  vspaceVal.textContent = v;
+  const markerRe = /(% DYNAMIC_VSPACE_MARKER\s*\n\\vspace\{)[^}]*(\})/;
+  if (markerRe.test(editor.value)) {
+    editor.value = editor.value.replace(markerRe, `$1${v}$2`);
+  } else if (/\\vspace\{[^}]*\}/.test(editor.value)) {
+    editor.value = editor.value.replace(/\\vspace\{[^}]*\}/, `\\vspace{${v}}`);
+  } else {
+    editor.value = editor.value.replace(/(\\section\{[^}]*\})/, `$1\n\\vspace{${v}}`);
+  }
+  updateGutter();
+  triggerCompile(editor.value, false);
+});
+
+diagMsg.addEventListener('click', (ev) => {
+  const target = ev.target.closest('[data-diag-line]');
+  if (target) {
+    const ln = parseInt(target.getAttribute('data-diag-line'), 10);
+    if (ln > 0) highlightEditorLine(ln, true);
+  }
+});
+
+viewer.addEventListener('click', (ev) => {
+  if (ev.target.closest('a[href]')) return;
+  const card = ev.target.closest('.page-card');
+  if (!card) return;
+  const svg = card.querySelector('svg');
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  const vb = svg.viewBox && svg.viewBox.baseVal ? svg.viewBox.baseVal : { width: 612, height: 792 };
+  const xBp = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * (vb.width || 612);
+  const yBp = ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * (vb.height || 792);
+  const pageIndex = parseInt(card.dataset.pageIndex || '0', 10);
+  runInverseSync(pageIndex, xBp, yBp);
+});
+
+(async () => {
+  initWorker();
+  const res = await fetch('/api/init');
+  const data = await res.json();
+  currentFilename = data.filename || 'manuscript.tex';
+  editor.value = data.source;
+  updateGutter();
+  applyDelta(data.payload, (data.payload.stats.compile_us + data.render_us) / 1000, 0, null);
+  if (wasmReady && runtimeMode === 'wasm') {
+    triggerCompile(editor.value, true);
+  }
+})();
+</script>
+</body>
+</html>

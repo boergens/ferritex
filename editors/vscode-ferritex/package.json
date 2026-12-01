@@ -1,0 +1,101 @@
+{
+  "name": "vscode-ferritex",
+  "displayName": "Ferritex — Incremental LaTeX Preview & SyncTeX (experimental)",
+  "description": "Experimental live incremental LaTeX preview, SyncTeX, diagnostics and PDF export powered by the Ferritex engine.",
+  "version": "0.3.0",
+  "publisher": "ferritex",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Visualization",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:latex",
+    "onLanguage:tex",
+    "onCommand:ferritex.openPreview",
+    "onCommand:ferritex.forwardSync",
+    "onCommand:ferritex.exportPdf"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "latex",
+        "aliases": ["LaTeX", "latex"],
+        "extensions": [".tex", ".ltx", ".sty", ".cls", ".bbl"]
+      }
+    ],
+    "commands": [
+      {
+        "command": "ferritex.openPreview",
+        "title": "Ferritex: Open Live Incremental Preview (<15ms)"
+      },
+      {
+        "command": "ferritex.forwardSync",
+        "title": "Ferritex: Forward SyncTeX to Preview"
+      },
+      {
+        "command": "ferritex.exportPdf",
+        "title": "Ferritex: Build Archival PDF 1.7 + SyncTeX"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "ferritex.openPreview",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "ferritex.forwardSync",
+        "key": "ctrl+alt+j",
+        "mac": "cmd+alt+j",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "ferritex.exportPdf",
+        "key": "ctrl+alt+b",
+        "mac": "cmd+alt+b",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "ferritex.openPreview",
+          "when": "editorLangId == latex || resourceExtname == .tex",
+          "group": "navigation"
+        },
+        {
+          "command": "ferritex.forwardSync",
+          "when": "editorLangId == latex || resourceExtname == .tex",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Ferritex",
+      "properties": {
+        "ferritex.binaryPath": {
+          "type": "string",
+          "default": "ferritex",
+          "description": "Path to the `ferritex` CLI binary (auto-detects workspace `target/release/ferritex` when available)."
+        },
+        "ferritex.port": {
+          "type": "number",
+          "default": 8421,
+          "description": "Local loopback port for the persistent Ferritex incremental CoW daemon."
+        },
+        "ferritex.autoSyncOnCursor": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically forward-SyncTeX the preview viewport whenever the cursor moves to a new line."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,55 @@
+\documentclass[10pt]{article}
+\usepackage{amsmath}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Loss}{\mathcal{L}}
+
+\title{Ferritex v0.2: Copy-on-Write TeX82/e-TeX Engine in Pure Rust}
+\author{Systems Architecture Demo}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We demonstrate deterministic sub-10ms incremental compilation combining 64-entry copy-on-write equivalence tables, Computer Modern \texttt{.tfm} metrics, Knuth--Liang hyphenation, multi-column alignments, footnotes, and hash-verified page-break early cutoff.
+\end{abstract}
+
+\section{Introduction}
+Traditional \LaTeX\ engines re-expand preambles and re-typeset untouched pages on every edit \cite{knuth1984}. By snapshotting the virtual machine state at \texttt{\textbackslash begin\{document\}} and at each \texttt{\textbackslash shipout} page boundary, Ferritex resumes directly from the page preceding an edit\footnote{Footnotes are reserved dynamically via \texttt{\textbackslash insert\textbackslash footins} inside \texttt{PageCarryover}.}.
+
+% DYNAMIC_VSPACE_MARKER
+\vspace{3.0mm}
+
+\begin{theorem}[Early Cutoff Convergence]
+Let $C_p$ denote the equivalence-table and carryover digest after shipping page $p$. If an edit inside page $p$ preserves $C_p$ at shifted byte offset $b_p + \Delta$, then pages $p+1 \dots N$ are bit-for-bit identical to a cold compilation.
+\end{theorem}
+
+\begin{proof}
+Because token scanning, Liang hyphenation, and Knuth--Plass demerit minimization over $\R^d$ depend solely on $(C_p, \text{source}[b_p + \Delta \dots])$, induction over subsequent page boundaries establishes exact layout equivalence.
+\end{proof}
+
+\subsection{Alignment and Matrix Layout}
+\begin{table}[h]
+\centering
+\begin{tabular}{lrr}
+\toprule
+\textbf{Operation} & \textbf{pdflatex} & \textbf{Ferritex} \\
+\midrule
+Cold 21-page build & 130.0 ms & 10.4 ms \\
+Mid-paper \texttt{\textbackslash vspace} & 130.0 ms & 4.8 ms \\
+Final-page \texttt{\textbackslash vspace} & 130.0 ms & 1.1 ms \\
+\bottomrule
+\end{tabular}
+\caption{Measured compilation latency on a 21-page manuscript.}
+\end{table}
+
+\begin{equation}
+\Loss(\theta) = \binom{n}{k} \sum_{i=1}^{n} \frac{\alpha_i \nabla f_i(\theta)^2}{\sqrt{1 + \beta_i^2}}
+  + \begin{pmatrix} \lambda_1 & 0 \\ 0 & \lambda_2 \end{pmatrix} \leq \epsilon
+\end{equation}
+
+\begin{thebibliography}{9}
+\bibitem{knuth1984} Donald E. Knuth. \textit{The TeXbook}. Addison-Wesley, 1984.
+\end{thebibliography}
+
+\end{document}

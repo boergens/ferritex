@@ -1,0 +1,538 @@
+use std::fmt::Write as _;
+
+use ferritex_core::{Scaled, SourceSpan};
+use ferritex_layout::{LayoutElement, ShippedPage};
+
+/// Forward SyncTeX result mapping a 1-based source line to a page bounding box (in PDF/SVG `bp`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyncTexRect {
+    pub page_index: usize,
+    pub page_number: usize,
+    pub line: u32,
+    pub x_bp: f64,
+    pub y_bp: f64,
+    pub width_bp: f64,
+    pub height_bp: f64,
+}
+
+impl SyncTexRect {
+    pub fn to_json(&self) -> String {
+        format!(
+            r#"{{"found":true,"page_index":{},"page_number":{},"line":{},"x_bp":{:.2},"y_bp":{:.2},"width_bp":{:.2},"height_bp":{:.2}}}"#,
+            self.page_index,
+            self.page_number,
+            self.line,
+            self.x_bp,
+            self.y_bp,
+            self.width_bp,
+            self.height_bp
+        )
+    }
+}
+
+/// Inverse SyncTeX result mapping a `(page_index, x_bp, y_bp)` viewport click back to a source span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyncTexLocation {
+    pub file_id: u16,
+    pub line: u32,
+    pub start_offset: u32,
+    pub end_offset: u32,
+    pub page_index: usize,
+    pub x_bp: f64,
+    pub y_bp: f64,
+    pub width_bp: f64,
+    pub height_bp: f64,
+    pub distance_bp: f64,
+}
+
+impl SyncTexLocation {
+    pub fn to_json(&self) -> String {
+        format!(
+            r#"{{"found":true,"file_id":{},"line":{},"start_offset":{},"end_offset":{},"page_index":{},"x_bp":{:.2},"y_bp":{:.2},"width_bp":{:.2},"height_bp":{:.2},"distance_bp":{:.2}}}"#,
+            self.file_id,
+            self.line,
+            self.start_offset,
+            self.end_offset,
+            self.page_index,
+            self.x_bp,
+            self.y_bp,
+            self.width_bp,
+            self.height_bp,
+            self.distance_bp
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ElementBox {
+    span: SourceSpan,
+    x_bp: f64,
+    y_bp: f64,
+    w_bp: f64,
+    h_bp: f64,
+    is_glyph: bool,
+}
+
+fn element_bbox(el: &LayoutElement) -> Option<ElementBox> {
+    match el {
+        LayoutElement::GlyphRun {
+            x,
+            baseline_y,
+            font,
+            width,
+            span,
+            ..
+        } => {
+            if span.line == 0 {
+                return None;
+            }
+            let size_bp = font.size_sp.to_bp_f64().max(6.0);
+            let x_bp = x.to_bp_f64();
+            let y_bp = (baseline_y.to_bp_f64() - 0.80 * size_bp).max(0.0);
+            let w_bp = width.to_bp_f64().max(size_bp * 0.35);
+            let h_bp = size_bp * 1.15;
+            Some(ElementBox {
+                span: *span,
+                x_bp,
+                y_bp,
+                w_bp,
+                h_bp,
+                is_glyph: true,
+            })
+        }
+        LayoutElement::Rule {
+            x,
+            top_y,
+            width,
+            height,
+            span,
+            ..
+        }
+        | LayoutElement::Image {
+            x,
+            top_y,
+            width,
+            height,
+            span,
+            ..
+        }
+        | LayoutElement::VectorGraphic {
+            x,
+            top_y,
+            width,
+            height,
+            span,
+            ..
+        }
+        | LayoutElement::LinkAnnotation {
+            x,
+            top_y,
+            width,
+            height,
+            span,
+            ..
+        } => {
+            if span.line == 0 {
+                return None;
+            }
+            Some(ElementBox {
+                span: *span,
+                x_bp: x.to_bp_f64(),
+                y_bp: top_y.to_bp_f64(),
+                w_bp: width.to_bp_f64().max(1.0),
+                h_bp: height.to_bp_f64().max(1.0),
+                is_glyph: false,
+            })
+        }
+        LayoutElement::Destination { .. } => None,
+    }
+}
+
+/// Forward SyncTeX lookup: given a 1-based source `line`, locate the matching visual
+/// bounding box on `pages` (falling back to the closest typeset line if `line` is blank/macro).
+pub fn synctex_forward(pages: &[ShippedPage], target_line: u32) -> Option<SyncTexRect> {
+    if pages.is_empty() || target_line == 0 {
+        return None;
+    }
+
+    // 1. Try exact line match first; otherwise find the nearest typeset line (preferring >= target_line).
+    let mut best_line: Option<(u32, usize, u32)> = None; // (score, page_idx, matched_line)
+    for (page_idx, page) in pages.iter().enumerate() {
+        for el in &page.elements {
+            let Some(eb) = element_bbox(el) else {
+                continue;
+            };
+            if eb.span.line == target_line {
+                best_line = Some((0, page_idx, target_line));
+                break;
+            }
+            let diff = eb.span.line.abs_diff(target_line);
+            // Strongly prefer the upcoming typeset element (`>= target_line`) within 8 lines
+            // so clicking `\begin{equation}` or inter-paragraph whitespace highlights the block below.
+            let score = if eb.span.line >= target_line {
+                diff
+            } else {
+                diff + 8
+            };
+            if best_line.map_or(true, |(best_s, _, _)| score < best_s) {
+                best_line = Some((score, page_idx, eb.span.line));
+            }
+        }
+        if matches!(best_line, Some((0, _, _))) {
+            break;
+        }
+    }
+
+    let (_, page_index, matched_line) = best_line?;
+    let page = pages.get(page_index)?;
+
+    let mut anchor: Option<ElementBox> = None;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for el in &page.elements {
+        let Some(eb) = element_bbox(el) else {
+            continue;
+        };
+        if eb.span.line != matched_line {
+            continue;
+        }
+        if let Some(first) = anchor {
+            // Merge elements belonging to the same visual band/column without spanning two columns
+            if (eb.y_bp - first.y_bp).abs() > 42.0 || (eb.x_bp - first.x_bp).abs() > 260.0 {
+                continue;
+            }
+        } else {
+            anchor = Some(eb);
+        }
+        min_x = min_x.min(eb.x_bp);
+        min_y = min_y.min(eb.y_bp);
+        max_x = max_x.max(eb.x_bp + eb.w_bp);
+        max_y = max_y.max(eb.y_bp + eb.h_bp);
+    }
+
+    if !min_x.is_finite() {
+        return None;
+    }
+
+    Some(SyncTexRect {
+        page_index,
+        page_number: page.page_number,
+        line: matched_line,
+        x_bp: min_x,
+        y_bp: min_y,
+        width_bp: (max_x - min_x).max(4.0),
+        height_bp: (max_y - min_y).max(8.0),
+    })
+}
+
+pub fn synctex_forward_json(pages: &[ShippedPage], line: u32) -> String {
+    match synctex_forward(pages, line) {
+        Some(rect) => rect.to_json(),
+        None => String::from(r#"{"found":false}"#),
+    }
+}
+
+/// Inverse SyncTeX lookup: map a `(page_index, x_bp, y_bp)` viewport coordinate to the closest
+/// `SourceSpan` on that page.
+pub fn synctex_inverse(
+    pages: &[ShippedPage],
+    page_index: usize,
+    x_bp: f64,
+    y_bp: f64,
+) -> Option<SyncTexLocation> {
+    let page = pages.get(page_index)?;
+    let mut best: Option<(f64, bool, f64, ElementBox)> = None; // (weighted_dist_sq, !is_glyph, area, box)
+
+    for el in &page.elements {
+        let Some(eb) = element_bbox(el) else {
+            continue;
+        };
+        let dx = if x_bp < eb.x_bp {
+            eb.x_bp - x_bp
+        } else if x_bp > eb.x_bp + eb.w_bp {
+            x_bp - (eb.x_bp + eb.w_bp)
+        } else {
+            0.0
+        };
+        let dy = if y_bp < eb.y_bp {
+            eb.y_bp - y_bp
+        } else if y_bp > eb.y_bp + eb.h_bp {
+            y_bp - (eb.y_bp + eb.h_bp)
+        } else {
+            0.0
+        };
+        // Weight vertical proximity more strongly than horizontal margin distance
+        let weighted_sq = dx * dx + (dy * 2.5) * (dy * 2.5);
+        let area = eb.w_bp * eb.h_bp;
+        let cand_key = (weighted_sq, !eb.is_glyph, area);
+
+        let replace = match best {
+            None => true,
+            Some((b_dist, b_not_glyph, b_area, _)) => {
+                if (cand_key.0 - b_dist).abs() > 1e-6 {
+                    cand_key.0 < b_dist
+                } else if cand_key.1 != b_not_glyph {
+                    !cand_key.1
+                } else {
+                    cand_key.2 < b_area
+                }
+            }
+        };
+        if replace {
+            best = Some((weighted_sq, !eb.is_glyph, area, eb));
+        }
+    }
+
+    let (_, _, _, winner) = best?;
+    let raw_dx = if x_bp < winner.x_bp {
+        winner.x_bp - x_bp
+    } else if x_bp > winner.x_bp + winner.w_bp {
+        x_bp - (winner.x_bp + winner.w_bp)
+    } else {
+        0.0
+    };
+    let raw_dy = if y_bp < winner.y_bp {
+        winner.y_bp - y_bp
+    } else if y_bp > winner.y_bp + winner.h_bp {
+        y_bp - (winner.y_bp + winner.h_bp)
+    } else {
+        0.0
+    };
+    let distance_bp = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
+
+    Some(SyncTexLocation {
+        file_id: winner.span.file.0,
+        line: winner.span.line,
+        start_offset: winner.span.start,
+        end_offset: winner.span.end,
+        page_index,
+        x_bp: winner.x_bp,
+        y_bp: winner.y_bp,
+        width_bp: winner.w_bp,
+        height_bp: winner.h_bp,
+        distance_bp,
+    })
+}
+
+pub fn synctex_inverse_json(
+    pages: &[ShippedPage],
+    page_index: usize,
+    x_bp: f64,
+    y_bp: f64,
+) -> String {
+    match synctex_inverse(pages, page_index, x_bp, y_bp) {
+        Some(loc) => loc.to_json(),
+        None => String::from(r#"{"found":false}"#),
+    }
+}
+
+/// Emit a standard Jerome Laurens `SyncTeX Version:1` `.synctex` file for external PDF viewers
+/// (Zathura, Skim, SumatraPDF, Evince, VS Code LaTeX Workshop).
+pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
+    let mut out = String::with_capacity(pages.len() * 2048 + 256);
+    let _ = writeln!(out, "SyncTeX Version:1");
+    let _ = writeln!(out, "Input:1:{input_filename}");
+    let _ = writeln!(out, "Output:pdf");
+    let _ = writeln!(out, "Magnification:1000");
+    let _ = writeln!(out, "Unit:1");
+    let _ = writeln!(out, "X Offset:0");
+    let _ = writeln!(out, "Y Offset:0");
+    let _ = writeln!(out, "Content:");
+
+    let mut last_mark_pos = out.len();
+    let mut record_count = 0usize;
+
+    for page in pages {
+        let delta = out.len() - last_mark_pos;
+        let _ = writeln!(out, "!{delta}");
+        last_mark_pos = out.len();
+
+        let pw = page.page_width.0;
+        let ph = page.page_height.0;
+        let _ = writeln!(out, "{{{}", page.page_number);
+        let _ = writeln!(out, "[1,1:0,{ph}:{pw},{ph},0");
+        record_count += 1;
+
+        // Group adjacent glyph/box elements sharing `(line, y_sp)` into clean hbox records
+        let mut idx = 0usize;
+        while idx < page.elements.len() {
+            match &page.elements[idx] {
+                LayoutElement::GlyphRun {
+                    x,
+                    baseline_y,
+                    font,
+                    width,
+                    span,
+                    ..
+                } if span.line > 0 => {
+                    let line = span.line;
+                    let base_sp = baseline_y.0;
+                    let mut min_x = x.0;
+                    let mut max_x = x.0.saturating_add(width.0);
+                    let mut max_h = (font.size_sp.0 as i64 * 4 / 5) as i32;
+                    let mut max_d = (font.size_sp.0 as i64 / 5) as i32;
+
+                    let mut next = idx + 1;
+                    while next < page.elements.len() {
+                        if let LayoutElement::GlyphRun {
+                            x: nx,
+                            baseline_y: nby,
+                            font: nf,
+                            width: nw,
+                            span: nspan,
+                            ..
+                        } = &page.elements[next]
+                        {
+                            if nspan.line == line && (nby.0 - base_sp).abs() <= Scaled::ONE_PT.0 {
+                                min_x = min_x.min(nx.0);
+                                max_x = max_x.max(nx.0.saturating_add(nw.0));
+                                max_h = max_h.max((nf.size_sp.0 as i64 * 4 / 5) as i32);
+                                max_d = max_d.max((nf.size_sp.0 as i64 / 5) as i32);
+                                next += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+
+                    let w_sp = (max_x - min_x).max(Scaled::ONE_PT.0);
+                    let _ = writeln!(out, "(1,{line}:{min_x},{base_sp}:{w_sp},{max_h},{max_d}");
+                    let _ = writeln!(out, "x1,{line}:{max_x},{base_sp}");
+                    let _ = writeln!(out, ")");
+                    record_count += 2;
+                    idx = next;
+                }
+                LayoutElement::Rule {
+                    x,
+                    top_y,
+                    width,
+                    height,
+                    span,
+                    ..
+                }
+                | LayoutElement::Image {
+                    x,
+                    top_y,
+                    width,
+                    height,
+                    span,
+                    ..
+                }
+                | LayoutElement::VectorGraphic {
+                    x,
+                    top_y,
+                    width,
+                    height,
+                    span,
+                    ..
+                } if span.line > 0 => {
+                    let bot_sp = top_y.0.saturating_add(height.0);
+                    let _ = writeln!(
+                        out,
+                        "g1,{}:{},{}:{},{}",
+                        span.line,
+                        x.0,
+                        bot_sp,
+                        width.0.max(Scaled::ONE_PT.0),
+                        height.0.max(Scaled::ONE_PT.0)
+                    );
+                    record_count += 1;
+                    idx += 1;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+
+        let _ = writeln!(out, "]");
+        let page_delta = out.len() - last_mark_pos;
+        let _ = writeln!(out, "!{page_delta}");
+        last_mark_pos = out.len();
+        let _ = writeln!(out, "}}{}", page.page_number);
+    }
+
+    let post_delta = out.len() - last_mark_pos;
+    let _ = writeln!(out, "Postamble:");
+    let _ = writeln!(out, "Count:{record_count}");
+    let _ = writeln!(out, "!{post_delta}");
+    let _ = writeln!(out, "Post Scriptum:");
+
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferritex_core::{FileId, FontKey, FontStyle};
+
+    fn sample_page() -> ShippedPage {
+        let font = FontKey {
+            style: FontStyle::Roman,
+            size_sp: Scaled::from_pt_f64(10.0),
+            tfm_id: 0,
+            expand_permille: 0,
+        };
+        ShippedPage {
+            page_number: 1,
+            display_number: 1,
+            page_width: Scaled::from_pt_f64(612.0),
+            page_height: Scaled::from_pt_f64(792.0),
+            page_bg_rgba: None,
+            elements: vec![
+                LayoutElement::GlyphRun {
+                    x: Scaled::from_pt_f64(72.0),
+                    baseline_y: Scaled::from_pt_f64(120.0),
+                    text: String::from("1 Introduction"),
+                    font,
+                    width: Scaled::from_pt_f64(90.0),
+                    color_rgba: 0x0000_00ff,
+                    span: SourceSpan::new(FileId::MAIN, 10, 32, 5),
+                },
+                LayoutElement::GlyphRun {
+                    x: Scaled::from_pt_f64(72.0),
+                    baseline_y: Scaled::from_pt_f64(150.0),
+                    text: String::from("We prove spectral convergence."),
+                    font,
+                    width: Scaled::from_pt_f64(165.0),
+                    color_rgba: 0x0000_00ff,
+                    span: SourceSpan::new(FileId::MAIN, 40, 82, 8),
+                },
+            ],
+            outlines: Vec::new(),
+            content_hash: 42,
+        }
+    }
+
+    #[test]
+    fn synctex_forward_and_inverse_roundtrip() {
+        let pages = vec![sample_page()];
+
+        // Exact forward lookup on line 8
+        let rect = synctex_forward(&pages, 8).expect("forward line 8");
+        assert_eq!(rect.page_index, 0);
+        assert_eq!(rect.line, 8);
+        assert!(rect.x_bp > 70.0 && rect.x_bp < 74.0);
+
+        // Blank line 6 falls back forward to line 8
+        let fallback = synctex_forward(&pages, 6).expect("forward blank line 6");
+        assert_eq!(fallback.line, 8);
+
+        // Inverse click near (110bp, 147bp) maps back to line 8
+        let inv = synctex_inverse(&pages, 0, 110.0, 147.0).expect("inverse click");
+        assert_eq!(inv.line, 8);
+        assert_eq!(inv.start_offset, 40);
+        assert!(inv.distance_bp < 1.0);
+
+        // Verify `.synctex` file structure
+        let bytes = write_synctex("paper.tex", &pages);
+        let text = String::from_utf8(bytes).expect("utf8 synctex");
+        assert!(text.starts_with("SyncTeX Version:1\nInput:1:paper.tex\n"));
+        assert!(text.contains("{1\n"));
+        assert!(text.contains("(1,8:"));
+        assert!(text.ends_with("Post Scriptum:\n"));
+    }
+}

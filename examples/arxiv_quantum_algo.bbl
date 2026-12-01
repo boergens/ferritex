@@ -1,0 +1,10 @@
+\begin{thebibliography}{9}
+\bibitem[Preskill(2018)]{preskill2018quantum}
+J.~Preskill. Quantum computing in the NISQ era and beyond. \emph{Quantum}, 2:79, 2018.
+
+\bibitem[Peruzzo et al.(2014)]{peruzzo2014variational}
+A.~Peruzzo, J.~McClean, P.~Shadbolt, M.-H.~Yung, X.-Q.~Zhou, P.~J.~Love, A.~Aspuru-Guzik, and J.~L.~O'Brien. A variational eigenvalue solver on a photonic quantum processor. \emph{Nature Communications}, 5:4213, 2014.
+
+\bibitem[Puri et al.(2017)]{puri2017engineering}
+S.~Puri, S.~Boutin, and A.~Blais. Engineering the quantum states of light in a Kerr-nonlinear resonator by two-photon driving. \emph{npj Quantum Information}, 3:18, 2017.
+\end{thebibliography}

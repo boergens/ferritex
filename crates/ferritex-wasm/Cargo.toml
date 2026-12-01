@@ -1,0 +1,17 @@
+[package]
+name = "ferritex-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ferritex-core = { path = "../ferritex-core" }
+ferritex-vfs = { path = "../ferritex-vfs" }
+ferritex-fonts = { path = "../ferritex-fonts" }
+ferritex-vm = { path = "../ferritex-vm" }
+ferritex-layout = { path = "../ferritex-layout" }
+ferritex-render = { path = "../ferritex-render" }
+ferritex-pdf = { path = "../ferritex-pdf" }

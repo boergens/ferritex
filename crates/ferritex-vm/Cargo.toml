@@ -1,0 +1,10 @@
+[package]
+name = "ferritex-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferritex-core = { path = "../ferritex-core" }
+ferritex-vfs = { path = "../ferritex-vfs" }
+ferritex-fonts = { path = "../ferritex-fonts" }

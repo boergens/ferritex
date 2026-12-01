@@ -1,0 +1,1189 @@
+use core::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::cow_table::CowPageTable;
+use crate::hash::DetHasher;
+use crate::interner::CsId;
+use crate::scaled::{GlueSpec, Scaled};
+use crate::span::SourceSpan;
+
+/// Standard TeX character category codes (`0..=15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CatCode {
+    Escape = 0,      // \
+    BeginGroup = 1,  // {
+    EndGroup = 2,    // }
+    MathShift = 3,   // $
+    AlignTab = 4,    // &
+    EndOfLine = 5,   // \r, \n
+    Param = 6,       // #
+    Superscript = 7, // ^
+    Subscript = 8,   // _
+    Ignored = 9,     // \0
+    Space = 10,      // ' ', \t
+    Letter = 11,     // A-Z, a-z
+    #[default]
+    Other = 12,      // digits, punctuation
+    Active = 13,     // ~
+    Comment = 14,    // %
+    Invalid = 15,    // \x7f
+}
+
+impl CatCode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Escape,
+            1 => Self::BeginGroup,
+            2 => Self::EndGroup,
+            3 => Self::MathShift,
+            4 => Self::AlignTab,
+            5 => Self::EndOfLine,
+            6 => Self::Param,
+            7 => Self::Superscript,
+            8 => Self::Subscript,
+            9 => Self::Ignored,
+            10 => Self::Space,
+            11 => Self::Letter,
+            12 => Self::Other,
+            13 => Self::Active,
+            14 => Self::Comment,
+            15 => Self::Invalid,
+            _ => return None,
+        })
+    }
+
+    pub fn default_for_char(ch: char) -> Self {
+        match ch {
+            '\\' => Self::Escape,
+            '{' => Self::BeginGroup,
+            '}' => Self::EndGroup,
+            '$' => Self::MathShift,
+            '&' => Self::AlignTab,
+            '\n' | '\r' => Self::EndOfLine,
+            '#' => Self::Param,
+            '^' => Self::Superscript,
+            '_' => Self::Subscript,
+            '\0' => Self::Ignored,
+            ' ' | '\t' => Self::Space,
+            'a'..='z' | 'A'..='Z' => Self::Letter,
+            '~' => Self::Active,
+            '%' => Self::Comment,
+            '\x7f' => Self::Invalid,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Token representation flowing through the TeX Mouth and Macro Expander.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    ControlSeq(CsId),
+    Char { ch: char, cat: CatCode },
+    /// Parameter reference `#1..#9` inside a parsed macro body (`1..=9`).
+    ParamSlot(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: SourceSpan,
+}
+
+impl Token {
+    #[inline]
+    pub const fn new(kind: TokenKind, span: SourceSpan) -> Self {
+        Self { kind, span }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct MacroId(pub u32);
+
+/// Supports full TeX82 delimited macro parameter templates (`\def\proclaim #1. #2\par{...}`,
+/// `\def\if@12{}`, `\newcommand{\foo}[2][opt]{...}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MacroDef {
+    pub name: CsId,
+    pub param_count: u8,
+    /// Required literal tokens before `#1` (or consumed when `param_count == 0`, as in `\def\if@12{}`).
+    pub prefix_tokens: Vec<Token>,
+    /// Delimiter tokens following each `#k` (`empty` = undelimited standard TeX argument).
+    pub param_delimiters: Vec<Vec<Token>>,
+    pub optional_default: Option<Vec<Token>>,
+    pub long: bool,
+    pub outer: bool,
+    pub protected: bool,
+    pub body: Vec<Token>,
+}
+
+/// Append-only arena of parsed macro definitions.
+#[derive(Clone, Debug, Default)]
+pub struct MacroArena {
+    defs: Vec<Arc<MacroDef>>,
+}
+
+impl MacroArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_defs(defs: Vec<Arc<MacroDef>>) -> Self {
+        Self { defs }
+    }
+
+    pub fn defs_slice(&self) -> &[Arc<MacroDef>] {
+        &self.defs
+    }
+
+    pub fn alloc(&mut self, def: MacroDef) -> MacroId {
+        let id = MacroId(self.defs.len() as u32);
+        self.defs.push(Arc::new(def));
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: MacroId) -> &MacroDef {
+        &self.defs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum FontStyle {
+    #[default]
+    Roman = 0,
+    Bold = 1,
+    Italic = 2,
+    BoldItalic = 3,
+    Typewriter = 4,
+    MathItalic = 5,
+    MathSymbol = 6,
+    MathExtension = 7,
+}
+
+impl FontStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Bold,
+            2 => Self::Italic,
+            3 => Self::BoldItalic,
+            4 => Self::Typewriter,
+            5 => Self::MathItalic,
+            6 => Self::MathSymbol,
+            7 => Self::MathExtension,
+            _ => Self::Roman,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontKey {
+    pub style: FontStyle,
+    pub size_sp: Scaled,
+    pub tfm_id: u16,
+    /// `microtype` / `pdfTeX` horizontal font expansion in permille (`0` = 100%, `+20` = 102.0%, `-15` = 98.5%).
+    pub expand_permille: i16,
+}
+
+impl Default for FontKey {
+    fn default() -> Self {
+        Self {
+            style: FontStyle::Roman,
+            size_sp: Scaled::from_pt_int(10),
+            tfm_id: 0,
+            expand_permille: 0,
+        }
+    }
+}
+
+impl FontKey {
+    #[inline]
+    pub const fn styled(style: FontStyle, size_sp: Scaled) -> Self {
+        Self {
+            style,
+            size_sp,
+            tfm_id: style as u16,
+            expand_permille: 0,
+        }
+    }
+}
+
+/// Stored TeX `\box0..255` register representation inside `Eqtb`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BoxRegData {
+    pub is_vbox: bool,
+    pub width: Scaled,
+    pub height: Scaled,
+    pub depth: Scaled,
+    pub tokens: Vec<Token>,
+    pub plain_text: String,
+}
+
+/// Character code table selector (`256` entries per table in `Eqtb::char_codes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum CodeTable {
+    MathCode = 0,
+    DelCode = 256,
+    SfCode = 512,
+    LcCode = 768,
+    UcCode = 1024,
+}
+
+/// pdfTeX / `microtype` per-character protrusion & font-expansion tables (`256` entries each).
+/// `LpCode` and `RpCode` are stored in thousandths of `1em`; `EfCode` is expansion factor (`1000 = 1.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum MicrotypeTable {
+    LpCode = 0,
+    RpCode = 256,
+    EfCode = 512,
+}
+
+/// Well-known integer register slots (`0..4096` e-TeX user `\count0..4095`, `4096..` internal TeX/e-TeX/pdfTeX parameters).
+pub struct CountReg;
+impl CountReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const PAGE_NO: usize = 0;
+    pub const SECTION_NO: usize = 4096;
+    pub const SUBSECTION_NO: usize = 4097;
+    pub const SUBSUBSECTION_NO: usize = 4098;
+    pub const EQUATION_NO: usize = 4099;
+    pub const FIGURE_NO: usize = 4100;
+    pub const TABLE_NO: usize = 4101;
+    pub const PRETOLERANCE: usize = 4102;
+    pub const TOLERANCE: usize = 4103;
+    pub const LINE_PENALTY: usize = 4104;
+    pub const HYPHEN_PENALTY: usize = 4105;
+    pub const CLUB_PENALTY: usize = 4106;
+    pub const WIDOW_PENALTY: usize = 4107;
+    pub const ITEM_DEPTH: usize = 4108;
+    pub const ENUM_I: usize = 4109;
+    pub const THEOREM_NO: usize = 4110;
+    pub const FOOTNOTE_NO: usize = 4111;
+    // Full TeX82 integer parameters
+    pub const HBADNESS: usize = 4112;
+    pub const VBADNESS: usize = 4113;
+    pub const EXHYPHEN_PENALTY: usize = 4114;
+    pub const BINOP_PENALTY: usize = 4115;
+    pub const REL_PENALTY: usize = 4116;
+    pub const DISPLAY_WIDOW_PENALTY: usize = 4117;
+    pub const BROKEN_PENALTY: usize = 4118;
+    pub const PREDISPLAY_PENALTY: usize = 4119;
+    pub const POSTDISPLAY_PENALTY: usize = 4120;
+    pub const INTERLINE_PENALTY: usize = 4121;
+    pub const FLOATING_PENALTY: usize = 4122;
+    pub const OUTPUT_PENALTY: usize = 4123;
+    pub const DOUBLE_HYPHEN_DEMERITS: usize = 4124;
+    pub const FINAL_HYPHEN_DEMERITS: usize = 4125;
+    pub const ADJ_DEMERITS: usize = 4126;
+    pub const LOOSENESS: usize = 4127;
+    pub const PAUSING: usize = 4128;
+    pub const HOLDING_INSERTS: usize = 4129;
+    pub const TRACING_ONLINE: usize = 4130;
+    pub const TRACING_MACROS: usize = 4131;
+    pub const TRACING_STATS: usize = 4132;
+    pub const TRACING_PARAGRAPHS: usize = 4133;
+    pub const TRACING_PAGES: usize = 4134;
+    pub const TRACING_OUTPUT: usize = 4135;
+    pub const TRACING_LOST_CHARS: usize = 4136;
+    pub const TRACING_COMMANDS: usize = 4137;
+    pub const TRACING_RESTORES: usize = 4138;
+    pub const LANGUAGE: usize = 4139;
+    pub const UCHYPH: usize = 4140;
+    pub const LEFT_HYPHEN_MIN: usize = 4141;
+    pub const RIGHT_HYPHEN_MIN: usize = 4142;
+    pub const GLOBAL_DEFS: usize = 4143;
+    pub const MAX_DEAD_CYCLES: usize = 4144;
+    pub const HANG_AFTER: usize = 4145;
+    pub const FAM: usize = 4146;
+    pub const MAG: usize = 4147;
+    pub const ESCAPE_CHAR: usize = 4148;
+    pub const DEFAULT_HYPHEN_CHAR: usize = 4149;
+    pub const DEFAULT_SKEW_CHAR: usize = 4150;
+    pub const ENDLINE_CHAR: usize = 4151;
+    pub const NEWLINE_CHAR: usize = 4152;
+    pub const DELIMITER_FACTOR: usize = 4153;
+    pub const TIME: usize = 4154;
+    pub const DAY: usize = 4155;
+    pub const MONTH: usize = 4156;
+    pub const YEAR: usize = 4157;
+    pub const SHOW_BOX_BREADTH: usize = 4158;
+    pub const SHOW_BOX_DEPTH: usize = 4159;
+    pub const ERROR_CONTEXT_LINES: usize = 4160;
+    pub const SPACE_FACTOR: usize = 4161;
+    pub const INSERT_PENALTIES: usize = 4162;
+    // e-TeX & pdfTeX integer parameters
+    pub const ETEX_VERSION: usize = 4163;
+    pub const PDFTEX_VERSION: usize = 4164;
+    pub const PDF_OUTPUT: usize = 4165;
+    pub const PDF_MINOR_VERSION: usize = 4166;
+    pub const PDF_MAJOR_VERSION: usize = 4167;
+    pub const PDF_COMPRESS_LEVEL: usize = 4168;
+    pub const PDF_OBJ_COMPRESS_LEVEL: usize = 4169;
+    pub const PDF_DECIMAL_DIGITS: usize = 4170;
+    pub const PDF_PK_RESOLUTION: usize = 4171;
+    pub const PDF_SHELL_ESCAPE: usize = 4172;
+    pub const PDF_GENTOUNICODE: usize = 4173;
+    pub const PDF_DRAFTMODE: usize = 4174;
+    pub const PDF_PROTRUDE_CHARS: usize = 4175;
+    pub const PDF_ADJUST_SPACING: usize = 4176;
+    pub const SUPPRESS_FONT_NOT_FOUND: usize = 4177;
+    pub const INTERACTION_MODE: usize = 4178;
+    pub const LAST_NODE_TYPE: usize = 4179;
+    pub const LAST_PENALTY: usize = 4180;
+    pub const BADNESS: usize = 4181;
+    pub const DEAD_CYCLES: usize = 4182;
+    pub const PREV_GRAF: usize = 4183;
+    pub const SAVING_HYPH_CODES: usize = 4184;
+    pub const SAVING_VDISCARDS: usize = 4185;
+    pub const LAST_LINE_FIT: usize = 4186;
+    pub const PREDISPLAY_DIRECTION: usize = 4187;
+    pub const TEXXET_STATE: usize = 4188;
+    pub const TRACING_ASSIGNS: usize = 4189;
+    pub const TRACING_GROUPS: usize = 4190;
+    pub const TRACING_IFS: usize = 4191;
+    pub const TRACING_NESTING: usize = 4192;
+    pub const TRACING_SCAN_TOKENS: usize = 4193;
+    pub const SYNCTEX: usize = 4194;
+    pub const PDF_MISC_INT: usize = 4195;
+    pub const PDF_LAST_XIMAGE: usize = 4196;
+    pub const PDF_LAST_XIMAGE_PAGES: usize = 4197;
+    pub const COLUMN_COUNT: usize = 4198;
+    pub const PAGE_BG_RGBA: usize = 4199;
+    // Dynamic custom LaTeX counters (`\newcounter` / `\newtheorem`) slots `4200..4224`
+    pub const CUSTOM_COUNTER_BASE: usize = 4200;
+    // Milestone 5: `microtype` font expansion, letterspacing, algorithms, listings, & appendix
+    pub const FONT_EXPAND_STRETCH: usize = 4224;
+    pub const FONT_EXPAND_SHRINK: usize = 4225;
+    pub const FONT_EXPAND_STEP: usize = 4226;
+    pub const ALGORITHM_NO: usize = 4227;
+    pub const LISTING_NO: usize = 4228;
+    pub const APPENDIX_MODE: usize = 4229;
+    pub const LETTERSPACE_PERMILLE: usize = 4230;
+    pub const TOTAL_SLOTS: usize = 4240;
+}
+
+/// Well-known dimension register slots (`0..4096` e-TeX user `\dimen0..4095`, `4096..` internal parameters).
+pub struct DimenReg;
+impl DimenReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const HSIZE: usize = 4096;
+    pub const VSIZE: usize = 4097;
+    pub const PARINDENT: usize = 4098;
+    pub const HOFFSET: usize = 4099;
+    pub const VOFFSET: usize = 4100;
+    pub const PDF_PAGE_WIDTH: usize = 4101;
+    pub const PDF_PAGE_HEIGHT: usize = 4102;
+    pub const LINESKIP_LIMIT: usize = 4103;
+    pub const EMERGENCY_STRETCH: usize = 4104;
+    pub const HFUZZ: usize = 4105;
+    pub const VFUZZ: usize = 4106;
+    pub const OVERFULL_RULE: usize = 4107;
+    pub const MAX_DEPTH: usize = 4108;
+    pub const SPLIT_MAX_DEPTH: usize = 4109;
+    pub const BOX_MAX_DEPTH: usize = 4110;
+    pub const DELIMITER_SHORTFALL: usize = 4111;
+    pub const NULL_DELIMITER_SPACE: usize = 4112;
+    pub const SCRIPT_SPACE: usize = 4113;
+    pub const MATH_SURROUND: usize = 4114;
+    pub const PREDISPLAY_SIZE: usize = 4115;
+    pub const DISPLAY_WIDTH: usize = 4116;
+    pub const DISPLAY_INDENT: usize = 4117;
+    pub const HANG_INDENT: usize = 4118;
+    pub const PREV_DEPTH: usize = 4119;
+    pub const PAGE_GOAL: usize = 4120;
+    pub const PAGE_TOTAL: usize = 4121;
+    pub const PAGE_SHRINK: usize = 4122;
+    pub const PAGE_STRETCH: usize = 4123;
+    pub const PAGE_DEPTH: usize = 4124;
+    pub const PAGE_FIL_STRETCH: usize = 4125;
+    pub const PAGE_FILL_STRETCH: usize = 4126;
+    pub const PAGE_FILLL_STRETCH: usize = 4127;
+    pub const LAST_KERN: usize = 4128;
+    pub const PDF_HORIGIN: usize = 4129;
+    pub const PDF_VORIGIN: usize = 4130;
+    pub const PDF_PX_DIMEN: usize = 4131;
+    pub const PDF_MISC_DIMEN: usize = 4132;
+    pub const COLUMN_SEP: usize = 4133;
+    pub const COLUMN_SEP_RULE: usize = 4134;
+    pub const FULL_TEXTWIDTH: usize = 4135;
+    pub const TOTAL_SLOTS: usize = 4160;
+}
+
+/// Well-known glue register slots (`0..4096` e-TeX user `\skip0..4095`, `4096..` internal parameters).
+pub struct SkipReg;
+impl SkipReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const BASELINESKIP: usize = 4096;
+    pub const PARSKIP: usize = 4097;
+    pub const LINESKIP: usize = 4098;
+    pub const TOPSKIP: usize = 4099;
+    pub const ABOVE_DISPLAY_SKIP: usize = 4100;
+    pub const BELOW_DISPLAY_SKIP: usize = 4101;
+    pub const SPACE_SKIP: usize = 4102;
+    pub const ABOVE_DISPLAY_SHORT_SKIP: usize = 4103;
+    pub const BELOW_DISPLAY_SHORT_SKIP: usize = 4104;
+    pub const LEFT_SKIP: usize = 4105;
+    pub const RIGHT_SKIP: usize = 4106;
+    pub const SPLIT_TOPSKIP: usize = 4107;
+    pub const TAB_SKIP: usize = 4108;
+    pub const XSPACE_SKIP: usize = 4109;
+    pub const PARFILL_SKIP: usize = 4110;
+    pub const LAST_SKIP: usize = 4111;
+    pub const TOTAL_SLOTS: usize = 4128;
+}
+
+/// Math glue register slots (`0..4096` e-TeX user `\muskip0..4095`, `4096..` internal).
+pub struct MuskipReg;
+impl MuskipReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const THIN_MUSKIP: usize = 4096;
+    pub const MED_MUSKIP: usize = 4097;
+    pub const THICK_MUSKIP: usize = 4098;
+    pub const TOTAL_SLOTS: usize = 4112;
+}
+
+/// Token register slots (`0..4096` e-TeX user `\toks0..4095`, `4096..` internal `\output`, `\everypar`, `\everyeof`, etc.).
+pub struct ToksReg;
+impl ToksReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const OUTPUT: usize = 4096;
+    pub const EVERY_PAR: usize = 4097;
+    pub const EVERY_MATH: usize = 4098;
+    pub const EVERY_DISPLAY: usize = 4099;
+    pub const EVERY_HBOX: usize = 4100;
+    pub const EVERY_VBOX: usize = 4101;
+    pub const EVERY_JOB: usize = 4102;
+    pub const EVERY_CR: usize = 4103;
+    pub const ERR_HELP: usize = 4104;
+    pub const EVERY_EOF: usize = 4105;
+    pub const PDF_PAGES_ATTR: usize = 4106;
+    pub const PDF_PAGE_ATTR: usize = 4107;
+    pub const PDF_PAGE_RESOURCES: usize = 4108;
+    pub const PDF_PK_MODE: usize = 4109;
+    pub const PDF_MISC_TOKS: usize = 4110;
+    pub const TOTAL_SLOTS: usize = 4128;
+}
+
+/// Control sequence resolution inside `Eqtb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum CsBinding {
+    #[default]
+    Undefined,
+    Primitive(u16),
+    Macro(MacroId),
+    LetChar(char, CatCode),
+    CharDef(u16),
+    MathCharDef(u16),
+    CountDef(u16),
+    DimenDef(u16),
+    SkipDef(u16),
+    MuskipDef(u16),
+    ToksDef(u16),
+    FontDef(u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SaveEntry {
+    GroupBoundary(u32),
+    AfterGroupToken(Token),
+    Cs(CsId, CsBinding),
+    Cat(u32, CatCode),
+    Code(usize, i32),
+    MicrotypeCode(usize, i32),
+    Count(usize, i32),
+    Dimen(usize, Scaled),
+    Skip(usize, GlueSpec),
+    Muskip(usize, GlueSpec),
+    Toks(usize, Option<Arc<Vec<Token>>>),
+    BoxReg(usize, Option<Arc<BoxRegData>>),
+    MathFam(usize, u16),
+    Font(FontKey),
+    Color(u32),
+}
+
+impl Default for SaveEntry {
+    fn default() -> Self {
+        Self::GroupBoundary(0)
+    }
+}
+
+/// Copy-on-Write Equivalence Table (`Eqtb`) + lexical `SaveStack`.
+#[derive(Clone, Debug)]
+pub struct Eqtb {
+    pub(crate) cs_bindings: CowPageTable<CsBinding, 64>,
+    pub(crate) catcodes: CowPageTable<CatCode, 64>,
+    pub(crate) char_codes: CowPageTable<i32, 64>,
+    pub(crate) microtype_codes: CowPageTable<i32, 64>,
+    pub(crate) counts: CowPageTable<i32, 64>,
+    pub(crate) dimens: CowPageTable<Scaled, 64>,
+    pub(crate) skips: CowPageTable<GlueSpec, 64>,
+    pub(crate) muskips: CowPageTable<GlueSpec, 64>,
+    pub(crate) toks: CowPageTable<Option<Arc<Vec<Token>>>, 64>,
+    pub(crate) boxes: CowPageTable<Option<Arc<BoxRegData>>, 64>,
+    pub(crate) math_fams: CowPageTable<u16, 64>,
+    save_stack: CowPageTable<SaveEntry, 64>,
+    save_len: usize,
+    group_level: u32,
+    current_font: FontKey,
+    current_color_rgba: u32,
+}
+
+impl Default for Eqtb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Eqtb {
+    pub fn new() -> Self {
+        let mut catcodes = CowPageTable::new(CatCode::Other, 256);
+        for cp in 0u8..=127u8 {
+            let ch = cp as char;
+            catcodes.set(cp as usize, CatCode::default_for_char(ch));
+        }
+
+        // INITEX defaults for \mathcode, \delcode, \sfcode, \lccode, \uccode
+        let mut char_codes = CowPageTable::new(0i32, 1280);
+        for x in 0usize..256 {
+            let mc = match x as u8 {
+                b'A'..=b'Z' | b'a'..=b'z' => (x as i32) + 0x7100,
+                b'0'..=b'9' => (x as i32) + 0x7000,
+                _ => x as i32,
+            };
+            char_codes.set(CodeTable::MathCode as usize + x, mc);
+            let dc = if x == (b'.' as usize) { 0 } else { -1 };
+            char_codes.set(CodeTable::DelCode as usize + x, dc);
+            let sf = if (b'A'..=b'Z').contains(&(x as u8)) {
+                999
+            } else {
+                1000
+            };
+            char_codes.set(CodeTable::SfCode as usize + x, sf);
+            if (b'A'..=b'Z').contains(&(x as u8)) {
+                char_codes.set(CodeTable::LcCode as usize + x, (x as i32) + 32);
+                char_codes.set(CodeTable::UcCode as usize + x, x as i32);
+            } else if (b'a'..=b'z').contains(&(x as u8)) {
+                char_codes.set(CodeTable::LcCode as usize + x, x as i32);
+                char_codes.set(CodeTable::UcCode as usize + x, (x as i32) - 32);
+            }
+        }
+
+        let mut counts = CowPageTable::new(0i32, CountReg::TOTAL_SLOTS);
+        counts.set(CountReg::PAGE_NO, 1);
+        counts.set(CountReg::PRETOLERANCE, 100);
+        counts.set(CountReg::TOLERANCE, 200);
+        counts.set(CountReg::LINE_PENALTY, 10);
+        counts.set(CountReg::HYPHEN_PENALTY, 50);
+        counts.set(CountReg::EXHYPHEN_PENALTY, 50);
+        counts.set(CountReg::CLUB_PENALTY, 150);
+        counts.set(CountReg::WIDOW_PENALTY, 150);
+        counts.set(CountReg::LEFT_HYPHEN_MIN, 2);
+        counts.set(CountReg::RIGHT_HYPHEN_MIN, 3);
+        counts.set(CountReg::MAX_DEAD_CYCLES, 25);
+        counts.set(CountReg::HANG_AFTER, 1);
+        counts.set(CountReg::MAG, 1000);
+        counts.set(CountReg::ESCAPE_CHAR, b'\\' as i32);
+        counts.set(CountReg::ENDLINE_CHAR, b'\r' as i32);
+        counts.set(CountReg::YEAR, 2026);
+        counts.set(CountReg::MONTH, 11);
+        counts.set(CountReg::DAY, 30);
+        counts.set(CountReg::TIME, 720);
+        counts.set(CountReg::SPACE_FACTOR, 1000);
+        counts.set(CountReg::ETEX_VERSION, 2);
+        counts.set(CountReg::PDFTEX_VERSION, 140);
+        counts.set(CountReg::PDF_OUTPUT, 1);
+        counts.set(CountReg::PDF_MAJOR_VERSION, 1);
+        counts.set(CountReg::PDF_MINOR_VERSION, 7);
+        counts.set(CountReg::PDF_COMPRESS_LEVEL, 9);
+        counts.set(CountReg::PDF_OBJ_COMPRESS_LEVEL, 2);
+        counts.set(CountReg::PDF_DECIMAL_DIGITS, 3);
+        counts.set(CountReg::PDF_PK_RESOLUTION, 600);
+        counts.set(CountReg::PDF_GENTOUNICODE, 1);
+        counts.set(CountReg::INTERACTION_MODE, 2);
+        counts.set(CountReg::LAST_NODE_TYPE, -1);
+        counts.set(CountReg::COLUMN_COUNT, 1);
+
+        let mut dimens = CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
+        dimens.set(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295));
+        dimens.set(DimenReg::PDF_PAGE_HEIGHT, Scaled::from_pt_f64(794.96999));
+        dimens.set(DimenReg::HSIZE, Scaled::from_pt_f64(390.0));
+        dimens.set(DimenReg::FULL_TEXTWIDTH, Scaled::from_pt_f64(390.0));
+        dimens.set(DimenReg::COLUMN_SEP, Scaled::from_pt_f64(18.0));
+        dimens.set(DimenReg::VSIZE, Scaled::from_pt_f64(592.0));
+        dimens.set(DimenReg::HOFFSET, Scaled::from_pt_f64(112.1475));
+        dimens.set(DimenReg::VOFFSET, Scaled::from_pt_f64(92.0));
+        dimens.set(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0));
+        dimens.set(DimenReg::LINESKIP_LIMIT, Scaled::ZERO);
+        dimens.set(DimenReg::EMERGENCY_STRETCH, Scaled::from_pt_f64(12.0));
+        dimens.set(DimenReg::HFUZZ, Scaled::from_pt_f64(0.1));
+        dimens.set(DimenReg::VFUZZ, Scaled::from_pt_f64(0.1));
+        dimens.set(DimenReg::MAX_DEPTH, Scaled::from_pt_f64(4.0));
+        dimens.set(DimenReg::SPLIT_MAX_DEPTH, Scaled::MAX_DIMEN);
+        dimens.set(DimenReg::BOX_MAX_DEPTH, Scaled::MAX_DIMEN);
+        dimens.set(DimenReg::DISPLAY_WIDTH, Scaled::from_pt_f64(390.0));
+        dimens.set(DimenReg::PAGE_GOAL, Scaled::from_pt_f64(592.0));
+        dimens.set(DimenReg::PDF_HORIGIN, Scaled::from_pt_f64(72.27));
+        dimens.set(DimenReg::PDF_VORIGIN, Scaled::from_pt_f64(72.27));
+        dimens.set(DimenReg::PDF_PX_DIMEN, Scaled::from_pt_f64(1.00375));
+
+        let mut skips = CowPageTable::new(GlueSpec::ZERO, SkipReg::TOTAL_SLOTS);
+        skips.set(
+            SkipReg::BASELINESKIP,
+            GlueSpec::fixed(Scaled::from_pt_f64(12.0)),
+        );
+        skips.set(
+            SkipReg::PARSKIP,
+            GlueSpec::new(Scaled::ZERO, Scaled::ONE_PT, Scaled::ZERO),
+        );
+        skips.set(SkipReg::LINESKIP, GlueSpec::fixed(Scaled::ONE_PT));
+        skips.set(
+            SkipReg::TOPSKIP,
+            GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+        );
+        skips.set(
+            SkipReg::SPLIT_TOPSKIP,
+            GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+        );
+        skips.set(
+            SkipReg::ABOVE_DISPLAY_SKIP,
+            GlueSpec::new(
+                Scaled::from_pt_f64(10.0),
+                Scaled::from_pt_f64(2.0),
+                Scaled::from_pt_f64(5.0),
+            ),
+        );
+        skips.set(
+            SkipReg::BELOW_DISPLAY_SKIP,
+            GlueSpec::new(
+                Scaled::from_pt_f64(10.0),
+                Scaled::from_pt_f64(2.0),
+                Scaled::from_pt_f64(5.0),
+            ),
+        );
+        skips.set(SkipReg::PARFILL_SKIP, GlueSpec::hfil());
+
+        let muskips = CowPageTable::new(GlueSpec::ZERO, MuskipReg::TOTAL_SLOTS);
+        let mut microtype_codes = CowPageTable::new(0i32, 768);
+        for x in 0usize..256 {
+            microtype_codes.set(MicrotypeTable::EfCode as usize + x, 1000);
+        }
+
+        Self {
+            cs_bindings: CowPageTable::new(CsBinding::Undefined, 1024),
+            catcodes,
+            char_codes,
+            microtype_codes,
+            counts,
+            dimens,
+            skips,
+            muskips,
+            toks: CowPageTable::new(None, ToksReg::TOTAL_SLOTS),
+            boxes: CowPageTable::new(None, 4096),
+            math_fams: CowPageTable::new(0u16, 64),
+            save_stack: CowPageTable::new(SaveEntry::GroupBoundary(0), 128),
+            save_len: 0,
+            group_level: 0,
+            current_font: FontKey::default(),
+            current_color_rgba: 0x0000_00ff,
+        }
+    }
+
+    #[inline]
+    fn push_save(&mut self, entry: SaveEntry) {
+        self.save_stack.set(self.save_len, entry);
+        self.save_len += 1;
+    }
+
+    #[inline]
+    fn effective_global(&self, global: bool) -> bool {
+        let gd = self.count(CountReg::GLOBAL_DEFS);
+        if gd > 0 {
+            true
+        } else if gd < 0 {
+            false
+        } else {
+            global
+        }
+    }
+
+    pub fn begin_group(&mut self) {
+        self.push_save(SaveEntry::GroupBoundary(self.group_level));
+        self.group_level += 1;
+    }
+
+    pub fn push_aftergroup(&mut self, tok: Token) {
+        if self.group_level > 0 {
+            self.push_save(SaveEntry::AfterGroupToken(tok));
+        }
+    }
+
+    /// Ends current lexical group, restoring scoped mutations and returning any `\aftergroup` tokens.
+    pub fn end_group_with_aftergroup(&mut self) -> (bool, Vec<Token>) {
+        if self.group_level == 0 {
+            return (false, Vec::new());
+        }
+        let mut after_tokens = Vec::new();
+        while self.save_len > 0 {
+            self.save_len -= 1;
+            let entry = self.save_stack.get(self.save_len).clone();
+            match entry {
+                SaveEntry::GroupBoundary(prev_level) => {
+                    self.group_level = prev_level;
+                    after_tokens.reverse();
+                    return (true, after_tokens);
+                }
+                SaveEntry::AfterGroupToken(tok) => after_tokens.push(tok),
+                SaveEntry::Cs(id, prev) => self.cs_bindings.set(id.0 as usize, prev),
+                SaveEntry::Cat(cp, prev) => self.catcodes.set(cp as usize, prev),
+                SaveEntry::Code(idx, prev) => self.char_codes.set(idx, prev),
+                SaveEntry::MicrotypeCode(idx, prev) => self.microtype_codes.set(idx, prev),
+                SaveEntry::Count(idx, prev) => self.counts.set(idx, prev),
+                SaveEntry::Dimen(idx, prev) => self.dimens.set(idx, prev),
+                SaveEntry::Skip(idx, prev) => self.skips.set(idx, prev),
+                SaveEntry::Muskip(idx, prev) => self.muskips.set(idx, prev),
+                SaveEntry::Toks(idx, prev) => self.toks.set(idx, prev),
+                SaveEntry::BoxReg(idx, prev) => self.boxes.set(idx, prev),
+                SaveEntry::MathFam(idx, prev) => self.math_fams.set(idx, prev),
+                SaveEntry::Font(prev) => self.current_font = prev,
+                SaveEntry::Color(prev) => self.current_color_rgba = prev,
+            }
+        }
+        self.group_level = 0;
+        after_tokens.reverse();
+        (true, after_tokens)
+    }
+
+    pub fn end_group(&mut self) -> bool {
+        self.end_group_with_aftergroup().0
+    }
+
+    #[inline]
+    pub fn group_level(&self) -> u32 {
+        self.group_level
+    }
+
+    #[inline]
+    pub fn cs(&self, id: CsId) -> CsBinding {
+        *self.cs_bindings.get(id.0 as usize)
+    }
+
+    pub fn set_cs(&mut self, id: CsId, binding: CsBinding, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.cs(id);
+        if prev == binding {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Cs(id, prev));
+        }
+        self.cs_bindings.set(id.0 as usize, binding);
+    }
+
+    #[inline]
+    pub fn catcode(&self, ch: char) -> CatCode {
+        let cp = ch as u32;
+        if cp < 256 {
+            *self.catcodes.get(cp as usize)
+        } else if ch.is_alphabetic() {
+            CatCode::Letter
+        } else {
+            CatCode::Other
+        }
+    }
+
+    pub fn set_catcode(&mut self, ch: char, cat: CatCode, global: bool) {
+        let g = self.effective_global(global);
+        let cp = (ch as u32).min(255);
+        let prev = *self.catcodes.get(cp as usize);
+        if prev == cat {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Cat(cp, prev));
+        }
+        self.catcodes.set(cp as usize, cat);
+    }
+
+    #[inline]
+    pub fn code(&self, table: CodeTable, ch_code: usize) -> i32 {
+        *self.char_codes.get(table as usize + (ch_code & 0xff))
+    }
+
+    pub fn set_code(&mut self, table: CodeTable, ch_code: usize, val: i32, global: bool) {
+        let g = self.effective_global(global);
+        let idx = table as usize + (ch_code & 0xff);
+        let prev = *self.char_codes.get(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Code(idx, prev));
+        }
+        self.char_codes.set(idx, val);
+    }
+
+    #[inline]
+    pub fn char_to_microtype_slot(ch: char) -> Option<usize> {
+        let cp = ch as u32;
+        if cp < 128 {
+            Some(cp as usize)
+        } else {
+            match ch {
+                '\u{2013}' => Some(0x80), // en-dash
+                '\u{2014}' => Some(0x81), // em-dash
+                '\u{2018}' => Some(0x82), // left single quote
+                '\u{2019}' => Some(0x83), // right single quote
+                '\u{201c}' => Some(0x84), // left double quote
+                '\u{201d}' => Some(0x85), // right double quote
+                _ if cp < 256 => Some(cp as usize),
+                _ => None,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn microtype_code(&self, table: MicrotypeTable, ch_code: usize) -> i32 {
+        *self.microtype_codes.get(table as usize + (ch_code & 0xff))
+    }
+
+    pub fn set_microtype_code(
+        &mut self,
+        table: MicrotypeTable,
+        ch_code: usize,
+        val: i32,
+        global: bool,
+    ) {
+        let g = self.effective_global(global);
+        let idx = table as usize + (ch_code & 0xff);
+        let prev = *self.microtype_codes.get(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::MicrotypeCode(idx, prev));
+        }
+        self.microtype_codes.set(idx, val);
+    }
+
+    #[inline]
+    pub fn lpcode_for_char(&self, ch: char) -> i32 {
+        Self::char_to_microtype_slot(ch)
+            .map(|s| self.microtype_code(MicrotypeTable::LpCode, s))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn rpcode_for_char(&self, ch: char) -> i32 {
+        Self::char_to_microtype_slot(ch)
+            .map(|s| self.microtype_code(MicrotypeTable::RpCode, s))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn efcode_for_char(&self, ch: char) -> i32 {
+        Self::char_to_microtype_slot(ch)
+            .map(|s| self.microtype_code(MicrotypeTable::EfCode, s))
+            .unwrap_or(1000)
+    }
+
+    /// Populates standard `microtype` (`mt-cmr.cfg` / `mt-ptm.cfg`) optical margin protrusion
+    /// values (in thousandths of `1em`, scaled by `factor_permille / 1000`, default `1000`).
+    pub fn seed_default_microtype_protrusion(&mut self, factor_permille: i32, global: bool) {
+        let scale = |v: i32| -> i32 {
+            ((v as i64 * factor_permille as i64) / 1000).clamp(-1000, 1000) as i32
+        };
+        let lp_defaults: &[(char, i32)] = &[
+            ('(', 65),
+            ('[', 50),
+            ('"', 180),
+            ('`', 160),
+            ('\u{2018}', 160),
+            ('\u{201c}', 180),
+            ('A', 40),
+            ('J', 40),
+            ('T', 55),
+            ('V', 55),
+            ('W', 45),
+            ('Y', 55),
+            ('v', 40),
+            ('w', 35),
+            ('y', 40),
+        ];
+        let rp_defaults: &[(char, i32)] = &[
+            ('.', 195),
+            (',', 195),
+            (':', 140),
+            (';', 140),
+            ('!', 80),
+            ('?', 80),
+            ('-', 167),
+            ('\u{2013}', 150),
+            ('\u{2014}', 200),
+            (')', 65),
+            (']', 50),
+            ('\'', 160),
+            ('"', 180),
+            ('\u{2019}', 160),
+            ('\u{201d}', 180),
+            ('/', 100),
+            ('A', 40),
+            ('F', 40),
+            ('K', 35),
+            ('L', 50),
+            ('T', 55),
+            ('V', 55),
+            ('W', 45),
+            ('Y', 55),
+            ('k', 35),
+            ('r', 45),
+            ('t', 35),
+            ('v', 40),
+            ('w', 35),
+            ('y', 40),
+        ];
+        for &(ch, v) in lp_defaults {
+            if let Some(slot) = Self::char_to_microtype_slot(ch) {
+                self.set_microtype_code(MicrotypeTable::LpCode, slot, scale(v), global);
+            }
+        }
+        for &(ch, v) in rp_defaults {
+            if let Some(slot) = Self::char_to_microtype_slot(ch) {
+                self.set_microtype_code(MicrotypeTable::RpCode, slot, scale(v), global);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn count(&self, idx: usize) -> i32 {
+        *self.counts.get(idx)
+    }
+
+    pub fn set_count(&mut self, idx: usize, val: i32, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.count(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Count(idx, prev));
+        }
+        self.counts.set(idx, val);
+    }
+
+    #[inline]
+    pub fn dimen(&self, idx: usize) -> Scaled {
+        *self.dimens.get(idx)
+    }
+
+    pub fn set_dimen(&mut self, idx: usize, val: Scaled, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.dimen(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Dimen(idx, prev));
+        }
+        self.dimens.set(idx, val);
+    }
+
+    #[inline]
+    pub fn skip(&self, idx: usize) -> GlueSpec {
+        *self.skips.get(idx)
+    }
+
+    pub fn set_skip(&mut self, idx: usize, val: GlueSpec, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.skip(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Skip(idx, prev));
+        }
+        self.skips.set(idx, val);
+    }
+
+    #[inline]
+    pub fn muskip(&self, idx: usize) -> GlueSpec {
+        *self.muskips.get(idx)
+    }
+
+    pub fn set_muskip(&mut self, idx: usize, val: GlueSpec, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.muskip(idx);
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Muskip(idx, prev));
+        }
+        self.muskips.set(idx, val);
+    }
+
+    #[inline]
+    pub fn toks(&self, idx: usize) -> Option<&Arc<Vec<Token>>> {
+        self.toks.get(idx).as_ref()
+    }
+
+    pub fn set_toks(&mut self, idx: usize, val: Option<Arc<Vec<Token>>>, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.toks.get(idx).clone();
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Toks(idx, prev));
+        }
+        self.toks.set(idx, val);
+    }
+
+    #[inline]
+    pub fn box_reg(&self, idx: usize) -> Option<&Arc<BoxRegData>> {
+        self.boxes.get(idx).as_ref()
+    }
+
+    pub fn set_box_reg(&mut self, idx: usize, val: Option<Arc<BoxRegData>>, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.boxes.get(idx).clone();
+        if prev == val {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::BoxReg(idx, prev));
+        }
+        self.boxes.set(idx, val);
+    }
+
+    #[inline]
+    pub fn math_fam_font(&self, script_tier: usize, fam: usize) -> u16 {
+        *self.math_fams.get((script_tier.min(2) * 16) + (fam & 15))
+    }
+
+    pub fn set_math_fam_font(&mut self, script_tier: usize, fam: usize, font_id: u16, global: bool) {
+        let g = self.effective_global(global);
+        let idx = (script_tier.min(2) * 16) + (fam & 15);
+        let prev = *self.math_fams.get(idx);
+        if prev == font_id {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::MathFam(idx, prev));
+        }
+        self.math_fams.set(idx, font_id);
+    }
+
+    #[inline]
+    pub fn font(&self) -> FontKey {
+        self.current_font
+    }
+
+    pub fn set_font(&mut self, font: FontKey, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.current_font;
+        if prev == font {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Font(prev));
+        }
+        self.current_font = font;
+    }
+
+    #[inline]
+    pub fn color_rgba(&self) -> u32 {
+        self.current_color_rgba
+    }
+
+    pub fn set_color_rgba(&mut self, rgba: u32, global: bool) {
+        let g = self.effective_global(global);
+        let prev = self.current_color_rgba;
+        if prev == rgba {
+            return;
+        }
+        if !g && self.group_level > 0 {
+            self.push_save(SaveEntry::Color(prev));
+        }
+        self.current_color_rgba = rgba;
+    }
+
+    /// Sub-microsecond 128-bit deterministic state fingerprint across all CoW tables
+    /// and active lexical scope entries.
+    pub fn state_hash(&self) -> u128 {
+        let cs_h = self.cs_bindings.table_hash();
+        let cat_h = self.catcodes.table_hash();
+        let cod_h = self.char_codes.table_hash();
+        let mt_h = self.microtype_codes.table_hash();
+        let cnt_h = self.counts.table_hash();
+        let dim_h = self.dimens.table_hash();
+        let skp_h = self.skips.table_hash();
+        let msk_h = self.muskips.table_hash();
+        let tok_h = self.toks.table_hash();
+        let box_h = self.boxes.table_hash();
+        let fam_h = self.math_fams.table_hash();
+
+        let mut h1 = DetHasher::with_seed(0x243f_6a88_85a3_08d3);
+        let mut h2 = DetHasher::with_seed(0x1319_8a2e_0370_7344);
+        for h in [&mut h1, &mut h2] {
+            h.write_u64(cs_h);
+            h.write_u64(cat_h);
+            h.write_u64(cod_h);
+            h.write_u64(mt_h);
+            h.write_u64(cnt_h);
+            h.write_u64(dim_h);
+            h.write_u64(skp_h);
+            h.write_u64(msk_h);
+            h.write_u64(tok_h);
+            h.write_u64(box_h);
+            h.write_u64(fam_h);
+            h.write_u32(self.group_level);
+            h.write_usize(self.save_len);
+            for i in 0..self.save_len {
+                self.save_stack.get(i).hash(h);
+            }
+            self.current_font.hash(h);
+            h.write_u32(self.current_color_rgba);
+        }
+        ((h1.finish() as u128) << 64) | (h2.finish() as u128)
+    }
+
+    /// Diagnostics helper: total CoW blocks shared with another `Eqtb` snapshot.
+    pub fn shared_cow_blocks(&self, other: &Self) -> (usize, usize) {
+        let shared = self.cs_bindings.shared_blocks(&other.cs_bindings)
+            + self.catcodes.shared_blocks(&other.catcodes)
+            + self.char_codes.shared_blocks(&other.char_codes)
+            + self.microtype_codes.shared_blocks(&other.microtype_codes)
+            + self.counts.shared_blocks(&other.counts)
+            + self.dimens.shared_blocks(&other.dimens)
+            + self.skips.shared_blocks(&other.skips)
+            + self.muskips.shared_blocks(&other.muskips)
+            + self.toks.shared_blocks(&other.toks)
+            + self.boxes.shared_blocks(&other.boxes)
+            + self.math_fams.shared_blocks(&other.math_fams);
+        let total = self.cs_bindings.block_count()
+            + self.catcodes.block_count()
+            + self.char_codes.block_count()
+            + self.microtype_codes.block_count()
+            + self.counts.block_count()
+            + self.dimens.block_count()
+            + self.skips.block_count()
+            + self.muskips.block_count()
+            + self.toks.block_count()
+            + self.boxes.block_count()
+            + self.math_fams.block_count();
+        (shared, total)
+    }
+}

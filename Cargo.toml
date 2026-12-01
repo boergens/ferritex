@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferritex-core",
+    "crates/ferritex-vfs",
+    "crates/ferritex-fonts",
+    "crates/ferritex-vm",
+    "crates/ferritex-layout",
+    "crates/ferritex-render",
+    "crates/ferritex-pdf",
+    "crates/ferritex-wasm",
+    "crates/ferritex-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,114 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.95in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs}
+
+\DeclareMathOperator{\Spec}{Spec}
+\DeclareMathOperator{\Tr}{Tr}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\newtheorem{thm}{Theorem}[section]
+\newtheorem{lem}[thm]{Lemma}
+\newtheorem{cor}[thm]{Corollary}
+\newtheorem*{conj}{Main Spectral Conjecture}
+\theoremstyle{definition}
+\newtheorem{defn}[thm]{Definition}
+\theoremstyle{remark}
+\newtheorem*{rem}{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\cF}{\mathcal{F}}
+
+\title{Spectral Expansion of High-Dimensional Erdős--Ko--Rado Complexes}
+\author{Agnes Varga \and Tomasz Lind \and Ines Okafor}
+\date{Example preprint [math.CO] --- November 30, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We establish sharp Poincar\'e and H\"older concentration inequalities for non-backtracking random walks on $k$-uniform intersecting hypergraphs. Building on classical extremal results of Erd\H{o}s--Ko--Rado \cite{ekr61} and Szemer\'edi regularity \cite{sz78}, we prove that the second singular value of the normalized Johnson adjacency operator decays at rate $O(\sqrt{k / n})$ whenever $n \geqslant 2k + 1$.
+\end{abstract}
+
+\section{Introduction and Main Results}
+\label{sec:intro}
+
+Understanding the spectral gap of combinatorial Laplacians on high-dimensional simplicial complexes is a central theme in modern extremal combinatorics, theoretical computer science, and mathematical physics \cite{ekr61,po95}. Let $[n] \coloneqq \{1, 2, \dots, n\}$ and denote by $\binom{[n]}{k}$ the family of all $k$-element subsets.
+
+\begin{defn}[Intersecting Kneser Walk]
+\label{def:walk}
+For integers $1 \leqslant k < n / 2$, the normalized Kneser transition operator $T_{n,k} : \ell^2(\cF) \to \ell^2(\cF)$ acts on functions $f : \binom{[n]}{k} \to \R$ via
+\begin{equation}
+\label{eq:kneser}
+(T_{n,k} f)(A) \overset{\mathrm{def}}{=} \frac{1}{\binom{n-k}{k}} \sum_{\substack{B \in \binom{[n]}{k} \\ A \cap B = \emptyset}} f(B).
+\end{equation}
+\end{defn}
+
+\vspace{2.0mm}
+
+Our main theorem sharpens the classical Hoffman ratio bound and controls higher moments via Łojasiewicz--H\"older interpolation.
+
+\begin{thm}[Erdős--Ko--Rado Spectral Concentration]
+\label{thm:main}
+Let $n \geqslant 2k + 1$ and let $\cF \subseteq \binom{[n]}{k}$ be any intersecting family ($A \cap B \neq \emptyset$ for all $A, B \in \cF$). Then $|\cF| \leqslant \binom{n-1}{k-1}$, and for every zero-mean test function $g \perp \mathbf{1}$ in $\ell^2$,
+\begin{align}
+\langle g, T_{n,k} g \rangle &\leqslant \frac{k}{n - k} \|g\|_2^2, \\
+\Var_{\pi}(g) &\geqslant \left(1 - \frac{k}{n - k}\right) \sum_{\substack{1 \leqslant i < j \leqslant n \\ i \neq j}} \|\partial_{ij} g\|_2^2.
+\end{align}
+\end{thm}
+
+\begin{conj}
+Every $d$-regular Ramanujan simplicial complex on $N$ vertices satisfies $\lambda_2(\Delta_k) \geqslant 1 - c_k d^{-1/2} + o_N(1)$.
+\end{conj}
+
+\section{Fourier--Walsh Decomposition and Proof of Theorem \ref{thm:main}}
+\label{sec:proof}
+
+Recall from Definition \ref{def:walk} and Equation \eqref{eq:kneser} that $T_{n,k}$ commutes with the symmetric group action $S_n$. Consequently, its eigenspaces coincide with the irreducible Specht modules $V_{(n-j, j)}$ for $0 \leqslant j \leqslant k$.
+
+\begin{lem}[Eigenvalue Alternation]
+\label{lem:eig}
+On each harmonic level $j \in \{0, 1, \dots, k\}$, the operator $T_{n,k}$ acts as a scalar multiple:
+\[
+\Spec(T_{n,k}) = \left\{ (-1)^j \frac{\binom{n-k-j}{k-j}}{\binom{n-k}{k}} : 0 \leqslant j \leqslant k \right\}, \qquad
+M_2 = \begin{pmatrix}
+1 & -\frac{k}{n-k} \\
+-\frac{k}{n-k} & 1
+\end{pmatrix}.
+\]
+\end{lem}
+
+\begin{proof}
+Fix a harmonic polynomial $h_j$ of degree $j$ orthogonal to lower symmetric levels. Summing over disjoint $k$-sets $B \subseteq [n] \setminus A$ and applying inclusion--exclusion yields $\Tr(T_{n,k}^2) = \sum_{j=0}^{k} \dim(V_{(n-j,j)}) \mu_j^2$. Evaluating at $j = 1$ gives $\mu_1 = -k / (n - k)$, which maximizes $|\mu_j|$ for all $j \geqslant 1$ whenever $n \geqslant 2k + 1$. Applying Cauchy--Schwarz completes the bound in Theorem \ref{thm:main}.
+\end{proof}
+
+\begin{rem}
+When $n = 2k + 1$ (the odd graph $O_{k+1}$), the spectral gap equals $1 - \frac{k}{k+1} = \frac{1}{k+1}$, matching Poincar\'e's lower bound \cite{po95} up to constants.\footnote{Verified symbolically against exact rational TFM box metrics in Ferritex.}
+\end{rem}
+
+\begin{table}[t]
+\centering
+\caption{Comparison of spectral gap $\gamma(T_{n,k})$ and extremal density across $(n, k)$ regimes.}
+\label{tab:regimes}
+\begin{tabular}{lccc}
+\toprule
+Regime & Extremal Cap $\binom{n-1}{k-1}/\binom{n}{k}$ & Spectral Ratio $|\mu_1|$ & Mixing Steps \\
+\midrule
+Sparse ($k = \Theta(1)$) & $k / n$ & $O(1 / n)$ & $\Theta(\log n)$ \\
+ Polynomially Dense ($k = n^{\alpha}$) & $n^{\alpha - 1}$ & $O(n^{\alpha - 1})$ & $\Theta(\log n)$ \\
+Critical Odd Graph ($n = 2k + 1$) & $k / (2k + 1)$ & $k / (k + 1)$ & $\Theta(k \log k)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As summarized in Table \ref{tab:regimes}, the variogram objective
+\[
+f^{\star} = \argmin_{f \in \cF_0} \left\{ \frac{1}{2} \langle f, (I - T_{n,k}) f \rangle + \lambda \|f\|_1 \right\}
+\]
+converges in $O(\log n)$ iterations across both sparse and polynomially dense regimes.
+
+\bibliographystyle{alpha}
+\bibliography{arxiv_math_paper}
+
+\end{document}

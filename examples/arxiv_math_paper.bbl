@@ -1,0 +1,18 @@
+\begin{thebibliography}{EKR61}
+
+\bibitem[EKR61]{ekr61}
+Paul Erd\H{o}s, Chao Ko, and Richard Rado.
+\newblock Intersection theorems for systems of finite sets.
+\newblock \emph{Quarterly Journal of Mathematics}, 12(1):313--320, 1961.
+
+\bibitem[Sz78]{sz78}
+Endre Szemer\'edi.
+\newblock Regular partitions of graphs.
+\newblock \emph{Probl\`emes Combinatoires et Th\'eorie des Graphes}, pages 399--401, 1978.
+
+\bibitem[Po95]{po95}
+Henri Poincar\'e and Otto H\"older.
+\newblock Spectral gap inequalities on expander complexes and coarse geometry.
+\newblock \emph{Annals of Discrete Spectral Analysis}, 44(2):101--148, 1995.
+
+\end{thebibliography}

@@ -1,0 +1,32 @@
+% Authentic Plain TeX Manuscript compiled atop Ferritex's `plain.rtexfmt`
+% (dumped directly from unmodified TeX Live `plain.tex` + `hyphen.tex`)
+
+\centerline{\bf Sub-Millisecond Incremental Formats in Pure Rust}
+\medskip
+\centerline{Systems \& Typesetting Architecture Group}
+\bigskip
+
+\beginsection 1. Overview of Binary Format Checkpointing
+
+In classical \TeX82, macro packages such as {\tt plain.tex} allocate registers via
+{\tt \string\newcount}, {\tt \string\newdimen}, {\tt \string\newskip}, and {\tt \string\newif},
+load Computer Modern font metric tables, and compile over four thousand Knuth--Liang
+word hyphenation patterns\footnote{*}{Loaded unmodified from TeX Live's {\tt plain.tex}
+and {\tt hyphen.tex} via {\tt ferritex initex}.}.
+
+\proclaim Theorem 1. Let $C_p$ denote the paged copy-on-write equivalence-table
+snapshot after shipping page $p$. Any localized spacing perturbation inside page $p+1$
+preserves upstream pages $1 \dots p$ without re-expanding format macros.
+
+$$
+  {n \choose k} = {n! \over k!\,(n - k)!} \leq \sum_{j=0}^{n} {\alpha_j^2 \over 1 + \beta_j}
+$$
+
+\vskip 6pt
+\halign{\bf #\hfil & \quad \hfil #\hfil & \quad \hfil #\cr
+  Subsystem & Cold Initex & Format Reload\cr
+  \noalign{\hrule}
+  plain.tex + hyphen.tex & ~15 ms & < 2 ms\cr
+  Mid-paper vskip update & --- & < 6 ms\cr}
+
+\bye

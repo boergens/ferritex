@@ -1,0 +1,18 @@
+\begin{thebibliography}{Vas+17}
+
+\bibitem[Vas+17]{vaswani17}
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan~N. Gomez, \L{}ukasz Kaiser, and Illia Polosukhin.
+\newblock Attention is all you need.
+\newblock \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 30:5998--6008, 2017.
+
+\bibitem[Dao+22]{dao22}
+Tri Dao, Daniel~Y. Fu, Stefano Ermon, Atri Rudra, and Christopher R\'e.
+\newblock FlashAttention: Fast and memory-efficient exact attention with IO-awareness.
+\newblock \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 35:16344--16359, 2022.
+
+\bibitem[Tri+24]{tri24}
+Tri Dao and Albert Gu.
+\newblock Transformers are SSMs: Generalized models and efficient algorithms through structured state space duality.
+\newblock \emph{International Conference on Machine Learning (ICML)}, pages 10041--10071, 2024.
+
+\end{thebibliography}

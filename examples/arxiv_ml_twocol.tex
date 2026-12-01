@@ -1,0 +1,139 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage{icml2024}
+\usepackage{amsmath,amssymb,amsthm,booktabs}
+\usepackage{xcolor,graphicx,subcaption,tikz}
+\usepackage{hyperref,cleveref}
+
+\graphicspath{{figs/}}
+\definecolor{accentblue}{HTML}{1D4ED8}
+\definecolor{deepnavy}{RGB}{30,58,138}
+\colorlet{softfill}{accentblue!10}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accentblue,
+  citecolor=teal!85!black,
+  urlcolor=purple!85!black
+}
+
+\DeclareMathOperator{\Diag}{Diag}
+\DeclareMathOperator{\Softmax}{Softmax}
+\newtheorem{thm}{Theorem}[section]
+
+\title{Flash-Spectral Attention: Sub-Quadratic Sequence Modeling via Block-Toeplitz Sketching}
+\author{Mira Castell \and Jonas Brecht \and Lena Ortiz}
+\date{Proceedings of ICML 2026 --- Preprint v1}
+
+\begin{document}
+
+\twocolumn[
+\maketitle
+\begin{abstract}
+Long-context Transformer inference remains bottlenecked by quadratic $O(N^2 d)$ attention memory traffic \cite{vaswani17,dao22}. We introduce \textbf{Flash-Spectral Attention}, an IO-aware operator that fuses causal block-diagonal tiles with low-rank Chebyshev spectral sketches. As shown in \Cref{fig:arch} and \Cref{fig:panels}, our kernel reduces HBM bandwidth by $4.3\times$ at context length $N = 128\mathrm{K}$ while matching exact softmax perplexity within $0.02$ bits-per-byte (\href{https://arxiv.org/abs/2611.30999}{arXiv:2611.30999}; code at \url{https://github.com/ferritex/flash-spectral}).
+\end{abstract}
+]
+
+\section{Introduction}
+\label{sec:intro}
+
+Scaling causal self-attention beyond $N = 32\mathrm{K}$ tokens requires balancing local token-to-token fidelity against global long-range recall \cite{vaswani17,tri24}. Given query, key, and value projections $Q, K, V \in \mathbb{R}^{N \times d}$, standard causal attention computes
+\begin{equation}
+\label{eq:softmax}
+\mathcal{A}(Q, K, V) = \Diag(\ell)^{-1} \exp\!\left(\frac{Q K^{\top}}{\sqrt{d}} + M_{\mathrm{causal}}\right) V.
+\end{equation}
+\vspace{2.0mm}
+Directly materializing the $N \times N$ score matrix incurs $\Theta(N^2)$ HBM reads and writes \cite{dao22}. Our key insight---\fcolorbox{accentblue!55}{softfill}{hybrid tile + spectral fusion}---decomposes $M_{\mathrm{causal}}$ into exact SRAM window blocks plus a $r$-rank Walsh--Chebyshev basis.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.88]
+\tikzset{
+  stage/.style={draw=accentblue!80!black, fill=accentblue!10, rounded corners=3pt, minimum width=1.65cm, minimum height=0.58cm},
+  sumbox/.style={draw=teal!80!black, fill=teal!12, circle, minimum size=0.52cm}
+}
+\node[stage] (inp) at (0, 1.55) {Tokens $X$};
+\node[stage] (tile) at (-1.35, 0.35) {SRAM Tile};
+\node[stage] (spec) at (1.35, 0.35) {Chebyshev $\Phi_r$};
+\node[sumbox] (fuse) at (0, -0.78) {$+$};
+\node[stage] (out) at (0, -1.82) {Output $O$};
+\draw[->, thick, deepnavy] (inp) -- (tile);
+\draw[->, thick, deepnavy] (inp) -- (spec);
+\draw[->, thick, teal!80!black] (tile) -- (fuse);
+\draw[->, thick, teal!80!black] (spec) -- (fuse);
+\draw[->, thick, accentblue] (fuse) -- (out);
+\foreach \h in {-1.2, -0.4, 0.4, 1.2} {
+  \draw[fill=orange!35, draw=orange!80!black] (\h, 2.30) circle (2.6pt);
+}
+\end{tikzpicture}
+\caption{Overview of the Flash-Spectral pipeline fusing exact SRAM window tiles with Chebyshev spectral projections across multi-head inputs.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Spectral Approximation Guarantee}
+\label{sec:theory}
+
+As illustrated in \Cref{fig:arch}, off-diagonal causal interactions decay smoothly in frequency space whenever key embeddings have bounded coherence.\footnote{All attention tiles execute in a single fused register pass without intermediate HBM spills.}
+
+\begin{thm}[Chebyshev Tail Bound]
+\label{thm:tail}
+For any unit-norm queries and keys $\|q_i\|_2, \|k_j\|_2 \leqslant 1$ with inverse temperature $\beta = d^{-1/2}$, a degree-$r$ Chebyshev polynomial approximation $\widetilde{A}_r$ satisfies
+\begin{equation}
+\label{eq:bound}
+\|\mathcal{A}(Q,K,V) - \widetilde{\mathcal{A}}_r(Q,K,V)\|_{\infty} \leqslant 2 \left(\frac{e \beta}{2 r}\right)^r \|V\|_{\infty}.
+\end{equation}
+\end{thm}
+
+Combining \Cref{eq:softmax,eq:bound} guarantees exponential convergence as sketch rank $r$ grows logarithmically with sequence length $N$.
+
+\begin{figure*}[t]
+\centering
+\begin{subfigure}[b]{0.31\textwidth}
+\centering
+\includegraphics[width=0.95\linewidth]{attn_heatmap}
+\caption{Causal block-sparse attention map.}
+\label{fig:heat}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.31\textwidth}
+\centering
+\includegraphics[width=0.95\linewidth]{token_spectrum.jpg}
+\caption{Singular value decay across heads.}
+\label{fig:spec}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.31\textwidth}
+\centering
+\includegraphics[width=0.95\linewidth]{scaling_curve.pdf}
+\caption{Validation loss scaling vs.\ FLOPs.}
+\label{fig:scale}
+\end{subfigure}
+\caption{Empirical evaluation at $N = 128\mathrm{K}$ context length: \cref{fig:heat} visualizes fused causal attention weights (PNG XObject), \cref{fig:spec} plots head spectrum decay (JPEG XObject), and \cref{fig:scale} compares compute-optimal scaling laws (embedded vector PDF Form XObject).}
+\label{fig:panels}
+\end{figure*}
+
+\section{Empirical Throughput and Scaling}
+\label{sec:exp}
+
+We evaluate Flash-Spectral Attention against FlashAttention-2 \cite{dao22} and Mamba-2 state-space baselines \cite{tri24} across context lengths from $8\mathrm{K}$ to $128\mathrm{K}$ tokens. \Cref{fig:panels} summarizes attention sparsity (\cref{fig:heat}), head singular spectra (\cref{fig:spec}), and end-to-end validation perplexity (\cref{fig:scale}).
+
+\begin{table}[h]
+\centering
+\caption{Wall-clock forward+backward kernel latency and perplexity at $N = 128\mathrm{K}$.}
+\label{tab:perf}
+\begin{tabular}{lccc}
+\toprule
+Method & Latency & HBM Reads & PPL \\
+\midrule
+Dense Softmax \cite{vaswani17} & $148.2\,\mathrm{ms}$ & $64.0\,\mathrm{GB}$ & $6.14$ \\
+FlashAttention-2 \cite{dao22} & $41.6\,\mathrm{ms}$ & $8.2\,\mathrm{GB}$ & $6.14$ \\
+Flash-Spectral ($r = 32$) & $9.7\,\mathrm{ms}$ & $1.9\,\mathrm{GB}$ & $6.15$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As reported in \autoref{tab:perf}, setting sketch rank $r = 32$ achieves $4.29\times$ speedup over FlashAttention-2 while preserving perplexity within $0.01$ on PG-19 books, consistent with \Cref{thm:tail} in \autoref{sec:theory}.
+
+\bibliographystyle{alpha}
+\bibliography{arxiv_ml_twocol}
+
+\end{document}
