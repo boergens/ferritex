@@ -13204,15 +13204,16 @@ Wrong
             &vfs,
         );
         let snap = vm.build_format_snapshot("pdflatex", ini_bytes);
-        // expl3-code.tex is still not loaded cleanly: after the \endcsname fix the
-        // boot gets into the variant generator, where a \gdef inside a group is undone at
-        // the group's end because the save stack does not retain global values (texcore
-        // case `group_global_after_local`), and \fontdimen-based intarrays do not work. Its
-        // diagnostics, and those of expl3.ltx that follow from it (a runaway argument now
-        // stops at the end of expl3-code.tex as in TeX, so expl3.ltx runs without expl3),
-        // are tolerated here until then; any other file must be clean.
+        // The boot is clean except for the Greek hyphenation loaders: Ferritex's lexer reads
+        // UTF-8 as characters, so `loadhyph-grc/-el-*.tex` take their Unicode-engine branch
+        // (pdfTeX reads bytes) and set \lccode of code points above 255.
+        const TOLERATED: &[&str] = &[
+            "loadhyph-grc.tex",
+            "loadhyph-el-monoton.tex",
+            "loadhyph-el-polyton.tex",
+        ];
         let diags: Vec<_> = vm.diagnostics.iter()
-            .filter(|d| d.file != "expl3-code.tex" && d.file != "expl3.ltx")
+            .filter(|d| !TOLERATED.contains(&d.file.as_str()))
             .collect();
         assert_eq!(
             diags.len(),
