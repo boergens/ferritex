@@ -812,15 +812,20 @@ fn try_knuth_plass(
             };
             let total = a.total_demerits + d;
             let key = (fit, line_class(line_num));
+            // §855 `if d<=minimal_demerits[fit_class]`: on a tie the active node examined
+            // later (the newer one: §850 with `easy_line=0` appends new nodes at the end of
+            // the active list) wins.
             match best.iter_mut().find(|(k, _, _)| *k == key) {
-                Some(slot) if slot.1 <= total => {}
+                Some(slot) if slot.1 < total => {}
                 Some(slot) => *slot = (key, total, ai),
                 None => best.push((key, total, ai)),
             }
             minimum = minimum.min(total);
         }
 
-        // §836: create new active nodes for the classes within \adjdemerits of the best.
+        // §836: create new active nodes for the classes within \adjdemerits of the best, from
+        // very loose to tight.
+        best.sort_by_key(|&((fit, class), _, _)| (class, fit));
         let mut new_nodes = Vec::new();
         if minimum < AWFUL_BAD {
             let limit = minimum + (params.adj_demerits as i64).abs();
