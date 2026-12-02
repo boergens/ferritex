@@ -183,6 +183,9 @@ pub struct PageCarryover {
     pub left_margin_extra: Scaled,
     pub right_margin_extra: Scaled,
     pub suppress_next_indent: bool,
+    /// Horizontal mode resumed after a display (tex.web §1200) with nothing added yet: a
+    /// display here starts without a paragraph line (§1145), `\par` ends the empty paragraph.
+    pub resumed_after_display: bool,
     /// Two-column state (`0` = left/single column, `1` = right column while `col1_*` holds left column).
     pub active_column: u8,
     pub col1_vitems: Vec<VItem>,

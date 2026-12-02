@@ -11,7 +11,9 @@ use ferritex_core::FontKey;
 use ferritex_fonts::{FontSystem, ParsedPfb, TfmFont};
 use ferritex_vfs::VirtualFileSystem;
 
+use crate::glyph_unicode::glyph_unicode;
 use crate::glyphs::{candidates, combining_mark, decompose, AccentPos};
+use ferritex_core::math_glyphs::raw_glyph_code;
 use crate::type1::Type1Program;
 
 /// Fonts tried, in order, for characters the run's own font cannot draw.
@@ -303,6 +305,42 @@ impl<'a> PdfFonts<'a> {
         let key = (tfm_id, ch);
         if let Some(r) = self.memo.get(&key) {
             return *r;
+        }
+        if let Some(code) = raw_glyph_code(ch) {
+            // A glyph addressed by its TFM code (math typesetting): the font program's
+            // built-in encoding names it; the ToUnicode text is pdfTeX's (glyphtounicode.tex).
+            let found = self.load(tfm).and_then(|fi| {
+                let font = &mut self.embedded[fi];
+                let name = font
+                    .program
+                    .builtin
+                    .iter()
+                    .find(|(c, _)| *c == code)
+                    .map(|(_, n)| n.clone())?;
+                let text = glyph_unicode(tfm, &name).unwrap_or("");
+                let pdf_code = font.code_for(&name, text)?;
+                Some(Resolved {
+                    glyphs: vec![Placed {
+                        font: fi,
+                        code: pdf_code,
+                        dx: 0.0,
+                        dy: 0.0,
+                    }],
+                    advance: font.width(&name),
+                })
+            });
+            let idx = match found {
+                Some(r) => {
+                    self.resolved.push(r);
+                    Some((self.resolved.len() - 1) as u32)
+                }
+                None => {
+                    self.missing.insert((tfm.to_string(), ch));
+                    None
+                }
+            };
+            self.memo.insert(key, idx);
+            return idx;
         }
         // Text extraction gives a ligature's letters (as pdfTeX's ToUnicode does for the
         // `fi`, `ffl`, ... glyphs).

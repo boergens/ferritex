@@ -13,10 +13,11 @@ use ferritex_vfs::VirtualFileSystem;
 use crate::color::{parse_pdf_color_cmd, ColorPalette};
 use crate::lexer::{InputFrame, ScannerState};
 use crate::limits::{ResourceLimits, RunGuard, RunStop};
-use crate::math_ast::{decode_knuth_mathchar, MathAccentKind, MathAtom, MathAtomKind, MathNode};
+use crate::math_ast::{DisplayKind, DisplayRow, MathEnv, MathFormula};
 use crate::tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzLabelSpec};
 use crate::transcript::{Selector, Transcript};
 
+mod math;
 mod scan;
 use ferritex_core::eqtb::{reg_slot, slot_reg};
 use scan::Level;
@@ -31,7 +32,7 @@ pub enum ColAlign {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TableCellSegment {
     Text { text: String, bold: bool },
-    Math(Vec<MathNode>),
+    Math(MathFormula),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1336,56 +1337,64 @@ static TOKS_PARAMS: &[(&str, usize)] = &[
     ("pdfpkmode", ToksReg::PDF_PK_MODE),
 ];
 
+/// Arena size below which macro collection never runs.
+const MACRO_GC_MIN: usize = 200_000;
+
 /// Control sequences the native math parser handles by name. When a format booted from
 /// latex.ltx defines one of them as a macro (`\sqrt` with `\@ifnextchar`), math mode leaves
 /// it unexpanded for the native parser as long as it still has the format's definition, as
 /// the native layer takes over `\section` & co.: the math parser does not execute
 /// assignments such as `\futurelet` inside math. A user's redefinition expands as usual.
-/// Generated from the match arms of `parse_math_atom`; keep the two in step.
-/// Arena size below which macro collection never runs.
-const MACRO_GC_MIN: usize = 200_000;
-
+/// Generated from the match arms of `vm/math.rs` (`math_control_sequence`, `composite`,
+/// `log_like`) and the names handled before; keep them in step.
 const NATIVE_MATH_NAMES: &[&str] = &[
-    " ", "!", ",", ":", ";", ">", "Bigl", "Bigr",
-    "Box", "Call", "Delta", "Gamma", "Im", "Lambda", "Leftarrow", "Leftrightarrow",
-    "Longleftarrow", "Longleftrightarrow", "Longrightarrow", "Omega", "Phi", "Pi", "Pr", "Psi",
-    "Re", "Rightarrow", "SI", "Sigma", "Theta", "Upsilon", "Vert", "Xi",
-    "abs", "aleph", "alpha", "ang", "approx", "arg", "argmax", "argmin",
-    "ast", "backslash", "bar", "begin", "beta", "bf", "bigcap", "bigcup",
-    "biggl", "biggr", "bigl", "bigoplus", "bigotimes", "bigr", "bigsqcup", "bigvee",
-    "bigwedge", "binom", "blacksquare", "bm", "bmod", "boldsymbol", "bot", "bra",
-    "braket", "bullet", "cap", "cdot", "cdots", "chi", "circ", "coloneq",
-    "coloneqq", "cong", "coprod", "cos", "cup", "dbinom", "dd", "ddot",
-    "ddots", "deg", "delimiter", "delta", "det", "dfrac", "dim", "displaystyle",
-    "div", "dot", "dots", "dv", "dyad", "ell", "emptyset", "epsilon",
-    "eqqcolon", "equiv", "eta", "ev", "exists", "exp", "forall", "frac",
-    "gamma", "gcd", "ge", "geq", "geqslant", "gets", "gg", "gtrsim",
-    "hat", "hbar", "hbox", "hom", "hookrightarrow", "hskip", "iff", "iiint",
-    "iint", "impliedby", "implies", "in", "inf", "infty", "innerproduct", "int",
-    "iota", "ip", "kappa", "ker", "kern", "ket", "ketbra", "lVert",
-    "label", "lambda", "land", "langle", "lbrace", "lceil", "ldots", "le",
-    "left", "leftarrow", "leftrightarrow", "leq", "leqslant", "lesssim", "lfloor", "lim",
-    "liminf", "limits", "limsup", "ll", "ln", "lnot", "log", "longleftarrow",
-    "longleftrightarrow", "longmapsto", "longrightarrow", "lor", "lvert", "mapsto", "mathaccent", "mathbb",
-    "mathbf", "mathbin", "mathcal", "mathchar", "mathchoice", "mathclose", "mathfrak", "mathit",
-    "mathop", "mathopen", "mathpunct", "mathrel", "mathrm", "mathscr", "mathsf", "mathtt",
-    "matrixel", "max", "mbox", "medspace", "mel", "mid", "middle", "min",
-    "mkern", "models", "mp", "mskip", "mu", "nabla", "ne", "neg",
-    "negthinspace", "neq", "ni", "nmid", "nolimits", "nonumber", "norm", "not",
-    "notag", "notin", "nu", "num", "oint", "omega", "ominus", "operatorname",
-    "oplus", "otimes", "overbrace", "overline", "overset", "parallel", "partial", "pdv",
-    "perp", "phi", "pi", "pm", "pmod", "prec", "preceq", "prod",
-    "propto", "psi", "qquad", "qty", "quad", "rVert", "radical", "rangle",
-    "rbrace", "rceil", "rfloor", "rho", "right", "rightarrow", "rvert", "scriptstyle",
-    "setminus", "si", "sigma", "sim", "simeq", "sin", "smallsetminus", "sqcap",
-    "sqcup", "sqrt", "square", "star", "subset", "subseteq", "subsetneq", "substack",
-    "succ", "succeq", "sum", "sup", "supset", "supseteq", "supsetneq", "tag",
-    "tan", "tau", "tbinom", "text", "textnormal", "textrm", "textstyle", "textup",
-    "tfrac", "theta", "thickspace", "thinspace", "tilde", "times", "to", "top",
-    "triangle", "triangleq", "twoheadrightarrow", "underbrace", "underset", "unit", "upsilon", "varepsilon",
-    "varnothing", "varphi", "varpi", "varrho", "varsigma", "vartheta", "vdash", "vdots",
-    "vec", "vee", "wedge", "widehat", "widetilde", "wp", "xi", "zeta",
-    "{", "|", "}",
+    " ", "!", ")", ",", ":", ";", ">", "Big", "Bigg", "Biggm", "Biggr", "Bigl",
+    "Bigm", "Bigr", "Box", "Call", "Coloneqq", "DOTSB", "DOTSI", "DOTSX", "Delta", "Gamma", "Im",
+    "Lambda", "Leftarrow", "Leftrightarrow", "Longleftarrow", "Longleftrightarrow",
+    "Longrightarrow", "Omega", "Phi", "Pi", "Pr", "Psi", "Re", "Relbar", "Rightarrow", "SI",
+    "Sigma", "Theta", "Upsilon", "Vert", "Xi", "]", "_", "above", "abovewithdelims", "abs",
+    "aleph", "allowbreak", "alpha", "ang", "approx", "arccos", "arcsin", "arctan", "arg", "argmax",
+    "argmin", "ast", "atop", "atopwithdelims", "backslash", "bar", "begin", "beta", "bf", "bigcap",
+    "bigcup", "bigg", "biggl", "biggm", "biggr", "bigl", "bigm", "bigoplus", "bigotimes", "bigr",
+    "bigsqcup", "bigvee", "bigwedge", "binom", "blacksquare", "bm", "bmod", "boldmath",
+    "boldsymbol", "bot", "bowtie", "boxed", "bra", "brace", "brack", "braket", "bullet", "cal",
+    "cap", "cdot", "cdots", "cfrac", "chi", "choose", "circ", "colon", "coloneq", "coloneqq",
+    "color", "colorbox", "cong", "coprod", "cos", "cosh", "cot", "coth", "cr", "crcr", "csc",
+    "cup", "dbinom", "dblcolon", "dd", "ddot", "ddots", "deg", "delimiter", "delta", "derivative",
+    "det", "dfrac", "differential", "dim", "displaylimits", "displaystyle", "div", "dot", "doteq",
+    "dots", "dotsb", "dotsi", "dotsm", "dv", "dyad", "ell", "emph", "emptyset", "end", "enskip",
+    "enspace", "ensuremath", "epsilon", "eqcolon", "eqqcolon", "equiv", "eta", "ev", "exists",
+    "exp", "fam", "fbox", "forall", "frac", "gamma", "gcd", "ge", "genfrac", "geq", "geqslant",
+    "gets", "gg", "gtrsim", "hat", "hbar", "hbox", "hom", "hookleftarrow", "hookrightarrow",
+    "hphantom", "hskip", "hspace", "iff", "iiint", "iint", "impliedby", "implies", "in", "inf",
+    "infty", "injlim", "innerproduct", "int", "intertext", "iota", "ip", "it", "joinrel", "kappa",
+    "ker", "kern", "ket", "ketbra", "lVert", "label", "lambda", "land", "langle", "lbrace",
+    "lceil", "ldots", "le", "leavevmode", "left", "leftarrow", "leftrightarrow", "leq", "leqslant",
+    "lesssim", "lfloor", "lg", "lim", "liminf", "limits", "limits@", "limsup", "ll", "ln", "lnot",
+    "log", "longleftarrow", "longleftrightarrow", "longmapsto", "longrightarrow", "lor", "lvert",
+    "mapsto", "mathaccent", "mathbb", "mathbf", "mathbin", "mathcal", "mathchar", "mathchoice",
+    "mathclose", "mathellipsis", "mathfrak", "mathinner", "mathit", "mathnormal", "mathop",
+    "mathopen", "mathord", "mathpunct", "mathrel", "mathrm", "mathscr", "mathsf", "mathstrut",
+    "mathtt", "mathversion", "matrixel", "matrixelement", "max", "mbox", "medspace", "mel", "mid",
+    "middle", "min", "mit", "mkern", "mod", "models", "mp", "mskip", "mu", "nabla", "ne", "neg",
+    "negmedspace", "negthickspace", "negthinspace", "neq", "newline", "ni", "nmid", "nobreak",
+    "nobreakspace", "noindent", "nolimits", "nonscript", "nonumber", "norm", "not", "notag",
+    "notin", "nu", "null", "num", "oint", "omega", "ominus", "operatorname", "operatorname*",
+    "oplus", "order", "otimes", "outerproduct", "over", "overbrace", "overline", "overset",
+    "overwithdelims", "par", "parallel", "partial", "partialderivative", "pderivative", "pdv",
+    "penalty", "perp", "phantom", "phi", "pi", "pm", "pmb", "pmod", "pod", "prec", "preceq",
+    "prod", "projlim", "propto", "psi", "qquad", "qty", "quad", "quantity", "rVert", "radical",
+    "rangle", "rbrace", "rceil", "relbar", "rfloor", "rho", "right", "rightarrow", "rm", "rvert",
+    "scriptscriptstyle", "scriptstyle", "sec", "setminus", "sf", "si", "sigma", "sim", "simeq",
+    "sin", "sinh", "smallsetminus", "smash", "sqcap", "sqcup", "sqrt", "sqrtsign", "square",
+    "stackrel", "star", "strut", "subset", "subseteq", "subsetneq", "substack", "succ", "succeq",
+    "sum", "sup", "supset", "supseteq", "supsetneq", "surd", "tag", "tan", "tanh", "tau", "tbinom",
+    "text", "textbf", "textcolor", "textit", "textnormal", "textrm", "textsc", "textsf", "textsl",
+    "textstyle", "texttt", "textup", "tfrac", "theta", "thickspace", "thinspace", "tilde", "times",
+    "to", "top", "triangle", "triangleq", "tt", "twoheadrightarrow", "unboldmath", "underbrace",
+    "underline", "underset", "unit", "unskip", "upsilon", "varepsilon", "varnothing", "varphi",
+    "varpi", "varrho", "varsigma", "vartheta", "vcentcolon", "vcenter", "vdash", "vdots", "vec",
+    "vee", "vphantom", "wedge", "widehat", "widetilde", "wp", "xi", "zeta", "{", "|", "}",
 ];
 
 /// A `CsBinding::Primitive` value keeps the `PrimId` in its low bits and, in the high bits,
@@ -1760,15 +1769,17 @@ pub enum StomachCommand {
         span: SourceSpan,
     },
     InlineMath {
-        nodes: Vec<MathNode>,
-        font_size: Scaled,
+        formula: MathFormula,
         color_rgba: u32,
         span: SourceSpan,
     },
     DisplayMath {
-        rows: Vec<Vec<MathNode>>,
-        equation_number: Option<String>,
-        font_size: Scaled,
+        rows: Vec<DisplayRow>,
+        kind: DisplayKind,
+        /// Started by LaTeX's `\[` (which, without amsmath, puts `\nointerlineskip
+        /// \makebox[.6\linewidth]{}` in front when it starts a paragraph).
+        from_bracket: bool,
+        env: Box<MathEnv>,
         color_rgba: u32,
         span: SourceSpan,
         safe_offset: u32,
@@ -6132,6 +6143,9 @@ impl<'a> TexVm<'a> {
         fk.size_sp = Scaled::from_pt_f64(pt);
         self.eqtb.set_font(fk, false);
         self.eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(bls)), false);
+        if size == LatexSize::Normal {
+            self.set_latex_display_skips(class_pt);
+        }
     }
 
     fn counter_name_to_reg(name: &str) -> Option<usize> {
@@ -6152,8 +6166,6 @@ impl<'a> TexVm<'a> {
         })
     }
 
-    /// Parses math mode (`$...$`, `$$...$$`, `\[...\]`, `\begin{equation}...\end{equation}`),
-    /// including Plain TeX infix `\over`, `\atop`, `\choose` (`\atopwithdelims()`), matrices, and 15-bit `\mathchardef`!
     /// Enter a nested math list or braced math group. In TeX these are groups (`math_group`,
     /// `math_left_group`, ...), so their nesting counts against "grouping levels" (tex.web
     /// §274); the native stack is checked too. Returns `false` (run stopped) when too deep.
@@ -6169,1206 +6181,6 @@ impl<'a> TexVm<'a> {
         }
         self.guard.math_depth += 1;
         true
-    }
-
-    fn parse_math_list(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
-        if !self.enter_math_nesting() {
-            return vec![Vec::new()];
-        }
-        let rows = self.parse_math_list_inner(closing);
-        self.guard.math_depth -= 1;
-        rows
-    }
-
-    fn parse_math_list_inner(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
-        let prev_math = self.in_math;
-        self.in_math = true;
-        let mut rows: Vec<Vec<MathNode>> = vec![Vec::new()];
-        let mut pending_infix: Option<(bool, Option<char>, Option<char>, Vec<MathNode>, SourceSpan)> =
-            None;
-
-        while let Some(tok) = self.next_expanded_token() {
-            match (&closing, tok.kind) {
-                (
-                    MathDelimiterEnd::SingleDollar,
-                    TokenKind::Char {
-                        cat: CatCode::MathShift,
-                        ..
-                    },
-                ) => break,
-                (
-                    MathDelimiterEnd::DoubleDollar,
-                    TokenKind::Char {
-                        cat: CatCode::MathShift,
-                        ..
-                    },
-                ) => {
-                    if let Some(t2) = self.next_raw_token() {
-                        if !matches!(
-                            t2.kind,
-                            TokenKind::Char {
-                                cat: CatCode::MathShift,
-                                ..
-                            }
-                        ) {
-                            self.push_tokens(vec![t2]);
-                        }
-                    }
-                    break;
-                }
-                (MathDelimiterEnd::CloseParen, TokenKind::ControlSeq(id))
-                    if self.interner.resolve(id) == ")" =>
-                {
-                    break;
-                }
-                (MathDelimiterEnd::CloseBracket, TokenKind::ControlSeq(id))
-                    if self.interner.resolve(id) == "]" =>
-                {
-                    break;
-                }
-                (MathDelimiterEnd::EndEnv(target_env), TokenKind::ControlSeq(id))
-                    if self.interner.resolve(id) == "end" =>
-                {
-                    let env_name = self.read_braced_or_word_text();
-                    if env_name.trim() == target_env.as_str() {
-                        break;
-                    }
-                }
-                (_, TokenKind::ControlSeq(id)) if self.interner.resolve(id) == "\\" => {
-                    if let Some((has_rule, ld, rd, num, sp)) = pending_infix.take() {
-                        let den = core::mem::take(rows.last_mut().unwrap());
-                        rows.last_mut().unwrap().push(Self::make_frac_node(
-                            num, den, has_rule, ld, rd, sp,
-                        ));
-                    }
-                    rows.push(Vec::new());
-                    continue;
-                }
-                (_, TokenKind::ControlSeq(id))
-                    if matches!(
-                        self.interner.resolve(id),
-                        "over" | "atop" | "above" | "atopwithdelims" | "overwithdelims"
-                    ) =>
-                {
-                    let cname = self.interner.resolve(id).to_string();
-                    let (has_rule, ld, rd) = match cname.as_str() {
-                        "atop" => (false, None, None),
-                        "above" => {
-                            let d = self.read_stream_dimen();
-                            (d.sp() > 0, None, None)
-                        }
-                        "atopwithdelims" | "overwithdelims" => {
-                            let l = self.read_raw_delim_char();
-                            let r = self.read_raw_delim_char();
-                            (cname == "overwithdelims", l, r)
-                        }
-                        _ => (true, None, None),
-                    };
-                    let num = core::mem::take(rows.last_mut().unwrap());
-                    pending_infix = Some((has_rule, ld, rd, num, tok.span));
-                    continue;
-                }
-                (
-                    _,
-                    TokenKind::Char {
-                        cat: CatCode::AlignTab,
-                        ..
-                    },
-                ) => {
-                    rows.last_mut().unwrap().push(MathNode {
-                        nucleus: MathAtom {
-                            kind: MathAtomKind::Space(Scaled::from_pt_int(4)),
-                            span: tok.span,
-                        },
-                        sup: None,
-                        sub: None,
-                        span: tok.span,
-                    });
-                    continue;
-                }
-                (
-                    _,
-                    TokenKind::Char {
-                        cat: CatCode::Space,
-                        ..
-                    },
-                ) => continue,
-                (
-                    _,
-                    TokenKind::Char {
-                        cat: CatCode::Superscript,
-                        ..
-                    },
-                ) => {
-                    let sub_list = self.parse_math_script_arg();
-                    if let Some(last) = rows.last_mut().unwrap().last_mut() {
-                        last.sup = Some(sub_list);
-                    }
-                    continue;
-                }
-                (
-                    _,
-                    TokenKind::Char {
-                        cat: CatCode::Subscript,
-                        ..
-                    },
-                ) => {
-                    let sub_list = self.parse_math_script_arg();
-                    if let Some(last) = rows.last_mut().unwrap().last_mut() {
-                        last.sub = Some(sub_list);
-                    }
-                    continue;
-                }
-                _ => {
-                    if let Some(atom) = self.token_to_math_atom(tok) {
-                        let span = atom.span;
-                        rows.last_mut().unwrap().push(MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span,
-                        });
-                    }
-                }
-            }
-        }
-
-        if let Some((has_rule, ld, rd, num, sp)) = pending_infix.take() {
-            let den = core::mem::take(rows.last_mut().unwrap());
-            rows.last_mut()
-                .unwrap()
-                .push(Self::make_frac_node(num, den, has_rule, ld, rd, sp));
-        }
-
-        self.in_math = prev_math;
-        rows
-    }
-
-    fn make_frac_node(
-        num: Vec<MathNode>,
-        den: Vec<MathNode>,
-        has_rule: bool,
-        left_delim: Option<char>,
-        right_delim: Option<char>,
-        span: SourceSpan,
-    ) -> MathNode {
-        MathNode {
-            nucleus: MathAtom {
-                kind: MathAtomKind::Frac {
-                    num,
-                    den,
-                    has_rule,
-                    left_delim,
-                    right_delim,
-                },
-                span,
-            },
-            sup: None,
-            sub: None,
-            span,
-        }
-    }
-
-    fn read_raw_delim_char(&mut self) -> Option<char> {
-        let tok = self.next_raw_token()?;
-        match tok.kind {
-            TokenKind::Char { ch: '.', .. } => None,
-            TokenKind::Char { ch, .. } => Some(ch),
-            TokenKind::ControlSeq(id) => match self.interner.resolve(id) {
-                "{" | "lbrace" => Some('{'),
-                "}" | "rbrace" => Some('}'),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn parse_math_script_arg(&mut self) -> Vec<MathNode> {
-        while let Some(tok) = self.next_expanded_token() {
-            match tok.kind {
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                _ if self.is_begin_group_token(&tok) => {
-                    return self.parse_math_braced_group_already_opened();
-                }
-                _ => {
-                    if let Some(atom) = self.token_to_math_atom(tok) {
-                        let span = atom.span;
-                        return vec![MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span,
-                        }];
-                    }
-                    return Vec::new();
-                }
-            }
-        }
-        Vec::new()
-    }
-
-    fn parse_math_braced_arg(&mut self) -> Vec<MathNode> {
-        self.parse_math_script_arg()
-    }
-
-    fn parse_math_braced_group_already_opened(&mut self) -> Vec<MathNode> {
-        if !self.enter_math_nesting() {
-            return Vec::new();
-        }
-        let nodes = self.parse_math_braced_group_inner();
-        self.guard.math_depth -= 1;
-        nodes
-    }
-
-    fn parse_math_braced_group_inner(&mut self) -> Vec<MathNode> {
-        let mut nodes: Vec<MathNode> = Vec::new();
-        let mut pending_infix: Option<(bool, Option<char>, Option<char>, Vec<MathNode>, SourceSpan)> =
-            None;
-
-        while let Some(tok) = self.next_expanded_token() {
-            if self.is_end_group_token(&tok) {
-                break;
-            }
-            match tok.kind {
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                TokenKind::ControlSeq(id)
-                    if matches!(
-                        self.interner.resolve(id),
-                        "over" | "atop" | "above" | "atopwithdelims" | "overwithdelims"
-                    ) =>
-                {
-                    let cname = self.interner.resolve(id).to_string();
-                    let (has_rule, ld, rd) = match cname.as_str() {
-                        "atop" => (false, None, None),
-                        "above" => {
-                            let d = self.read_stream_dimen();
-                            (d.sp() > 0, None, None)
-                        }
-                        "atopwithdelims" | "overwithdelims" => {
-                            let l = self.read_raw_delim_char();
-                            let r = self.read_raw_delim_char();
-                            (cname == "overwithdelims", l, r)
-                        }
-                        _ => (true, None, None),
-                    };
-                    let num = core::mem::take(&mut nodes);
-                    pending_infix = Some((has_rule, ld, rd, num, tok.span));
-                }
-                TokenKind::Char {
-                    cat: CatCode::Superscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(last) = nodes.last_mut() {
-                        last.sup = Some(s);
-                    }
-                }
-                TokenKind::Char {
-                    cat: CatCode::Subscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(last) = nodes.last_mut() {
-                        last.sub = Some(s);
-                    }
-                }
-                _ => {
-                    if let Some(atom) = self.token_to_math_atom(tok) {
-                        let span = atom.span;
-                        nodes.push(MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span,
-                        });
-                    }
-                }
-            }
-        }
-
-        if let Some((has_rule, ld, rd, num, sp)) = pending_infix.take() {
-            let den = core::mem::take(&mut nodes);
-            nodes.push(Self::make_frac_node(num, den, has_rule, ld, rd, sp));
-        }
-
-        nodes
-    }
-
-    fn parse_math_matrix(&mut self, end_env: &str, ld: Option<char>, rd: Option<char>, span: SourceSpan) -> MathAtom {
-        let mut rows: Vec<Vec<Vec<MathNode>>> = vec![vec![Vec::new()]];
-        while let Some(tok) = self.next_expanded_token() {
-            match tok.kind {
-                TokenKind::ControlSeq(id) if self.interner.resolve(id) == "end" => {
-                    let ename = self.read_braced_or_word_text();
-                    if ename.trim() == end_env {
-                        break;
-                    }
-                }
-                TokenKind::ControlSeq(id)
-                    if matches!(self.interner.resolve(id), "\\" | "cr" | "crcr") =>
-                {
-                    rows.push(vec![Vec::new()]);
-                }
-                TokenKind::Char {
-                    cat: CatCode::AlignTab,
-                    ..
-                } => {
-                    rows.last_mut().unwrap().push(Vec::new());
-                }
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                TokenKind::Char {
-                    cat: CatCode::Superscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                        if let Some(last) = cell.last_mut() {
-                            last.sup = Some(s);
-                        }
-                    }
-                }
-                TokenKind::Char {
-                    cat: CatCode::Subscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                        if let Some(last) = cell.last_mut() {
-                            last.sub = Some(s);
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(atom) = self.token_to_math_atom(tok) {
-                        let sp = atom.span;
-                        rows.last_mut().unwrap().last_mut().unwrap().push(MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span: sp,
-                        });
-                    }
-                }
-            }
-        }
-        // Trim trailing empty row after final `\\` / `\cr`
-        if rows.len() > 1
-            && rows
-                .last()
-                .map_or(false, |r| r.len() == 1 && r[0].is_empty())
-        {
-            rows.pop();
-        }
-        MathAtom {
-            kind: MathAtomKind::Matrix {
-                rows,
-                left_delim: ld,
-                right_delim: rd,
-            },
-            span,
-        }
-    }
-
-    fn parse_substack_atom(&mut self, span: SourceSpan) -> MathAtom {
-        let mut rows: Vec<Vec<Vec<MathNode>>> = vec![vec![Vec::new()]];
-        // Consume filler up to opening `{`
-        while let Some(tok) = self.next_expanded_token() {
-            if matches!(
-                tok.kind,
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            if self.is_begin_group_token(&tok) {
-                break;
-            }
-            return MathAtom {
-                kind: MathAtomKind::Group(Vec::new()),
-                span,
-            };
-        }
-        while let Some(tok) = self.next_expanded_token() {
-            if self.is_end_group_token(&tok) {
-                break;
-            }
-            match tok.kind {
-                TokenKind::ControlSeq(id)
-                    if matches!(self.interner.resolve(id), "\\" | "cr" | "crcr") =>
-                {
-                    rows.push(vec![Vec::new()]);
-                }
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                TokenKind::Char {
-                    cat: CatCode::Superscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(last) = rows.last_mut().unwrap()[0].last_mut() {
-                        last.sup = Some(s);
-                    }
-                }
-                TokenKind::Char {
-                    cat: CatCode::Subscript,
-                    ..
-                } => {
-                    let s = self.parse_math_script_arg();
-                    if let Some(last) = rows.last_mut().unwrap()[0].last_mut() {
-                        last.sub = Some(s);
-                    }
-                }
-                _ => {
-                    if let Some(atom) = self.token_to_math_atom(tok) {
-                        let sp = atom.span;
-                        rows.last_mut().unwrap()[0].push(MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span: sp,
-                        });
-                    }
-                }
-            }
-        }
-        MathAtom {
-            kind: MathAtomKind::Matrix {
-                rows,
-                left_delim: None,
-                right_delim: None,
-            },
-            span,
-        }
-    }
-
-    fn token_to_math_atom(&mut self, tok: Token) -> Option<MathAtom> {
-        let span = tok.span;
-        if self.is_begin_group_token(&tok) {
-            let grp = self.parse_math_braced_group_already_opened();
-            return Some(MathAtom {
-                kind: MathAtomKind::Group(grp),
-                span,
-            });
-        }
-        match tok.kind {
-            TokenKind::Char { ch, .. } => {
-                let kind = match ch {
-                    '+' => MathAtomKind::BinOp("+"),
-                    '-' => MathAtomKind::BinOp("\u{2212}"),
-                    '*' => MathAtomKind::BinOp("*"),
-                    '=' => MathAtomKind::RelOp("="),
-                    '<' => MathAtomKind::RelOp("<"),
-                    '>' => MathAtomKind::RelOp(">"),
-                    ':' => MathAtomKind::RelOp(":"),
-                    '(' | '[' | '|' => MathAtomKind::OpenDelim(ch),
-                    ')' | ']' => MathAtomKind::CloseDelim(ch),
-                    ',' | ';' => MathAtomKind::Punct(ch),
-                    '0'..='9' | '.' | '/' | '!' | '\'' => MathAtomKind::RomanChar(ch),
-                    _ => MathAtomKind::Ord(ch),
-                };
-                Some(MathAtom { kind, span })
-            }
-            TokenKind::ControlSeq(id) => {
-                // First check `\mathchardef` (`plain.tex` defines `\alpha`, `\sum`, `\leq`, etc. via `\mathchardef`!)
-                match self.eqtb.cs(id) {
-                    CsBinding::MathCharDef(mc) => {
-                        return Some(MathAtom {
-                            kind: decode_knuth_mathchar(mc),
-                            span,
-                        });
-                    }
-                    CsBinding::CharDef(c) => {
-                        let ch = ((c & 0x7f) as u8) as char;
-                        return Some(MathAtom {
-                            kind: MathAtomKind::RomanChar(ch),
-                            span,
-                        });
-                    }
-                    CsBinding::FontDef(_) => return None,
-                    _ => {}
-                }
-
-                let name = self.interner.resolve(id).to_string();
-                let kind = match name.as_str() {
-                    "begin" => {
-                        let env = self.read_braced_or_word_text();
-                        let et = env.trim();
-                        if matches!(et, "aligned" | "gathered" | "array") {
-                            let _ = self.try_read_bracket_tokens();
-                        }
-                        if et == "array" {
-                            let _ = self.read_braced_or_word_text();
-                        }
-                        match et {
-                            "pmatrix" => return Some(self.parse_math_matrix("pmatrix", Some('('), Some(')'), span)),
-                            "bmatrix" => return Some(self.parse_math_matrix("bmatrix", Some('['), Some(']'), span)),
-                            "Bmatrix" => return Some(self.parse_math_matrix("Bmatrix", Some('{'), Some('}'), span)),
-                            "vmatrix" => return Some(self.parse_math_matrix("vmatrix", Some('|'), Some('|'), span)),
-                            "Vmatrix" => return Some(self.parse_math_matrix("Vmatrix", Some('\u{2016}'), Some('\u{2016}'), span)),
-                            "cases" | "dcases" => return Some(self.parse_math_matrix(et, Some('{'), None, span)),
-                            other => return Some(self.parse_math_matrix(other, None, None, span)),
-                        }
-                    }
-                    "bra" => {
-                        let _ = self.consume_optional_star();
-                        let inner = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(inner.len() + 2);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e8}"), span));
-                        grp.extend(inner);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "ket" => {
-                        let _ = self.consume_optional_star();
-                        let inner = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(inner.len() + 2);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        grp.extend(inner);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e9}"), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "braket" | "ip" | "innerproduct" => {
-                        let _ = self.consume_optional_star();
-                        let first = self.parse_math_braced_arg();
-                        let has_bar = first.iter().any(|n| {
-                            matches!(n.nucleus.kind, MathAtomKind::OpenDelim('|') | MathAtomKind::RelOp("|"))
-                        });
-                        let mut grp = Vec::with_capacity(first.len() + 6);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e8}"), span));
-                        grp.extend(first);
-                        if (!has_bar || name != "braket") && self.peek_is_begin_group() {
-                            let second = self.parse_math_braced_arg();
-                            grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                            grp.extend(second);
-                        }
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e9}"), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "ketbra" | "dyad" => {
-                        let _ = self.consume_optional_star();
-                        let a = self.parse_math_braced_arg();
-                        let b = if self.peek_is_begin_group() {
-                            self.parse_math_braced_arg()
-                        } else {
-                            a.clone()
-                        };
-                        let mut grp = Vec::with_capacity(a.len() + b.len() + 4);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        grp.extend(a);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e9}"), span));
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e8}"), span));
-                        grp.extend(b);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "mel" | "matrixel" => {
-                        let _ = self.consume_optional_star();
-                        let a = self.parse_math_braced_arg();
-                        let op = self.parse_math_braced_arg();
-                        let b = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(a.len() + op.len() + b.len() + 4);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e8}"), span));
-                        grp.extend(a);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        grp.extend(op);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        grp.extend(b);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e9}"), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "ev" => {
-                        let _ = self.consume_optional_star();
-                        let inner = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(inner.len() + 2);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e8}"), span));
-                        grp.extend(inner);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{27e9}"), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "abs" => {
-                        let _ = self.consume_optional_star();
-                        let inner = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(inner.len() + 2);
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('|'), span));
-                        grp.extend(inner);
-                        grp.push(Self::simple_math_node(MathAtomKind::CloseDelim('|'), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "norm" => {
-                        let _ = self.consume_optional_star();
-                        let inner = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(inner.len() + 2);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{2016}"), span));
-                        grp.extend(inner);
-                        grp.push(Self::simple_math_node(MathAtomKind::Symbol("\u{2016}"), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "dd" => {
-                        let ord_opt = self
-                            .try_read_bracket_tokens()
-                            .map(|t| self.tokens_to_plain_text(&t));
-                        let mut grp = vec![Self::simple_math_node(
-                            MathAtomKind::Space(Scaled::from_pt_f64(1.6)),
-                            span,
-                        )];
-                        let mut d_node = Self::simple_math_node(MathAtomKind::RomanChar('d'), span);
-                        if let Some(ord) = ord_opt {
-                            if !ord.trim().is_empty() {
-                                d_node.sup = Some(
-                                    ord.trim()
-                                        .chars()
-                                        .map(|c| Self::simple_math_node(MathAtomKind::RomanChar(c), span))
-                                        .collect(),
-                                );
-                            }
-                        }
-                        grp.push(d_node);
-                        if self.peek_is_begin_group() {
-                            grp.extend(self.parse_math_braced_arg());
-                        }
-                        MathAtomKind::Group(grp)
-                    }
-                    "dv" | "pdv" => {
-                        let _ = self.consume_optional_star();
-                        let ord_opt = self
-                            .try_read_bracket_tokens()
-                            .map(|t| self.tokens_to_plain_text(&t));
-                        let first = self.parse_math_braced_arg();
-                        let (func_nodes, var_nodes) = if self.peek_is_begin_group() {
-                            (first, self.parse_math_braced_arg())
-                        } else {
-                            (Vec::new(), first)
-                        };
-                        let diff_atom = if name == "pdv" {
-                            MathAtomKind::Symbol("\u{2202}")
-                        } else {
-                            MathAtomKind::RomanChar('d')
-                        };
-                        let sup_nodes: Option<Vec<MathNode>> = ord_opt
-                            .as_deref()
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| {
-                                s.chars()
-                                    .map(|c| Self::simple_math_node(MathAtomKind::RomanChar(c), span))
-                                    .collect()
-                            });
-                        let mut num = Vec::with_capacity(func_nodes.len() + 1);
-                        let mut d_top = Self::simple_math_node(diff_atom.clone(), span);
-                        d_top.sup = sup_nodes.clone();
-                        num.push(d_top);
-                        num.extend(func_nodes);
-
-                        let mut den = Vec::with_capacity(var_nodes.len() + 1);
-                        den.push(Self::simple_math_node(diff_atom, span));
-                        den.extend(var_nodes);
-                        if let Some(sup_v) = sup_nodes {
-                            if let Some(last_den) = den.last_mut() {
-                                last_den.sup = Some(sup_v);
-                            }
-                        }
-                        MathAtomKind::Frac {
-                            num,
-                            den,
-                            has_rule: true,
-                            left_delim: None,
-                            right_delim: None,
-                        }
-                    }
-                    "Call" => {
-                        let fn_name = self.read_braced_or_word_text();
-                        let args = self.parse_math_braced_arg();
-                        let mut grp = Vec::with_capacity(args.len() + 3);
-                        grp.push(Self::simple_math_node(
-                            MathAtomKind::OperatorName(fn_name.trim().to_string()),
-                            span,
-                        ));
-                        grp.push(Self::simple_math_node(MathAtomKind::OpenDelim('('), span));
-                        grp.extend(args);
-                        grp.push(Self::simple_math_node(MathAtomKind::CloseDelim(')'), span));
-                        MathAtomKind::Group(grp)
-                    }
-                    "num" => {
-                        let _ = self.try_read_bracket_tokens();
-                        let v_toks = self.read_macro_arg();
-                        let v_str = self.tokens_to_plain_text(&v_toks);
-                        Self::build_si_number_math_atom(&v_str, span)
-                    }
-                    "si" | "unit" => {
-                        let _ = self.try_read_bracket_tokens();
-                        let u_toks = self.read_macro_arg();
-                        MathAtomKind::Text(self.format_si_unit_tokens(&u_toks))
-                    }
-                    "SI" | "qty" => {
-                        let _ = self.try_read_bracket_tokens();
-                        let v_toks = self.read_macro_arg();
-                        let u_toks = self.read_macro_arg();
-                        let v_s = Self::format_si_number(&self.tokens_to_plain_text(&v_toks));
-                        let u_s = self.format_si_unit_tokens(&u_toks);
-                        MathAtomKind::Text(if u_s.is_empty() {
-                            v_s
-                        } else if u_s == "%" || u_s == "\u{00b0}" {
-                            format!("{v_s}{u_s}")
-                        } else {
-                            format!("{v_s} {u_s}")
-                        })
-                    }
-                    "ang" => {
-                        let _ = self.try_read_bracket_tokens();
-                        let a_toks = self.read_macro_arg();
-                        MathAtomKind::Text(Self::format_si_angle(&self.tokens_to_plain_text(&a_toks)))
-                    }
-                    "substack" => {
-                        return Some(self.parse_substack_atom(span));
-                    }
-                    "overset" => {
-                        let top = self.parse_math_braced_arg();
-                        let base = self.parse_math_braced_arg();
-                        MathAtomKind::Frac {
-                            num: top,
-                            den: base,
-                            has_rule: false,
-                            left_delim: None,
-                            right_delim: None,
-                        }
-                    }
-                    "underset" => {
-                        let bot = self.parse_math_braced_arg();
-                        let base = self.parse_math_braced_arg();
-                        MathAtomKind::Frac {
-                            num: base,
-                            den: bot,
-                            has_rule: false,
-                            left_delim: None,
-                            right_delim: None,
-                        }
-                    }
-                    "underbrace" | "overbrace" => {
-                        MathAtomKind::Group(self.parse_math_braced_arg())
-                    }
-                    "pmod" => {
-                        let arg = self.read_braced_or_word_text();
-                        MathAtomKind::Text(format!(" (mod {})", arg.trim()))
-                    }
-                    "bmod" => MathAtomKind::OperatorName("mod".into()),
-                    "not" => {
-                        if let Some(nt) = self.next_expanded_token() {
-                            if let TokenKind::ControlSeq(nid) = nt.kind {
-                                let nn = self.interner.resolve(nid);
-                                let neg = match nn {
-                                    "in" => "\u{2209}",
-                                    "equiv" => "\u{2262}",
-                                    "subset" => "\u{2284}",
-                                    "subseteq" => "\u{2288}",
-                                    _ => "\u{2260}",
-                                };
-                                return Some(MathAtom {
-                                    kind: MathAtomKind::RelOp(neg),
-                                    span,
-                                });
-                            }
-                        }
-                        MathAtomKind::RelOp("\u{2260}")
-                    }
-                    "nonumber" | "notag" => return None,
-                    "tag" => {
-                        let _ = self.consume_optional_star();
-                        let _ = self.read_braced_or_word_text();
-                        return None;
-                    }
-                    "frac" | "dfrac" | "tfrac" => {
-                        let num = self.parse_math_braced_arg();
-                        let den = self.parse_math_braced_arg();
-                        MathAtomKind::Frac {
-                            num,
-                            den,
-                            has_rule: true,
-                            left_delim: None,
-                            right_delim: None,
-                        }
-                    }
-                    "binom" | "dbinom" | "tbinom" => {
-                        let num = self.parse_math_braced_arg();
-                        let den = self.parse_math_braced_arg();
-                        MathAtomKind::Frac {
-                            num,
-                            den,
-                            has_rule: false,
-                            left_delim: Some('('),
-                            right_delim: Some(')'),
-                        }
-                    }
-                    "sqrt" => {
-                        let _ = self.try_read_bracket_tokens();
-                        let radicand = self.parse_math_braced_arg();
-                        MathAtomKind::Sqrt { radicand }
-                    }
-                    "radical" => {
-                        let _code = self.read_integer();
-                        let radicand = self.parse_math_braced_arg();
-                        MathAtomKind::Sqrt { radicand }
-                    }
-                    "mathchar" => {
-                        let mc = self.read_integer() as u16;
-                        decode_knuth_mathchar(mc)
-                    }
-                    "delimiter" => {
-                        let dc = self.read_integer();
-                        let small_slot = ((dc >> 12) & 0xff) as u8;
-                        let ch = if (0x21..=0x7e).contains(&small_slot) {
-                            small_slot as char
-                        } else {
-                            '|'
-                        };
-                        MathAtomKind::OpenDelim(ch)
-                    }
-                    "mathaccent" => {
-                        let ac = self.read_integer();
-                        let slot = (ac & 0xff) as u8;
-                        let ak = match slot {
-                            0x13 => MathAccentKind::Acute,
-                            0x12 => MathAccentKind::Grave,
-                            0x7F => MathAccentKind::Ddot,
-                            0x7E | 0x65 => MathAccentKind::Tilde,
-                            0x16 => MathAccentKind::Bar,
-                            0x5F => MathAccentKind::Dot,
-                            _ => MathAccentKind::Hat,
-                        };
-                        MathAtomKind::Accent {
-                            kind: ak,
-                            base: self.parse_math_braced_arg(),
-                        }
-                    }
-                    "hat" | "widehat" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Hat,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "tilde" | "widetilde" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Tilde,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "bar" | "overline" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Bar,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "vec" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Vec,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "dot" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Dot,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "ddot" => MathAtomKind::Accent {
-                        kind: MathAccentKind::Ddot,
-                        base: self.parse_math_braced_arg(),
-                    },
-                    "mathbf" | "boldsymbol" | "bm" | "bf" => MathAtomKind::Styled {
-                        style: FontStyle::Bold,
-                        inner: self.parse_math_braced_arg(),
-                    },
-                    "mathrm" | "operatorname" => {
-                        let txt = self.read_braced_or_word_text();
-                        MathAtomKind::OperatorName(txt)
-                    }
-                    "mathop" | "mathbin" | "mathrel" | "mathopen" | "mathclose" | "mathpunct"
-                    | "mathord" | "mathinner" | "vcenter" | "underline" => {
-                        MathAtomKind::Group(self.parse_math_braced_arg())
-                    }
-                    "limits" | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
-                    | "scriptscriptstyle" | "relax" => return None,
-                    "mathchoice" => {
-                        let d = self.parse_math_braced_arg();
-                        let _t = self.parse_math_braced_arg();
-                        let _s = self.parse_math_braced_arg();
-                        let _ss = self.parse_math_braced_arg();
-                        MathAtomKind::Group(d)
-                    }
-                    // §1057: \mskip and \mkern take mu glue/dimensions (§716–§717 convert to sp)
-                    "mskip" => {
-                        let g = self.scan_glue(Level::Mu);
-                        MathAtomKind::Space(Scaled(self.mu_to_sp(g.width.0)))
-                    }
-                    "mkern" => {
-                        let (w, _) = self.scan_dimen(true, false, None);
-                        MathAtomKind::Space(Scaled(self.mu_to_sp(w)))
-                    }
-                    "kern" | "hskip" => {
-                        let g = self.read_stream_glue();
-                        MathAtomKind::Space(g.width)
-                    }
-                    "mathbb" | "mathcal" | "mathfrak" | "mathscr" | "mathsf" => MathAtomKind::Styled {
-                        style: FontStyle::Bold,
-                        inner: self.parse_math_braced_arg(),
-                    },
-                    "mathit" => MathAtomKind::Styled {
-                        style: FontStyle::Italic,
-                        inner: self.parse_math_braced_arg(),
-                    },
-                    "mathtt" => MathAtomKind::Styled {
-                        style: FontStyle::Typewriter,
-                        inner: self.parse_math_braced_arg(),
-                    },
-                    "text" | "mbox" | "textrm" | "textup" | "textnormal" | "hbox" => {
-                        let txt = self.read_braced_or_word_text();
-                        MathAtomKind::Text(txt)
-                    }
-                    "label" => {
-                        let key = self.read_braced_or_word_text();
-                        let eq_no = self.eqtb.count(CountReg::EQUATION_NO).max(1);
-                        self.labels.insert(key.trim().to_string(), eq_no.to_string());
-                        return None;
-                    }
-                    "left" | "right" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr" | "middle" => {
-                        let is_left = matches!(name.as_str(), "left" | "bigl" | "Bigl" | "biggl");
-                        let Some(d_tok) = self.next_expanded_token() else {
-                            return None;
-                        };
-                        match d_tok.kind {
-                            TokenKind::Char { ch: '.', .. } => return None,
-                            TokenKind::Char { ch, .. } => {
-                                if is_left {
-                                    MathAtomKind::OpenDelim(ch)
-                                } else {
-                                    MathAtomKind::CloseDelim(ch)
-                                }
-                            }
-                            TokenKind::ControlSeq(did) => {
-                                let dn = self.interner.resolve(did);
-                                match dn {
-                                    "{" | "lbrace" => MathAtomKind::OpenDelim('{'),
-                                    "}" | "rbrace" => MathAtomKind::CloseDelim('}'),
-                                    "|" | "Vert" | "lVert" | "rVert" => MathAtomKind::Symbol("\u{2016}"),
-                                    "lvert" | "rvert" => MathAtomKind::OpenDelim('|'),
-                                    "langle" => MathAtomKind::Symbol("\u{27e8}"),
-                                    "rangle" => MathAtomKind::Symbol("\u{27e9}"),
-                                    "lfloor" => MathAtomKind::Symbol("\u{230a}"),
-                                    "rfloor" => MathAtomKind::Symbol("\u{230b}"),
-                                    "lceil" => MathAtomKind::Symbol("\u{2308}"),
-                                    "rceil" => MathAtomKind::Symbol("\u{2309}"),
-                                    _ => return None,
-                                }
-                            }
-                            _ => return None,
-                        }
-                    }
-                    "sum" => MathAtomKind::BigOp("\u{2211}"),
-                    "prod" => MathAtomKind::BigOp("\u{220f}"),
-                    "coprod" => MathAtomKind::BigOp("\u{2210}"),
-                    "int" | "oint" | "iint" | "iiint" => MathAtomKind::BigOp("\u{222b}"),
-                    "bigcup" => MathAtomKind::BigOp("\u{22c3}"),
-                    "bigcap" => MathAtomKind::BigOp("\u{22c2}"),
-                    "bigoplus" => MathAtomKind::BigOp("\u{2a01}"),
-                    "bigotimes" => MathAtomKind::BigOp("\u{2a02}"),
-                    "bigvee" => MathAtomKind::BigOp("\u{22c1}"),
-                    "bigwedge" => MathAtomKind::BigOp("\u{22c0}"),
-                    "bigsqcup" => MathAtomKind::BigOp("\u{2a06}"),
-                    "lim" => MathAtomKind::OperatorName("lim".into()),
-                    "limsup" => MathAtomKind::OperatorName("lim sup".into()),
-                    "liminf" => MathAtomKind::OperatorName("lim inf".into()),
-                    "sup" => MathAtomKind::OperatorName("sup".into()),
-                    "inf" => MathAtomKind::OperatorName("inf".into()),
-                    "max" => MathAtomKind::OperatorName("max".into()),
-                    "min" => MathAtomKind::OperatorName("min".into()),
-                    "arg" => MathAtomKind::OperatorName("arg".into()),
-                    "argmin" => MathAtomKind::OperatorName("arg min".into()),
-                    "argmax" => MathAtomKind::OperatorName("arg max".into()),
-                    "log" => MathAtomKind::OperatorName("log".into()),
-                    "ln" => MathAtomKind::OperatorName("ln".into()),
-                    "exp" => MathAtomKind::OperatorName("exp".into()),
-                    "sin" => MathAtomKind::OperatorName("sin".into()),
-                    "cos" => MathAtomKind::OperatorName("cos".into()),
-                    "tan" => MathAtomKind::OperatorName("tan".into()),
-                    "det" => MathAtomKind::OperatorName("det".into()),
-                    "dim" => MathAtomKind::OperatorName("dim".into()),
-                    "ker" => MathAtomKind::OperatorName("ker".into()),
-                    "hom" => MathAtomKind::OperatorName("hom".into()),
-                    "deg" => MathAtomKind::OperatorName("deg".into()),
-                    "gcd" => MathAtomKind::OperatorName("gcd".into()),
-                    "Pr" => MathAtomKind::OperatorName("Pr".into()),
-                    "alpha" => MathAtomKind::Symbol("\u{03b1}"),
-                    "beta" => MathAtomKind::Symbol("\u{03b2}"),
-                    "gamma" => MathAtomKind::Symbol("\u{03b3}"),
-                    "delta" => MathAtomKind::Symbol("\u{03b4}"),
-                    // TeX's shapes: \epsilon is the lunate ϵ, \phi the straight ϕ; the
-                    // curly forms are \varepsilon and \varphi (as in unicode-math).
-                    "epsilon" => MathAtomKind::Symbol("\u{03f5}"),
-                    "varepsilon" => MathAtomKind::Symbol("\u{03b5}"),
-                    "zeta" => MathAtomKind::Symbol("\u{03b6}"),
-                    "eta" => MathAtomKind::Symbol("\u{03b7}"),
-                    "theta" => MathAtomKind::Symbol("\u{03b8}"),
-                    "vartheta" => MathAtomKind::Symbol("\u{03d1}"),
-                    "iota" => MathAtomKind::Symbol("\u{03b9}"),
-                    "kappa" => MathAtomKind::Symbol("\u{03ba}"),
-                    "lambda" => MathAtomKind::Symbol("\u{03bb}"),
-                    "mu" => MathAtomKind::Symbol("\u{03bc}"),
-                    "nu" => MathAtomKind::Symbol("\u{03bd}"),
-                    "xi" => MathAtomKind::Symbol("\u{03be}"),
-                    "pi" => MathAtomKind::Symbol("\u{03c0}"),
-                    "varpi" => MathAtomKind::Symbol("\u{03d6}"),
-                    "rho" => MathAtomKind::Symbol("\u{03c1}"),
-                    "varrho" => MathAtomKind::Symbol("\u{03f1}"),
-                    "sigma" => MathAtomKind::Symbol("\u{03c3}"),
-                    "varsigma" => MathAtomKind::Symbol("\u{03c2}"),
-                    "tau" => MathAtomKind::Symbol("\u{03c4}"),
-                    "upsilon" => MathAtomKind::Symbol("\u{03c5}"),
-                    "phi" => MathAtomKind::Symbol("\u{03d5}"),
-                    "varphi" => MathAtomKind::Symbol("\u{03c6}"),
-                    "chi" => MathAtomKind::Symbol("\u{03c7}"),
-                    "psi" => MathAtomKind::Symbol("\u{03c8}"),
-                    "omega" => MathAtomKind::Symbol("\u{03c9}"),
-                    "Gamma" => MathAtomKind::Symbol("\u{0393}"),
-                    "Delta" => MathAtomKind::Symbol("\u{0394}"),
-                    "Theta" => MathAtomKind::Symbol("\u{0398}"),
-                    "Lambda" => MathAtomKind::Symbol("\u{039b}"),
-                    "Xi" => MathAtomKind::Symbol("\u{039e}"),
-                    "Pi" => MathAtomKind::Symbol("\u{03a0}"),
-                    "Sigma" => MathAtomKind::Symbol("\u{03a3}"),
-                    "Upsilon" => MathAtomKind::Symbol("\u{03a5}"),
-                    "Phi" => MathAtomKind::Symbol("\u{03a6}"),
-                    "Psi" => MathAtomKind::Symbol("\u{03a8}"),
-                    "Omega" => MathAtomKind::Symbol("\u{03a9}"),
-                    "leq" | "le" | "leqslant" => MathAtomKind::RelOp("\u{2264}"),
-                    "geq" | "ge" | "geqslant" => MathAtomKind::RelOp("\u{2265}"),
-                    "ll" => MathAtomKind::RelOp("\u{226a}"),
-                    "gg" => MathAtomKind::RelOp("\u{226b}"),
-                    "lesssim" => MathAtomKind::RelOp("\u{2272}"),
-                    "gtrsim" => MathAtomKind::RelOp("\u{2273}"),
-                    "prec" => MathAtomKind::RelOp("\u{227a}"),
-                    "succ" => MathAtomKind::RelOp("\u{227b}"),
-                    "preceq" => MathAtomKind::RelOp("\u{2aaf}"),
-                    "succeq" => MathAtomKind::RelOp("\u{2ab0}"),
-                    "neq" | "ne" => MathAtomKind::RelOp("\u{2260}"),
-                    "approx" => MathAtomKind::RelOp("\u{2248}"),
-                    "sim" => MathAtomKind::RelOp("\u{223c}"),
-                    "simeq" => MathAtomKind::RelOp("\u{2243}"),
-                    "cong" => MathAtomKind::RelOp("\u{2245}"),
-                    "equiv" => MathAtomKind::RelOp("\u{2261}"),
-                    "coloneqq" | "coloneq" => MathAtomKind::RelOp(":="),
-                    "eqqcolon" => MathAtomKind::RelOp("=:"),
-                    "triangleq" => MathAtomKind::RelOp("\u{225c}"),
-                    "propto" => MathAtomKind::RelOp("\u{221d}"),
-                    "in" => MathAtomKind::RelOp("\u{2208}"),
-                    "ni" => MathAtomKind::RelOp("\u{220b}"),
-                    "notin" => MathAtomKind::RelOp("\u{2209}"),
-                    "subset" => MathAtomKind::RelOp("\u{2282}"),
-                    "supset" => MathAtomKind::RelOp("\u{2283}"),
-                    "subseteq" => MathAtomKind::RelOp("\u{2286}"),
-                    "supseteq" => MathAtomKind::RelOp("\u{2287}"),
-                    "subsetneq" => MathAtomKind::RelOp("\u{228a}"),
-                    "supsetneq" => MathAtomKind::RelOp("\u{228b}"),
-                    "vdash" => MathAtomKind::RelOp("\u{22a2}"),
-                    "models" => MathAtomKind::RelOp("\u{22a8}"),
-                    "perp" => MathAtomKind::RelOp("\u{22a5}"),
-                    "parallel" => MathAtomKind::RelOp("\u{2225}"),
-                    "mid" => MathAtomKind::RelOp("|"),
-                    "nmid" => MathAtomKind::RelOp("\u{2224}"),
-                    "rightarrow" | "to" | "longrightarrow" => MathAtomKind::RelOp("\u{2192}"),
-                    "leftarrow" | "gets" | "longleftarrow" => MathAtomKind::RelOp("\u{2190}"),
-                    "leftrightarrow" | "longleftrightarrow" => MathAtomKind::RelOp("\u{2194}"),
-                    "hookrightarrow" => MathAtomKind::RelOp("\u{21aa}"),
-                    "twoheadrightarrow" => MathAtomKind::RelOp("\u{21a0}"),
-                    "Rightarrow" | "implies" | "Longrightarrow" => MathAtomKind::RelOp("\u{21d2}"),
-                    "Leftarrow" | "impliedby" | "Longleftarrow" => MathAtomKind::RelOp("\u{21d0}"),
-                    "Leftrightarrow" | "iff" | "Longleftrightarrow" => MathAtomKind::RelOp("\u{21d4}"),
-                    "mapsto" | "longmapsto" => MathAtomKind::RelOp("\u{21a6}"),
-                    "cdot" => MathAtomKind::BinOp("\u{22c5}"),
-                    "cdots" | "dots" | "ldots" | "vdots" | "ddots" => MathAtomKind::Symbol("\u{2026}"),
-                    "times" => MathAtomKind::BinOp("\u{00d7}"),
-                    "div" => MathAtomKind::BinOp("\u{00f7}"),
-                    "pm" => MathAtomKind::BinOp("\u{00b1}"),
-                    "mp" => MathAtomKind::BinOp("\u{2213}"),
-                    "oplus" => MathAtomKind::BinOp("\u{2295}"),
-                    "ominus" => MathAtomKind::BinOp("\u{2296}"),
-                    "otimes" => MathAtomKind::BinOp("\u{2297}"),
-                    "circ" => MathAtomKind::BinOp("\u{2218}"),
-                    "bullet" => MathAtomKind::BinOp("\u{2022}"),
-                    "star" | "ast" => MathAtomKind::BinOp("\u{2217}"),
-                    "setminus" | "smallsetminus" | "backslash" => MathAtomKind::BinOp("\u{2216}"),
-                    "cup" => MathAtomKind::BinOp("\u{222a}"),
-                    "cap" => MathAtomKind::BinOp("\u{2229}"),
-                    "sqcup" => MathAtomKind::BinOp("\u{2294}"),
-                    "sqcap" => MathAtomKind::BinOp("\u{2293}"),
-                    "wedge" | "land" => MathAtomKind::BinOp("\u{2227}"),
-                    "vee" | "lor" => MathAtomKind::BinOp("\u{2228}"),
-                    "neg" | "lnot" => MathAtomKind::Symbol("\u{00ac}"),
-                    "top" => MathAtomKind::Symbol("\u{22a4}"),
-                    "bot" => MathAtomKind::Symbol("\u{22a5}"),
-                    "infty" => MathAtomKind::Symbol("\u{221e}"),
-                    "partial" => MathAtomKind::Symbol("\u{2202}"),
-                    "nabla" => MathAtomKind::Symbol("\u{2207}"),
-                    "forall" => MathAtomKind::Symbol("\u{2200}"),
-                    "exists" => MathAtomKind::Symbol("\u{2203}"),
-                    "emptyset" | "varnothing" => MathAtomKind::Symbol("\u{2205}"),
-                    "aleph" => MathAtomKind::Symbol("\u{2135}"),
-                    "Re" => MathAtomKind::Symbol("\u{211c}"),
-                    "Im" => MathAtomKind::Symbol("\u{2111}"),
-                    "wp" => MathAtomKind::Symbol("\u{2118}"),
-                    "ell" => MathAtomKind::Symbol("\u{2113}"),
-                    "hbar" => MathAtomKind::Symbol("\u{210f}"),
-                    "triangle" => MathAtomKind::Symbol("\u{25b3}"),
-                    "square" | "Box" => MathAtomKind::Symbol("\u{25a1}"),
-                    "blacksquare" => MathAtomKind::Symbol("\u{25a0}"),
-                    "langle" => MathAtomKind::Symbol("\u{27e8}"),
-                    "rangle" => MathAtomKind::Symbol("\u{27e9}"),
-                    "lfloor" => MathAtomKind::Symbol("\u{230a}"),
-                    "rfloor" => MathAtomKind::Symbol("\u{230b}"),
-                    "lceil" => MathAtomKind::Symbol("\u{2308}"),
-                    "rceil" => MathAtomKind::Symbol("\u{2309}"),
-                    "lvert" | "rvert" => MathAtomKind::OpenDelim('|'),
-                    "lVert" | "rVert" | "Vert" => MathAtomKind::Symbol("\u{2016}"),
-                    // \quad is 1em of the current font; \, \: \; \! are \thinmuskip (3mu),
-                    // \medmuskip (4mu) and \thickmuskip (5mu) at their natural width; `\ ` is
-                    // the font's interword space.
-                    "quad" => MathAtomKind::Space(self.fonts.em_quad(self.eqtb.font())),
-                    "qquad" => MathAtomKind::Space(Scaled(self.fonts.em_quad(self.eqtb.font()).0 * 2)),
-                    "," | "thinspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(3 << 16))),
-                    ":" | ">" | "medspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(4 << 16))),
-                    ";" | "thickspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(5 << 16))),
-                    "!" | "negthinspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(-(3 << 16)))),
-                    " " => MathAtomKind::Space(self.fonts.space_glue(self.eqtb.font()).width),
-                    "{" | "lbrace" => MathAtomKind::OpenDelim('{'),
-                    "}" | "rbrace" => MathAtomKind::CloseDelim('}'),
-                    "|" => MathAtomKind::Symbol("\u{2016}"),
-                    _ => {
-                        if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
-                            self.report(
-                                Severity::Error,
-                                span,
-                                format!("Undefined control sequence \\{name}"),
-                            );
-                            return None;
-                        }
-                        if let CsBinding::Primitive(p) = self.eqtb.cs(id) {
-                            if PrimId::from_u16(p) == Some(PrimId::MathOnly) {
-                                self.report(
-                                    Severity::Warning,
-                                    span,
-                                    format!("\\{name} is not supported in math yet; ignored"),
-                                );
-                                return None;
-                            }
-                        }
-                        MathAtomKind::OperatorName(name)
-                    }
-                };
-                Some(MathAtom { kind, span })
-            }
-            TokenKind::ParamSlot(_) => None,
-        }
     }
 
     /// Execute VM forward until the next `StomachCommand` is produced (or EOF).
@@ -7456,12 +6268,21 @@ impl<'a> TexVm<'a> {
                         }
                         if is_display {
                             self.in_hmode_hint = false;
-                            let rows = self.parse_math_list(MathDelimiterEnd::DoubleDollar);
+                            let (rows, env) = self.scan_display(
+                                math::MathEnd {
+                                    shift: true,
+                                    double: true,
+                                    ..Default::default()
+                                },
+                                DisplayKind::Single,
+                                false,
+                            );
                             let (safe_offset, line) = self.current_safe_main_cursor();
                             return Some(StomachCommand::DisplayMath {
                                 rows,
-                                equation_number: None,
-                                font_size: self.eqtb.font().size_sp,
+                                kind: DisplayKind::Single,
+                                from_bracket: false,
+                                env,
                                 color_rgba: self.eqtb.color_rgba(),
                                 span,
                                 safe_offset,
@@ -7469,11 +6290,12 @@ impl<'a> TexVm<'a> {
                             });
                         } else {
                             self.in_hmode_hint = true;
-                            let rows = self.parse_math_list(MathDelimiterEnd::SingleDollar);
-                            let nodes = rows.into_iter().next().unwrap_or_default();
+                            let formula = self.scan_inline_formula(math::MathEnd {
+                                shift: true,
+                                ..Default::default()
+                            });
                             return Some(StomachCommand::InlineMath {
-                                nodes,
-                                font_size: self.eqtb.font().size_sp,
+                                formula,
                                 color_rgba: self.eqtb.color_rgba(),
                                 span,
                             });
@@ -7541,20 +6363,12 @@ impl<'a> TexVm<'a> {
                             span,
                         });
                     }
-                    CsBinding::MathCharDef(mc) => {
-                        let atom = MathAtom {
-                            kind: decode_knuth_mathchar(mc),
-                            span,
-                        };
+                    CsBinding::MathCharDef(_) => {
+                        // "Missing $ inserted": the character as a formula of its own.
                         self.in_hmode_hint = true;
+                        let formula = self.math_command_as_formula(cs_id, span);
                         return Some(StomachCommand::InlineMath {
-                            nodes: vec![MathNode {
-                                nucleus: atom,
-                                sup: None,
-                                sub: None,
-                                span,
-                            }],
-                            font_size: self.eqtb.font().size_sp,
+                            formula,
                             color_rgba: self.eqtb.color_rgba(),
                             span,
                         });
@@ -8808,6 +7622,7 @@ impl<'a> TexVm<'a> {
                         self.fonts.activate_times_virtual_fonts(self.vfs);
                     }
                 }
+                self.init_latex_math_parameters();
                 self.set_latex_size(LatexSize::Normal);
 
                 let conference = matches!(
@@ -8849,6 +7664,17 @@ impl<'a> TexVm<'a> {
                     }
                     if matches!(single_pkg, "times" | "mathptmx" | "newtxtext" | "ptm") {
                         self.fonts.activate_times_virtual_fonts(self.vfs);
+                    }
+                    let math_bits = match single_pkg {
+                        "amsmath" | "mathtools" => math::MATH_PKG_AMSMATH,
+                        // physics loads amsmath.
+                        "physics" => math::MATH_PKG_AMSMATH | math::MATH_PKG_PHYSICS,
+                        "amssymb" | "amsfonts" => math::MATH_PKG_AMSFONTS,
+                        _ => 0,
+                    };
+                    if math_bits != 0 {
+                        let v = self.eqtb.count(CountReg::MATH_PACKAGES) | math_bits;
+                        self.eqtb.set_count(CountReg::MATH_PACKAGES, v, true);
                     }
                     if matches!(single_pkg, "hyperref" | "cleveref" | "url") {
                         self.hyperref_cfg.enabled = true;
@@ -9132,22 +7958,27 @@ impl<'a> TexVm<'a> {
                         }
                         self.in_hmode_hint = false;
                         let numbered = !env.ends_with('*');
-                        let eq_num = if numbered {
-                            let n = self.eqtb.count(CountReg::EQUATION_NO) + 1;
-                            self.eqtb.set_count(CountReg::EQUATION_NO, n, true);
-                            let s = format!("{n}");
-                            self.last_ref_value = s.clone();
-                            self.last_ref_kind = String::from("Equation");
-                            Some(s)
-                        } else {
-                            None
+                        let base = env.trim_end_matches('*');
+                        let kind = match base {
+                            "equation" => DisplayKind::Single,
+                            "gather" => DisplayKind::Gather,
+                            "multline" => DisplayKind::Multline,
+                            _ => DisplayKind::Align,
                         };
-                        let rows = self.parse_math_list(MathDelimiterEnd::EndEnv(env));
+                        let (rows, menv) = self.scan_display(
+                            math::MathEnd {
+                                env: Some(env.clone()),
+                                ..Default::default()
+                            },
+                            kind,
+                            numbered,
+                        );
                         let (safe_offset, line) = self.current_safe_main_cursor();
                         return Some(StomachCommand::DisplayMath {
                             rows,
-                            equation_number: eq_num,
-                            font_size: self.eqtb.font().size_sp,
+                            kind,
+                            from_bracket: false,
+                            env: menv,
                             color_rgba: self.eqtb.color_rgba(),
                             span,
                             safe_offset,
@@ -10688,12 +9519,20 @@ impl<'a> TexVm<'a> {
             }
             PrimId::OpenDisplayMath => {
                 self.in_hmode_hint = false;
-                let rows = self.parse_math_list(MathDelimiterEnd::CloseBracket);
+                let (rows, env) = self.scan_display(
+                    math::MathEnd {
+                        bracket: true,
+                        ..Default::default()
+                    },
+                    DisplayKind::Single,
+                    false,
+                );
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 Some(StomachCommand::DisplayMath {
                     rows,
-                    equation_number: None,
-                    font_size: self.eqtb.font().size_sp,
+                    kind: DisplayKind::Single,
+                    from_bracket: true,
+                    env,
                     color_rgba: self.eqtb.color_rgba(),
                     span,
                     safe_offset,
@@ -10702,11 +9541,12 @@ impl<'a> TexVm<'a> {
             }
             PrimId::OpenInlineMath => {
                 self.in_hmode_hint = true;
-                let rows = self.parse_math_list(MathDelimiterEnd::CloseParen);
-                let nodes = rows.into_iter().next().unwrap_or_default();
+                let formula = self.scan_inline_formula(math::MathEnd {
+                    paren: true,
+                    ..Default::default()
+                });
                 Some(StomachCommand::InlineMath {
-                    nodes,
-                    font_size: self.eqtb.font().size_sp,
+                    formula,
                     color_rgba: self.eqtb.color_rgba(),
                     span,
                 })
@@ -10980,6 +9820,19 @@ impl<'a> TexVm<'a> {
                 self.push_tokens(Self::str_to_tokens(&formatted, span));
                 None
             }
+            PrimId::SiNum | PrimId::SiUnit | PrimId::SiQty
+                if !self.in_math && !self.interner.resolve(cs_id).ends_with("range") =>
+            {
+                // siunitx sets numbers and units in math (`number-mode = math`,
+                // `unit-mode = math`), also in text.
+                self.in_hmode_hint = true;
+                let formula = self.math_command_as_formula(cs_id, span);
+                Some(StomachCommand::InlineMath {
+                    formula,
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
             PrimId::SiNum => {
                 let _ = self.try_read_bracket_tokens();
                 let v_toks = self.read_macro_arg();
@@ -11008,7 +9861,7 @@ impl<'a> TexVm<'a> {
                     let s = if u_s.is_empty() {
                         format!("{v1} to {v2}")
                     } else {
-                        format!("{v1}~{u_s} to {v2}~{u_s}")
+                        format!("{v1}\\,{u_s} to {v2}\\,{u_s}")
                     };
                     self.push_scantokens_str(&s, span);
                 } else {
@@ -11023,7 +9876,7 @@ impl<'a> TexVm<'a> {
                     } else if u_s == "\u{00b0}" {
                         format!("{v_s}{u_s}")
                     } else {
-                        format!("{v_s}~{u_s}")
+                        format!("{v_s}\\,{u_s}")
                     };
                     self.push_scantokens_str(&s, span);
                 }
@@ -11064,26 +9917,13 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::PhysicsMathMacro => {
-                let prev_math = self.in_math;
-                self.in_math = true;
-                let atom_opt =
-                    self.token_to_math_atom(Token::new(TokenKind::ControlSeq(cs_id), span));
-                self.in_math = prev_math;
-                if let Some(atom) = atom_opt {
-                    self.in_hmode_hint = true;
-                    return Some(StomachCommand::InlineMath {
-                        nodes: vec![MathNode {
-                            nucleus: atom,
-                            sup: None,
-                            sub: None,
-                            span,
-                        }],
-                        font_size: self.eqtb.font().size_sp,
-                        color_rgba: self.eqtb.color_rgba(),
-                        span,
-                    });
-                }
-                None
+                self.in_hmode_hint = true;
+                let formula = self.math_command_as_formula(cs_id, span);
+                Some(StomachCommand::InlineMath {
+                    formula,
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
             }
             _ => None,
         }
@@ -11692,15 +10532,15 @@ impl<'a> TexVm<'a> {
                         cur_text.push(' ');
                     }
                 }
-                StomachCommand::InlineMath { nodes, .. } => {
+                StomachCommand::InlineMath { formula, .. } => {
                     if !cur_text.is_empty() {
                         segments.push(TableCellSegment::Text {
                             text: core::mem::take(&mut cur_text),
                             bold: cur_bold,
                         });
                     }
-                    if !nodes.is_empty() {
-                        segments.push(TableCellSegment::Math(nodes));
+                    if !formula.list.is_empty() {
+                        segments.push(TableCellSegment::Math(formula));
                         seen_content = true;
                     }
                 }
@@ -12320,16 +11160,6 @@ impl<'a> TexVm<'a> {
         }
         self.input_stack = saved_stack;
         self.eval_table_cell(toks)
-    }
-
-    #[inline]
-    fn simple_math_node(kind: MathAtomKind, span: SourceSpan) -> MathNode {
-        MathNode {
-            nucleus: MathAtom { kind, span },
-            sup: None,
-            sub: None,
-            span,
-        }
     }
 
     /// Reads raw inline `\verb*<d>...<d>` or `\lstinline<d>...<d>` / `\lstinline{...}` directly
@@ -12965,55 +11795,6 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    fn build_si_number_math_atom(raw: &str, span: SourceSpan) -> MathAtomKind {
-        let s = raw.trim().replace("+-", "\u{00b1}").replace("\\pm", "\u{00b1}");
-        if let Some(e_idx) = s.find(|c| c == 'e' || c == 'E') {
-            let mantissa = s[..e_idx].trim();
-            let exp = s[e_idx + 1..].trim();
-            if !mantissa.is_empty() && !exp.is_empty() {
-                let clean_exp = exp.strip_prefix('+').unwrap_or(exp);
-                let mut grp = Vec::new();
-                for ch in mantissa.chars() {
-                    if ch == '\u{00b1}' {
-                        grp.push(Self::simple_math_node(MathAtomKind::BinOp("\u{00b1}"), span));
-                    } else if !ch.is_whitespace() {
-                        grp.push(Self::simple_math_node(MathAtomKind::RomanChar(ch), span));
-                    }
-                }
-                grp.push(Self::simple_math_node(MathAtomKind::BinOp("\u{00d7}"), span));
-                grp.push(Self::simple_math_node(MathAtomKind::RomanChar('1'), span));
-                let mut zero_node = Self::simple_math_node(MathAtomKind::RomanChar('0'), span);
-                let sup_nodes: Vec<MathNode> = clean_exp
-                    .chars()
-                    .map(|c| {
-                        if c == '-' {
-                            Self::simple_math_node(MathAtomKind::Symbol("\u{2212}"), span)
-                        } else {
-                            Self::simple_math_node(MathAtomKind::RomanChar(c), span)
-                        }
-                    })
-                    .collect();
-                zero_node.sup = Some(sup_nodes);
-                grp.push(zero_node);
-                return MathAtomKind::Group(grp);
-            }
-        }
-        MathAtomKind::Text(s)
-    }
-
-    fn format_si_number(raw: &str) -> String {
-        let s = raw.trim().replace("+-", "\u{00b1}").replace("\\pm", "\u{00b1}");
-        if let Some(e_idx) = s.find(|c| c == 'e' || c == 'E') {
-            let mantissa = s[..e_idx].trim();
-            let exp = s[e_idx + 1..].trim();
-            if !mantissa.is_empty() && !exp.is_empty() {
-                let clean_exp = exp.strip_prefix('+').unwrap_or(exp);
-                return format!("{mantissa} \u{00d7} 10^{clean_exp}");
-            }
-        }
-        s
-    }
-
     fn format_si_unit_tokens(&self, tokens: &[Token]) -> String {
         let mut out = String::new();
         let mut pending_per = false;
@@ -13148,14 +11929,6 @@ impl<'a> TexVm<'a> {
         };
         (author, year)
     }
-}
-
-enum MathDelimiterEnd {
-    SingleDollar,
-    DoubleDollar,
-    CloseParen,
-    CloseBracket,
-    EndEnv(String),
 }
 
 fn infer_template_align(
