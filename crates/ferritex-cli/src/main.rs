@@ -36,7 +36,7 @@ fn print_usage() {
            ferritex build <input.tex> [--fmt plain.rtexfmt] [--jobname name] [--synctex] [-o output.pdf]\n  \
            ferritex bundle [-o web/texlive-core.ftxbundle] [--no-pfb]\n  \
            ferritex bench [--sections 40]\n  \
-           ferritex corpus [--count 120] [--with-pdflatex]\n  \
+           ferritex corpus [--count 30] [--with-pdflatex] [--out-dir DIR]\n  \
            ferritex serve [input.tex] [--port 8420]"
     );
 }
@@ -587,24 +587,43 @@ fn measure_system_pdflatex(tex_source: &str) -> Option<f64> {
 }
 
 fn cmd_corpus(args: &[String]) {
-    let mut count = 120usize;
-    let mut with_pdflatex = false;
+    let mut opts = corpus::CorpusOptions {
+        count: corpus::corpus_size(),
+        with_pdflatex: false,
+        out_dir: None,
+        ferritex_exe: std::env::current_exe().ok(),
+    };
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--count" && i + 1 < args.len() {
-            count = args[i + 1].parse().unwrap_or(120).max(1);
+            opts.count = args[i + 1].parse().unwrap_or(opts.count).max(1);
             i += 2;
         } else if args[i] == "--with-pdflatex" {
-            with_pdflatex = true;
+            opts.with_pdflatex = true;
             i += 1;
+        } else if args[i] == "--out-dir" && i + 1 < args.len() {
+            opts.out_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
         } else {
-            i += 1;
+            eprintln!("corpus: unknown argument '{}'", args[i]);
+            std::process::exit(2);
         }
     }
+    if opts.count > corpus::corpus_size() {
+        eprintln!(
+            "corpus: --count {} exceeds the {} distinct papers; using {}",
+            opts.count,
+            corpus::corpus_size(),
+            corpus::corpus_size()
+        );
+    }
 
-    let summary = corpus::evaluate_corpus(count, with_pdflatex);
-    corpus::print_corpus_report(&summary);
-    if summary.pass_rate < 0.90 || summary.oracle_parity_failures > 0 || summary.inc_max_ms >= 100.0 {
+    let summary = corpus::evaluate_corpus(&opts).unwrap_or_else(|e| {
+        eprintln!("corpus: {e}");
+        std::process::exit(2);
+    });
+    print!("{}", corpus::render_corpus_report(&summary));
+    if !corpus::none_failed(&summary.checks()) {
         std::process::exit(1);
     }
 }
