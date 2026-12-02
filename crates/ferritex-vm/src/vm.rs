@@ -2545,6 +2545,12 @@ impl<'a> TexVm<'a> {
     /// exceeded, sorry [expansion depth=10000]" instead of overflowing the native stack.
     #[inline]
     fn expand_token_once(&mut self, tok: Token) -> Result<Vec<Token>, Token> {
+        // Fast path: characters other than active ones never expand.
+        if let TokenKind::Char { cat, .. } = tok.kind {
+            if cat != CatCode::Active {
+                return Err(tok);
+            }
+        }
         if !self.enter_expansion() {
             return Ok(Vec::new());
         }
@@ -2557,11 +2563,13 @@ impl<'a> TexVm<'a> {
     /// overflow(...)`, plus the native stack guard. Returns `false` when the run stopped.
     #[inline]
     pub(crate) fn enter_expansion(&mut self) -> bool {
-        if self.guard.expand_depth + 1 >= self.guard.limits.expand_depth {
+        let depth = self.guard.expand_depth;
+        if depth + 1 >= self.guard.limits.expand_depth {
             self.overflow("expansion depth", self.guard.limits.expand_depth);
             return false;
         }
-        if self.guard.native_stack_exhausted() {
+        // Shallow nesting cannot exhaust the stack; only look at it once expansion recurses.
+        if depth >= 32 && self.guard.native_stack_exhausted() {
             self.overflow("native stack size", self.guard.limits.native_stack_bytes);
             return false;
         }
