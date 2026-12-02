@@ -6,6 +6,7 @@ use ferritex_core::{
     base64_encode, inspect_graphic_bytes, ArrowKind, DashStyle, FontStyle, GraphicFormat,
     LinkTarget, VectorOp,
 };
+use ferritex_core::math_glyphs::{raw_glyph_code, raw_glyph_unicode};
 use ferritex_layout::{IncrementalUpdate, LayoutElement, ShippedPage};
 use ferritex_vfs::VirtualFileSystem;
 
@@ -106,7 +107,14 @@ pub fn render_page_svg_with_vfs(
                     let _ = write!(svg, r#" data-line="{}""#, span.line);
                 }
                 svg.push('>');
-                if text.chars().any(|c| ('\u{FB00}'..='\u{FB04}').contains(&c)) {
+                if text.chars().any(|c| raw_glyph_code(c).is_some()) {
+                    // Math glyphs addressed by TFM code: show a readable character.
+                    let shown: String = text
+                        .chars()
+                        .map(|c| raw_glyph_code(c).map_or(c, |code| raw_glyph_unicode(font.style, code)))
+                        .collect();
+                    push_xml_escaped(&mut svg, &shown);
+                } else if text.chars().any(|c| ('\u{FB00}'..='\u{FB04}').contains(&c)) {
                     // TeX's f-ligatures as letters: the browser's font makes the ligature
                     // (or not, if it has none), and copied text has the letters.
                     let letters: String = text

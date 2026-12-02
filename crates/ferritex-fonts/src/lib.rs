@@ -800,6 +800,109 @@ pub struct FontSystem {
     /// Per standard style: LaTeX's size table (size in sp, slot of the design-size font).
     /// Empty for a style whose base slot is not the Computer Modern font (e.g. Times).
     design_sizes: [Vec<(i32, u16)>; 8],
+    /// Slots of the extra math fonts (see [`MATH_EXTRA_FONTS`]), by TFM name; fonts missing
+    /// from the file system are absent.
+    math_extras: Vec<(&'static str, u16)>,
+}
+
+/// Math fonts beyond the eight standard styles that LaTeX's font definition files select for
+/// math families (amsfonts' cmex sizes, `AMSa`/`AMSb`, `\mathsf`, `\mathfrak`, the bold math
+/// version, `\mathscr`), with the style recorded for each.
+const MATH_EXTRA_FONTS: &[(&str, FontStyle)] = &[
+    ("cmex7", FontStyle::MathExtension),
+    ("cmex8", FontStyle::MathExtension),
+    ("cmex9", FontStyle::MathExtension),
+    ("msam5", FontStyle::MathSymbol),
+    ("msam7", FontStyle::MathSymbol),
+    ("msam10", FontStyle::MathSymbol),
+    ("msbm5", FontStyle::MathSymbol),
+    ("msbm7", FontStyle::MathSymbol),
+    ("msbm10", FontStyle::MathSymbol),
+    ("cmss8", FontStyle::Roman),
+    ("cmss9", FontStyle::Roman),
+    ("cmss10", FontStyle::Roman),
+    ("cmss12", FontStyle::Roman),
+    ("cmss17", FontStyle::Roman),
+    ("eufm5", FontStyle::MathSymbol),
+    ("eufm7", FontStyle::MathSymbol),
+    ("eufm10", FontStyle::MathSymbol),
+    ("cmmib5", FontStyle::MathItalic),
+    ("cmmib6", FontStyle::MathItalic),
+    ("cmmib7", FontStyle::MathItalic),
+    ("cmmib8", FontStyle::MathItalic),
+    ("cmmib9", FontStyle::MathItalic),
+    ("cmmib10", FontStyle::MathItalic),
+    ("cmbsy5", FontStyle::MathSymbol),
+    ("cmbsy6", FontStyle::MathSymbol),
+    ("cmbsy7", FontStyle::MathSymbol),
+    ("cmbsy8", FontStyle::MathSymbol),
+    ("cmbsy9", FontStyle::MathSymbol),
+    ("cmbsy10", FontStyle::MathSymbol),
+    ("rsfs5", FontStyle::MathSymbol),
+    ("rsfs7", FontStyle::MathSymbol),
+    ("rsfs10", FontStyle::MathSymbol),
+];
+
+/// Which font LaTeX loads for math family `fam` at `size_pt` (the `.fd` tables of omxcmex.fd /
+/// amsfonts.sty, umsa.fd, umsb.fd, ot1cmss.fd, ueuf.fd, omlcmm.fd, omscmsy.fd, ursfs.fd).
+/// `None` for families served by the standard styles.
+fn math_extra_font(fam: u8, size_pt: f64, ams_cmex: bool) -> Option<&'static str> {
+    // `<-6>x5 <6-8>x7 <8->x10` (the amsfonts .fd files).
+    let ams_three = |five: &'static str, seven: &'static str, ten: &'static str| {
+        Some(if size_pt < 6.0 {
+            five
+        } else if size_pt < 8.0 {
+            seven
+        } else {
+            ten
+        })
+    };
+    // `<5><6><7><8><9>gen*name <10>...name10`: the design size equal to the requested size,
+    // the nearest one for sizes not listed.
+    let gen = |names: &[&'static str; 6]| {
+        let i = (size_pt.round() as i64).clamp(5, 10) as usize - 5;
+        Some(names[i])
+    };
+    match fam {
+        3 => {
+            if !ams_cmex {
+                return Some("cmex10");
+            }
+            Some(if size_pt < 7.5 {
+                "cmex7"
+            } else if size_pt < 8.5 {
+                "cmex8"
+            } else if size_pt < 9.5 {
+                "cmex9"
+            } else {
+                "cmex10"
+            })
+        }
+        4 => ams_three("msam5", "msam7", "msam10"),
+        5 => ams_three("msbm5", "msbm7", "msbm10"),
+        8 => Some(if size_pt < 8.5 {
+            "cmss8"
+        } else if size_pt < 9.5 {
+            "cmss9"
+        } else if size_pt < 11.5 {
+            "cmss10"
+        } else if size_pt < 16.0 {
+            "cmss12"
+        } else {
+            "cmss17"
+        }),
+        10 => ams_three("eufm5", "eufm7", "eufm10"),
+        11 => gen(&["cmmib5", "cmmib6", "cmmib7", "cmmib8", "cmmib9", "cmmib10"]),
+        12 => gen(&["cmbsy5", "cmbsy6", "cmbsy7", "cmbsy8", "cmbsy9", "cmbsy10"]),
+        13 => Some(if size_pt < 6.5 {
+            "rsfs5"
+        } else if size_pt < 7.5 {
+            "rsfs7"
+        } else {
+            "rsfs10"
+        }),
+        _ => None,
+    }
 }
 
 /// LaTeX's font-size tables for the standard Computer Modern shapes, in hundredths of a pt
@@ -964,6 +1067,7 @@ impl FontSystem {
             loaded_virtual_fonts: 0,
             issues,
             design_sizes: Default::default(),
+            math_extras: Vec::new(),
         };
         fs.load_design_sizes(vfs);
         fs
@@ -990,6 +1094,56 @@ impl FontSystem {
                 }
             }
             self.design_sizes[idx] = table;
+        }
+        self.load_math_extras(vfs);
+    }
+
+    /// Load [`MATH_EXTRA_FONTS`] into slots, in a fixed order (so slot numbers do not depend
+    /// on the document), unless the base math fonts are not Computer Modern.
+    fn load_math_extras(&mut self, vfs: &dyn VirtualFileSystem) {
+        self.math_extras.clear();
+        if self.slots[FontStyle::MathExtension as usize].tfm_name != "cmex10" {
+            return;
+        }
+        for &(name, style) in MATH_EXTRA_FONTS {
+            if let Some(slot) = self.design_size_slot(style, name, vfs) {
+                self.math_extras.push((name, slot));
+            }
+        }
+    }
+
+    /// The font of math family `fam` at `size` as the built-in LaTeX layer sets the families
+    /// up (see `ferritex_vm::math_ast::fam`): 0 cmr, 1 cmmi, 2 cmsy, 3 cmex (`sfixed*cmex10`, or
+    /// cmex7–cmex10 when amsfonts is loaded: `ams_cmex`), 4 msam, 5 msbm, 6 cmbx, 7 cmti,
+    /// 8 cmss, 9 cmtt, 10 eufm, 11 cmmib, 12 cmbsy, 13 rsfs. Design sizes follow LaTeX's
+    /// font definition files. `None` for other families or fonts that are not available.
+    pub fn math_family_key(&self, fam: u8, size: Scaled, ams_cmex: bool) -> Option<FontKey> {
+        let styled = |style: FontStyle| Some(FontKey::styled(style, size));
+        match fam {
+            0 => styled(FontStyle::Roman),
+            1 => styled(FontStyle::MathItalic),
+            2 => styled(FontStyle::MathSymbol),
+            6 => styled(FontStyle::Bold),
+            7 => styled(FontStyle::Italic),
+            9 => styled(FontStyle::Typewriter),
+            _ => {
+                let name = math_extra_font(fam, size.to_pt_f64(), ams_cmex)?;
+                if fam == 3 && !ams_cmex {
+                    // `sfixed*cmex10`: cmex10 at its design size whatever the size asked for.
+                    return Some(FontKey::styled(FontStyle::MathExtension, Scaled::from_pt_int(10)));
+                }
+                if name == "cmex10" {
+                    return Some(FontKey::styled(FontStyle::MathExtension, size));
+                }
+                let &(_, slot) = self.math_extras.iter().find(|(n, _)| *n == name)?;
+                let style = self.slots.get(slot as usize)?.style;
+                Some(FontKey {
+                    style,
+                    size_sp: size,
+                    tfm_id: slot,
+                    expand_permille: 0,
+                })
+            }
         }
     }
 

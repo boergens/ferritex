@@ -8,6 +8,7 @@ pub mod hash;
 pub mod hyphen;
 pub mod interner;
 pub mod latex_sizes;
+pub mod math_glyphs;
 pub mod mprand;
 pub mod scaled;
 pub mod span;

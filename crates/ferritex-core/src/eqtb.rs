@@ -471,6 +471,9 @@ impl CountReg {
     /// 1 when the document class is article, report or book (whose layouts the engine
     /// follows exactly); 0 for others, which get the engine's approximations.
     pub const STANDARD_CLASS: usize = 4233;
+    /// Math packages the document loaded (bits: 1 amsmath, 2 amsfonts, 4 physics), for math
+    /// layout.
+    pub const MATH_PACKAGES: usize = 4234;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
     /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
     pub const PDF_INT_PARAMS_BASE: usize = 4240;
