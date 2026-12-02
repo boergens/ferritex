@@ -336,6 +336,25 @@ impl FormatSnapshot {
         Ok(())
     }
 
+    /// Check that every primitive binding names an id in `1..=max_id`. ferritex-core does not
+    /// know the `PrimId` range (it is defined in ferritex-vm), so [`FormatSnapshot::validate`]
+    /// only rejects id 0; the engine should call this with its largest `PrimId` after loading.
+    /// An unknown id does not panic (`PrimId::from_u16` is range-checked) but silently drops
+    /// the control sequence's meaning.
+    pub fn validate_primitive_ids(&self, max_id: u16) -> Result<(), String> {
+        for i in 0..self.interner.len() {
+            if let CsBinding::Primitive(p) = self.eqtb.cs(CsId(i as u32)) {
+                if p == 0 || p > max_id {
+                    return Err(format!(
+                        "control sequence {:?} is bound to unknown primitive {p} (largest is {max_id})",
+                        self.interner.resolve(CsId(i as u32))
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode_payload(r: &mut ByteReader<'_>) -> Result<Self, String> {
         let format_name = read_str(r)?;
 
@@ -938,6 +957,12 @@ mod tests {
 
         let e = with_tiny(|s| s.eqtb.set_cs(foo, CsBinding::Primitive(0), true));
         assert!(e.contains("Primitive(0)"), "{e}");
+        let mut s = tiny_snapshot();
+        s.eqtb.set_cs(foo, CsBinding::Primitive(713), true);
+        let s = FormatSnapshot::from_bytes(&s.to_bytes()).expect("core cannot judge 713");
+        assert!(s.validate_primitive_ids(713).is_ok());
+        let e = s.validate_primitive_ids(700).unwrap_err();
+        assert!(e.contains("unknown primitive 713"), "{e}");
         let e = with_tiny(|s| s.eqtb.set_cs(foo, CsBinding::FontDef(500), true));
         assert!(e.contains("FontDef(500)"), "{e}");
         let e = with_tiny(|s| s.eqtb.set_cs(foo, CsBinding::CountDef(60_000), true));
