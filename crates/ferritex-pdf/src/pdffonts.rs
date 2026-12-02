@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 use ferritex_core::FontKey;
-use ferritex_fonts::{FontSystem, ParsedPfb};
+use ferritex_fonts::{FontSystem, ParsedPfb, TfmFont};
 use ferritex_vfs::VirtualFileSystem;
 
 use crate::glyphs::{candidates, combining_mark, decompose, AccentPos};
@@ -27,6 +27,23 @@ struct EmbeddedFont {
     codes: Vec<Option<String>>,
     by_name: HashMap<String, u8>,
     unicode: Vec<Option<String>>,
+    /// pdfTeX's descriptor metrics from the TFM, in 1/1000 em: Ascent (height of `h`),
+    /// Descent (depth of `y`), CapHeight (`H`), XHeight and StemV (width of `.` / 3).
+    tfm_dims: Option<[f64; 5]>,
+}
+
+/// Descriptor values as pdfTeX's writefont.c presets them from the TFM.
+fn tfm_descriptor_dims(tfm: &TfmFont) -> [f64; 5] {
+    let em = ferritex_core::Scaled::from_pt_int(1000);
+    let pt = |c: u8, f: fn(&ferritex_fonts::GlyphMetrics) -> ferritex_core::Scaled| {
+        tfm.glyph_metrics_checked(c, em).map(|g| f(&g).to_pt_f64().round()).unwrap_or(0.0)
+    };
+    let ascent = pt(b'h', |g| g.height);
+    let descent = -pt(b'y', |g| g.depth);
+    let cap = pt(b'H', |g| g.height);
+    let xh = tfm.x_height(em).to_pt_f64().round();
+    let stemv = (pt(b'.', |g| g.width) / 3.0).round();
+    [ascent, descent.min(0.0), cap, xh, stemv]
 }
 
 impl EmbeddedFont {
@@ -109,6 +126,7 @@ impl<'a> PdfFonts<'a> {
         let Some(fs) = self.fonts else {
             return default_tfm_for_style(key);
         };
+        let key = fs.resolve(key);
         if let Some(vf) = fs.virtual_font(key.tfm_id) {
             if let Some(sub) = vf.default_subfont.and_then(|id| vf.subfonts.get(&id)) {
                 return sub.tfm_name.clone();
@@ -131,6 +149,11 @@ impl<'a> PdfFonts<'a> {
             let program = Type1Program::parse(&pfb)?;
             Some((ps, pfb, program))
         });
+        let tfm_dims = self
+            .vfs
+            .and_then(|v| v.read_tfm(tfm))
+            .and_then(|b| TfmFont::parse(tfm, &b).ok())
+            .map(|t| tfm_descriptor_dims(&t));
         let result = loaded.map(|(ps, pfb, program)| {
             // Two TFMs can map to one font program (e.g. ptmr8r and ptmr7t's base): share it.
             if let Some(i) = self.embedded.iter().position(|f| f.ps_name == ps) {
@@ -145,6 +168,7 @@ impl<'a> PdfFonts<'a> {
                 codes: vec![None; 256],
                 by_name: HashMap::new(),
                 unicode: vec![None; 256],
+                tfm_dims,
             });
             idx
         });
@@ -492,23 +516,22 @@ impl<'a> PdfFonts<'a> {
             pdf.extend_from_slice(dict.as_bytes());
 
             let [x0, y0, x1, y1] = f.program.bbox;
-            let cap = f
-                .program
-                .widths
-                .get("H")
-                .map(|_| y1.min(750.0).max(600.0))
-                .unwrap_or(y1);
+            // As pdfTeX: Ascent/Descent/CapHeight/XHeight/StemV from the TFM, the rest from
+            // the font program; without a TFM, the bounding box.
+            let [ascent, descent, cap, xh, stemv] = f.tfm_dims.unwrap_or([y1, y0, y1, 0.0, 80.0]);
+            let xh_entry = if xh > 0.0 { format!(" /XHeight {}", fmt_num(xh)) } else { String::new() };
             offsets[desc_id] = pdf.len();
             let desc = format!(
-                "{desc_id} 0 obj\n<< /Type /FontDescriptor /FontName /{ps} /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {} /StemV 80 /FontFile {file_id} 0 R >>\nendobj\n",
+                "{desc_id} 0 obj\n<< /Type /FontDescriptor /FontName /{ps} /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {}{xh_entry} /StemV {} /FontFile {file_id} 0 R >>\nendobj\n",
                 fmt_num(x0),
                 fmt_num(y0),
                 fmt_num(x1),
                 fmt_num(y1),
                 fmt_num(f.program.italic_angle),
-                fmt_num(y1),
-                fmt_num(y0),
+                fmt_num(ascent),
+                fmt_num(descent),
                 fmt_num(cap),
+                fmt_num(stemv),
                 ps = ps_tagged
             );
             pdf.extend_from_slice(desc.as_bytes());

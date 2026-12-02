@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferritex_core::{
-    det_hash128, det_hash64, Checkpoint, CheckpointTimeline, CountReg, DimenReg, Eqtb, FontKey, FontStyle,
+    det_hash128, det_hash64, latex_size_pt, Checkpoint, CheckpointTimeline, CountReg, DimenReg, Eqtb,
+    FontKey, FontStyle, LatexSize,
     FormatSnapshot, GlueOrder, GlueSpec, HyphenationDict, LinkTarget, MacroArena, OutlineEntry,
     FileId, Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
 };
@@ -1356,59 +1357,7 @@ impl StomachBuilder {
                 span,
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
-                if !title.is_empty() {
-                    let title_pt = if title.chars().count() > 56 {
-                        15.2
-                    } else {
-                        17.28
-                    };
-                    self.typeset_standalone_block(
-                        &title,
-                        FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(title_pt)),
-                        Scaled::from_pt_f64(title_pt * 1.22),
-                        true,
-                        eqtb,
-                        fonts,
-                        hyphen,
-                        span,
-                    );
-                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(9.0)), false, span);
-                }
-                if !author.is_empty() {
-                    for (a_idx, line_str) in author.split('\n').enumerate() {
-                        let (a_style, a_pt) = if a_idx == 0 {
-                            (FontStyle::Roman, 11.5)
-                        } else {
-                            (FontStyle::Italic, 10.0)
-                        };
-                        self.typeset_standalone_block(
-                            line_str.trim(),
-                            FontKey::styled(a_style, Scaled::from_pt_f64(a_pt)),
-                            Scaled::from_pt_f64(a_pt * 1.25),
-                            true,
-                            eqtb,
-                            fonts,
-                            hyphen,
-                            span,
-                        );
-                    }
-                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), false, span);
-                }
-                if !date.is_empty() {
-                    self.typeset_standalone_block(
-                        &date,
-                        FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(11.0)),
-                        Scaled::from_pt_f64(13.5),
-                        true,
-                        eqtb,
-                        fonts,
-                        hyphen,
-                        span,
-                    );
-                }
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(16.0)), false, span);
-                self.carryover.suppress_next_indent = true;
+                self.layout_maketitle(&title, &author, &date, eqtb, fonts, hyphen, span);
                 self.try_ship_pages(eqtb, fonts, false);
             }
             StomachCommand::SectionHeading {
@@ -1419,17 +1368,23 @@ impl StomachBuilder {
                 ..
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
-                let (pre_skip, post_skip, pt_size) = match level {
-                    1 => (14.0, 6.5, 14.4),
-                    2 => (11.0, 5.0, 12.0),
-                    _ => (8.5, 4.0, 10.5),
+                // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
+                // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
+                // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
+                // font's at the heading.
+                let class_pt = eqtb.count(CountReg::CLASS_PT);
+                let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+                let ex = fonts.ex_height(FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)));
+                let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
+                let (pre_ex, post_ex, size) = match level {
+                    1 => (3.5, 2.3, LatexSize::Large2),
+                    2 => (3.25, 1.5, LatexSize::Large),
+                    _ => (3.25, 1.5, LatexSize::Normal),
                 };
+                let (pt_size, heading_bls) = latex_size_pt(class_pt, size);
+                let post_glue = GlueSpec::new(ex_f(post_ex), ex_f(0.2), Scaled::ZERO);
                 self.push_vertical_glue(
-                    GlueSpec::new(
-                        Scaled::from_pt_f64(pre_skip),
-                        Scaled::from_pt_f64(3.0),
-                        Scaled::from_pt_f64(1.5),
-                    ),
+                    GlueSpec::new(ex_f(pre_ex), ex_f(1.0), ex_f(0.2)),
                     true,
                     span,
                 );
@@ -1450,14 +1405,14 @@ impl StomachBuilder {
                     });
                 }
                 let heading_str = match number {
-                    Some(n) => format!("{n}   {title}"),
+                    Some(n) => format!("{n}\u{2003}{title}"),
                     None => title,
                 };
                 self.emit_destination(sec_dest);
                 self.typeset_standalone_block(
                     &heading_str,
                     FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size)),
-                    Scaled::from_pt_f64(pt_size * 1.22),
+                    Scaled::from_pt_f64(heading_bls),
                     false,
                     eqtb,
                     fonts,
@@ -1465,11 +1420,7 @@ impl StomachBuilder {
                     span,
                 );
                 self.carryover.pending_vitems.push(VItem::Penalty(10_000));
-                self.push_vertical_glue(
-                    GlueSpec::fixed(Scaled::from_pt_f64(post_skip)),
-                    false,
-                    span,
-                );
+                self.push_vertical_glue(post_glue, false, span);
                 self.carryover.suppress_next_indent = true;
                 self.try_ship_pages(eqtb, fonts, false);
             }
@@ -2655,6 +2606,194 @@ impl StomachBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// article.cls's `\@maketitle`: `\null\vskip 2em`, a `center` environment with
+    /// `{\LARGE title\par}\vskip 1.5em`, the authors in `\large` tabulars (`\and` between
+    /// them: `\hskip 1em plus .17fil`), `\vskip 1em{\large date}`, then `\vskip 1.5em`.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_maketitle(
+        &mut self,
+        title: &str,
+        author: &str,
+        date: &str,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let pt = Scaled::from_pt_f64;
+        let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+        let (large_pt, large_bls) = latex_size_pt(class_pt, LatexSize::Large);
+        let (title_pt, title_bls) = latex_size_pt(class_pt, LatexSize::Large3);
+        let normal_em = fonts.em_quad(FontKey::styled(FontStyle::Roman, pt(normal_pt)));
+        let em_f = |f: f64| Scaled::from_sp((normal_em.sp() as f64 * f).round() as i32);
+        // \topsep + \partopsep (size10/11/12.clo), added around the center environment.
+        let topsep = match class_pt {
+            11 => 9.0 + 3.0,
+            12 => 10.0 + 3.0,
+            _ => 8.0 + 2.0,
+        };
+
+        // \null on the (new) page: an empty box, so \topskip glue goes above it.
+        if !self.carryover.has_boxes_on_page {
+            let top = eqtb.skip(SkipReg::TOPSKIP).width;
+            self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+            self.carryover.has_boxes_on_page = true;
+            self.carryover.prev_depth = Scaled::ZERO;
+            eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
+        }
+        // \vskip 2em; the center environment's \addvspace{\topsep+\partopsep} adds nothing
+        // after it, since 2em is larger.
+        let two_em = em_f(2.0);
+        self.push_vertical_glue(GlueSpec::fixed(two_em.max(pt(topsep))), false, span);
+
+        if !title.trim().is_empty() {
+            self.typeset_standalone_block(
+                title.trim(),
+                FontKey::styled(FontStyle::Roman, pt(title_pt)),
+                pt(title_bls),
+                true,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+        self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
+
+        // Authors: one tabular[t]{c} per \and-separated name, rows from \\ (zero
+        // \baselineskip inside, so rows are struts of .7/.3 \baselineskip stacked).
+        let large_key = FontKey::styled(FontStyle::Roman, pt(large_pt));
+        let large_it = FontKey::styled(FontStyle::Italic, pt(large_pt));
+        let strut_h = pt(large_bls * 0.7);
+        let strut_d = pt(large_bls * 0.3);
+        let tabcolsep = pt(6.0);
+        let color = eqtb.color_rgba();
+        let mut columns: Vec<(Scaled, Vec<(LayoutBox, Scaled, Scaled)>)> = Vec::new();
+        for col in author.split('\u{1F}') {
+            let mut rows = Vec::new();
+            let mut w = Scaled::ZERO;
+            for row in col.split('\n') {
+                let (key, text) = match row.strip_prefix('\u{1E}') {
+                    Some(aff) => (large_it, aff.trim()),
+                    None => (large_key, row.trim()),
+                };
+                let b = self.text_box(text, key, color, span, fonts);
+                w = w.max(b.width);
+                let (h, d) = (b.height.max(strut_h), b.depth.max(strut_d));
+                rows.push((b, h, d));
+            }
+            if rows.iter().all(|r| r.0.width.sp() == 0) && col.trim().is_empty() {
+                continue;
+            }
+            columns.push((w + tabcolsep + tabcolsep, rows));
+        }
+        if !columns.is_empty() {
+            let avail = eqtb.dimen(DimenReg::HSIZE)
+                - self.carryover.left_margin_extra
+                - self.carryover.right_margin_extra;
+            let gap = fonts.em_quad(large_key);
+            // Lines of tabulars, broken between them where the line would overflow.
+            let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+            let mut used = Scaled::ZERO;
+            for (i, (w, _)) in columns.iter().enumerate() {
+                let cur = lines.last_mut().unwrap();
+                let need = if cur.is_empty() { *w } else { used + gap + *w };
+                if !cur.is_empty() && need > avail {
+                    lines.push(vec![i]);
+                    used = *w;
+                } else {
+                    cur.push(i);
+                    used = need;
+                }
+            }
+            let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+            let saved_ls = eqtb.skip(SkipReg::LINESKIP);
+            eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(large_bls)), false);
+            eqtb.set_skip(SkipReg::LINESKIP, GlueSpec::fixed(Scaled::from_sp(fonts.em_quad(large_key).sp() / 2)), false);
+            for line in lines {
+                let natural: Scaled = line.iter().fold(Scaled::ZERO, |a, &i| a + columns[i].0)
+                    + Scaled::from_sp(gap.sp() * (line.len() as i32 - 1));
+                // Leftover space: \leftskip and \rightskip 1fil each, .17fil per \and.
+                let extra = (avail - natural).max(Scaled::ZERO).sp() as f64;
+                let fils = 2.0 + 0.17 * (line.len() as f64 - 1.0);
+                let side = Scaled::from_sp((extra / fils).round() as i32);
+                let between = gap + Scaled::from_sp((extra * 0.17 / fils).round() as i32);
+                let mut elements = Vec::new();
+                let mut x = side;
+                let mut height = Scaled::ZERO;
+                let mut depth = Scaled::ZERO;
+                for (k, &i) in line.iter().enumerate() {
+                    if k > 0 {
+                        x += between;
+                    }
+                    let (w, rows) = &columns[i];
+                    let mut y = Scaled::ZERO;
+                    for (r, (b, h, _)) in rows.iter().enumerate() {
+                        if r > 0 {
+                            y += rows[r - 1].2 + *h;
+                        }
+                        let bx = x + Scaled::from_sp((w.sp() - b.width.sp()) / 2);
+                        blit_box(&mut elements, b, bx, y);
+                    }
+                    height = height.max(rows[0].1);
+                    depth = depth.max(y + rows.last().unwrap().2);
+                    x += *w;
+                }
+                self.append_line_to_vlist(
+                    BrokenLine {
+                        width: avail,
+                        height,
+                        depth,
+                        left_offset: self.carryover.left_margin_extra,
+                        elements,
+                        vadjusts: Vec::new(),
+                        span,
+                    },
+                    eqtb,
+                );
+            }
+            eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+            eqtb.set_skip(SkipReg::LINESKIP, saved_ls, false);
+        }
+
+        // \vskip 1em {\large \@date}: the paragraph ends at \end{center}, outside the group,
+        // so its lines use the normal \baselineskip.
+        self.push_vertical_glue(GlueSpec::fixed(em_f(1.0)), false, span);
+        if !date.trim().is_empty() {
+            self.typeset_standalone_block(
+                date.trim(),
+                large_key,
+                pt(normal_bls),
+                true,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+        // \end{center}: \addvspace{\topsep+\partopsep}; then \par\vskip 1.5em.
+        self.push_vertical_glue(GlueSpec::fixed(pt(topsep)), false, span);
+        self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
+    }
+
+    /// `text` set in an `\\hbox` at natural width (ligatures and kerns as in paragraphs).
+    fn text_box(&mut self, text: &str, font: FontKey, color: u32, span: SourceSpan, fonts: &FontSystem) -> LayoutBox {
+        let saved_hlist = core::mem::take(&mut self.hlist);
+        let saved_last = self.last_glyph.take();
+        for ch in text.chars() {
+            if ch == ' ' {
+                self.hlist.push(HItem::Glue { spec: fonts.space_glue(font), span });
+                self.last_glyph = None;
+            } else {
+                self.push_char_with_lig_kern(ch, font, color, span, fonts);
+            }
+        }
+        let items = core::mem::replace(&mut self.hlist, saved_hlist);
+        self.last_glyph = saved_last;
+        pack_hitems_natural(items, span)
+    }
+
     fn typeset_standalone_block(
         &mut self,
         text: &str,
@@ -2680,6 +2819,20 @@ impl StomachBuilder {
             if ch == ' ' {
                 let g = fonts.space_glue(font);
                 self.hlist.push(HItem::Glue { spec: g, span });
+                self.last_glyph = None;
+            } else if ch == '\u{2003}' {
+                // \quad
+                self.hlist.push(HItem::Kern { width: fonts.em_quad(font) });
+                self.last_glyph = None;
+            } else if ch == '\n' {
+                // \\ : end the line here.
+                self.hlist.push(HItem::Glue { spec: GlueSpec::hfil(), span });
+                self.hlist.push(HItem::Penalty {
+                    penalty: -10_000,
+                    width: Scaled::ZERO,
+                    flagged: false,
+                    hyphen_font: None,
+                });
                 self.last_glyph = None;
             } else {
                 self.push_char_with_lig_kern(ch, font, eqtb.color_rgba(), span, fonts);
@@ -3426,7 +3579,8 @@ impl StomachBuilder {
 
         // Centered running page number footer across full text width
         let pg_str = display_num.to_string();
-        let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_int(10));
+        let (normal_pt, _) = latex_size_pt(eqtb.count(CountReg::CLASS_PT), LatexSize::Normal);
+        let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt));
         let pg_box = self.make_marker_box(&pg_str, pg_fk, 0x0000_00ff, SourceSpan::default(), fonts);
         let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
         // LaTeX's \footskip: 30pt from the bottom of the text block to the footer baseline.
@@ -3689,10 +3843,29 @@ fn pack_hitems_into_link_box(
     border_rgba: Option<u32>,
     span: SourceSpan,
 ) -> LayoutBox {
+    let mut b = pack_hitems_natural(items, span);
+    b.height = b.height.max(Scaled::from_pt_f64(7.0));
+    b.depth = b.depth.max(Scaled::from_pt_f64(2.0));
+    if b.width.sp() > 0 {
+        b.elements.push(LayoutElement::LinkAnnotation {
+            x: Scaled::ZERO,
+            top_y: -b.height,
+            width: b.width,
+            height: b.height + b.depth,
+            target,
+            border_rgba,
+            span,
+        });
+    }
+    b
+}
+
+/// An `\hbox` of `items` at natural width (glue at its natural size).
+fn pack_hitems_natural(items: Vec<HItem>, span: SourceSpan) -> LayoutBox {
     let mut elements: Vec<LayoutElement> = Vec::new();
     let mut cur_x = Scaled::ZERO;
-    let mut max_h = Scaled::from_pt_f64(7.0);
-    let mut max_d = Scaled::from_pt_f64(2.0);
+    let mut max_h = Scaled::ZERO;
+    let mut max_d = Scaled::ZERO;
     let mut run_opt: Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)> = None;
 
     let flush_run =
@@ -3756,18 +3929,6 @@ fn pack_hitems_into_link_box(
         }
     }
     flush_run(&mut run_opt, &mut elements);
-
-    if cur_x.sp() > 0 {
-        elements.push(LayoutElement::LinkAnnotation {
-            x: Scaled::ZERO,
-            top_y: -max_h,
-            width: cur_x,
-            height: max_h + max_d,
-            target,
-            border_rgba,
-            span,
-        });
-    }
 
     LayoutBox {
         width: cur_x,

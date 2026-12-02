@@ -5,7 +5,7 @@ use ferritex_core::{
     det_hash128, inspect_graphic_bytes, BoxRegData, CatCode, CodeTable, CountReg, CsBinding, CsId,
     DimenReg, Eqtb, FileId, FontKey, FontStyle, FormatSnapshot, GlueOrder, GlueSpec,
     HyphenationDict, LinkTarget, MacroArena, MacroDef, MicrotypeTable, MuskipReg, Scaled, SkipReg,
-    SourceSpan, SymbolInterner, Token, TokenKind, ToksReg,
+    SourceSpan, SymbolInterner, Token, TokenKind, ToksReg, latex_size_pt, LatexSize,
 };
 use ferritex_fonts::FontSystem;
 use ferritex_vfs::VirtualFileSystem;
@@ -3256,7 +3256,8 @@ impl<'a> TexVm<'a> {
                         "TeX" => s.push_str("TeX"),
                         "LaTeX" => s.push_str("LaTeX"),
                         "\\" => s.push('\n'),
-                        "and" => s.push_str("   "),
+                        // \and: the title layout starts a new author tabular here.
+                        "and" => s.push('\u{1F}'),
                         " " | "," | ";" | "quad" | "qquad" | "enspace" => s.push(' '),
                         "%" | "$" | "&" | "#" | "_" | "{" | "}" => s.push_str(name),
                         "aa" => s.push('\u{00e5}'),
@@ -4157,16 +4158,14 @@ impl<'a> TexVm<'a> {
         FontKey::styled(next_style, cur.size_sp)
     }
 
-    fn set_scaled_font_size(&mut self, factor: f64) {
-        let pt = self.base_font_pt * factor;
+    /// `\normalsize`, `\large`, ...: the size and `\baselineskip` of size10/11/12.clo.
+    fn set_latex_size(&mut self, size: LatexSize) {
+        let class_pt = self.base_font_pt.round() as i32;
+        let (pt, bls) = latex_size_pt(class_pt, size);
         let mut fk = self.eqtb.font();
         fk.size_sp = Scaled::from_pt_f64(pt);
         self.eqtb.set_font(fk, false);
-        self.eqtb.set_skip(
-            SkipReg::BASELINESKIP,
-            GlueSpec::fixed(Scaled::from_pt_f64(pt * 1.2)),
-            false,
-        );
+        self.eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(bls)), false);
     }
 
     fn counter_name_to_reg(name: &str) -> Option<usize> {
@@ -5203,22 +5202,30 @@ impl<'a> TexVm<'a> {
                     "beta" => MathAtomKind::Symbol("\u{03b2}"),
                     "gamma" => MathAtomKind::Symbol("\u{03b3}"),
                     "delta" => MathAtomKind::Symbol("\u{03b4}"),
-                    "epsilon" | "varepsilon" => MathAtomKind::Symbol("\u{03b5}"),
+                    // TeX's shapes: \epsilon is the lunate ϵ, \phi the straight ϕ; the
+                    // curly forms are \varepsilon and \varphi (as in unicode-math).
+                    "epsilon" => MathAtomKind::Symbol("\u{03f5}"),
+                    "varepsilon" => MathAtomKind::Symbol("\u{03b5}"),
                     "zeta" => MathAtomKind::Symbol("\u{03b6}"),
                     "eta" => MathAtomKind::Symbol("\u{03b7}"),
-                    "theta" | "vartheta" => MathAtomKind::Symbol("\u{03b8}"),
+                    "theta" => MathAtomKind::Symbol("\u{03b8}"),
+                    "vartheta" => MathAtomKind::Symbol("\u{03d1}"),
                     "iota" => MathAtomKind::Symbol("\u{03b9}"),
                     "kappa" => MathAtomKind::Symbol("\u{03ba}"),
                     "lambda" => MathAtomKind::Symbol("\u{03bb}"),
                     "mu" => MathAtomKind::Symbol("\u{03bc}"),
                     "nu" => MathAtomKind::Symbol("\u{03bd}"),
                     "xi" => MathAtomKind::Symbol("\u{03be}"),
-                    "pi" | "varpi" => MathAtomKind::Symbol("\u{03c0}"),
-                    "rho" | "varrho" => MathAtomKind::Symbol("\u{03c1}"),
-                    "sigma" | "varsigma" => MathAtomKind::Symbol("\u{03c3}"),
+                    "pi" => MathAtomKind::Symbol("\u{03c0}"),
+                    "varpi" => MathAtomKind::Symbol("\u{03d6}"),
+                    "rho" => MathAtomKind::Symbol("\u{03c1}"),
+                    "varrho" => MathAtomKind::Symbol("\u{03f1}"),
+                    "sigma" => MathAtomKind::Symbol("\u{03c3}"),
+                    "varsigma" => MathAtomKind::Symbol("\u{03c2}"),
                     "tau" => MathAtomKind::Symbol("\u{03c4}"),
                     "upsilon" => MathAtomKind::Symbol("\u{03c5}"),
-                    "phi" | "varphi" => MathAtomKind::Symbol("\u{03c6}"),
+                    "phi" => MathAtomKind::Symbol("\u{03d5}"),
+                    "varphi" => MathAtomKind::Symbol("\u{03c6}"),
                     "chi" => MathAtomKind::Symbol("\u{03c7}"),
                     "psi" => MathAtomKind::Symbol("\u{03c8}"),
                     "omega" => MathAtomKind::Symbol("\u{03c9}"),
@@ -5322,12 +5329,16 @@ impl<'a> TexVm<'a> {
                     "rceil" => MathAtomKind::Symbol("\u{2309}"),
                     "lvert" | "rvert" => MathAtomKind::OpenDelim('|'),
                     "lVert" | "rVert" | "Vert" => MathAtomKind::Symbol("\u{2016}"),
-                    "quad" => MathAtomKind::Space(Scaled::from_pt_int(10)),
-                    "qquad" => MathAtomKind::Space(Scaled::from_pt_int(20)),
-                    "," => MathAtomKind::Space(Scaled::from_pt_f64(1.7)),
-                    ":" => MathAtomKind::Space(Scaled::from_pt_f64(2.2)),
-                    ";" => MathAtomKind::Space(Scaled::from_pt_f64(2.8)),
-                    "!" => MathAtomKind::Space(Scaled::from_pt_f64(-1.7)),
+                    // \quad is 1em of the current font; \, \: \; \! are \thinmuskip (3mu),
+                    // \medmuskip (4mu) and \thickmuskip (5mu) at their natural width; `\ ` is
+                    // the font's interword space.
+                    "quad" => MathAtomKind::Space(self.fonts.em_quad(self.eqtb.font())),
+                    "qquad" => MathAtomKind::Space(Scaled(self.fonts.em_quad(self.eqtb.font()).0 * 2)),
+                    "," | "thinspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(3 << 16))),
+                    ":" | ">" | "medspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(4 << 16))),
+                    ";" | "thickspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(5 << 16))),
+                    "!" | "negthinspace" => MathAtomKind::Space(Scaled(self.mu_to_sp(-(3 << 16)))),
+                    " " => MathAtomKind::Space(self.fonts.space_glue(self.eqtb.font()).width),
                     "{" | "lbrace" => MathAtomKind::OpenDelim('{'),
                     "}" | "rbrace" => MathAtomKind::CloseDelim('}'),
                     "|" => MathAtomKind::Symbol("\u{2016}"),
@@ -6533,6 +6544,7 @@ impl<'a> TexVm<'a> {
                     } else if opt_str.contains("9pt") {
                         self.base_font_pt = 9.0;
                     }
+                    self.eqtb.set_count(CountReg::CLASS_PT, self.base_font_pt.round() as i32, true);
                     if opt_str.contains("twocolumn") {
                         want_twocol = true;
                     }
@@ -6578,7 +6590,7 @@ impl<'a> TexVm<'a> {
                         self.fonts.activate_times_virtual_fonts(self.vfs);
                     }
                 }
-                self.set_scaled_font_size(1.0);
+                self.set_latex_size(LatexSize::Normal);
 
                 let conference = matches!(
                     cls_lower.as_str(),
@@ -7446,43 +7458,43 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::SizeTiny => {
-                self.set_scaled_font_size(0.5);
+                self.set_latex_size(LatexSize::Tiny);
                 None
             }
             PrimId::SizeScript => {
-                self.set_scaled_font_size(0.7);
+                self.set_latex_size(LatexSize::Script);
                 None
             }
             PrimId::SizeFootnote => {
-                self.set_scaled_font_size(0.8);
+                self.set_latex_size(LatexSize::Footnote);
                 None
             }
             PrimId::SizeSmall => {
-                self.set_scaled_font_size(0.9);
+                self.set_latex_size(LatexSize::Small);
                 None
             }
             PrimId::SizeNormal => {
-                self.set_scaled_font_size(1.0);
+                self.set_latex_size(LatexSize::Normal);
                 None
             }
             PrimId::SizeLarge1 => {
-                self.set_scaled_font_size(1.2);
+                self.set_latex_size(LatexSize::Large);
                 None
             }
             PrimId::SizeLarge2 => {
-                self.set_scaled_font_size(1.44);
+                self.set_latex_size(LatexSize::Large2);
                 None
             }
             PrimId::SizeLarge3 => {
-                self.set_scaled_font_size(1.728);
+                self.set_latex_size(LatexSize::Large3);
                 None
             }
             PrimId::SizeHuge1 => {
-                self.set_scaled_font_size(2.074);
+                self.set_latex_size(LatexSize::Huge);
                 None
             }
             PrimId::SizeHuge2 => {
-                self.set_scaled_font_size(2.488);
+                self.set_latex_size(LatexSize::Huge2);
                 None
             }
             PrimId::Color => {
@@ -8586,6 +8598,8 @@ impl<'a> TexVm<'a> {
                         if !self.author_text.is_empty() {
                             self.author_text.push('\n');
                         }
+                        // U+001E marks an affiliation row (set in italics).
+                        self.author_text.push('\u{1E}');
                         self.author_text.push_str(trimmed);
                     }
                 }

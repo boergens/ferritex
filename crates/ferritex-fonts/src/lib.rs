@@ -700,7 +700,67 @@ pub struct FontSystem {
     pub loaded_virtual_fonts: usize,
     /// Missing or rejected font files, in load order. See [`FontSystem::load_issues`].
     issues: Vec<FontLoadIssue>,
+    /// Per standard style: LaTeX's size table (size in sp, slot of the design-size font).
+    /// Empty for a style whose base slot is not the Computer Modern font (e.g. Times).
+    design_sizes: [Vec<(i32, u16)>; 8],
 }
+
+/// LaTeX's font-size tables for the standard Computer Modern shapes, in hundredths of a pt
+/// (ot1cmr.fd, omlcmm.fd, omscmsy.fd and ot1cmtt.fd in TeX Live): which design size LaTeX
+/// loads for each size it offers. `None`: one font scaled to every size.
+fn design_size_table(style: FontStyle) -> Option<&'static [(u32, &'static str)]> {
+    const ROMAN: &[(u32, &str)] = &[
+        (500, "cmr5"), (600, "cmr6"), (700, "cmr7"), (800, "cmr8"), (900, "cmr9"),
+        (1000, "cmr10"), (1095, "cmr10"), (1200, "cmr12"), (1440, "cmr12"),
+        (1728, "cmr17"), (2074, "cmr17"), (2488, "cmr17"),
+    ];
+    const BOLD: &[(u32, &str)] = &[
+        (500, "cmbx5"), (600, "cmbx6"), (700, "cmbx7"), (800, "cmbx8"), (900, "cmbx9"),
+        (1000, "cmbx10"), (1095, "cmbx10"), (1200, "cmbx12"), (1440, "cmbx12"),
+        (1728, "cmbx12"), (2074, "cmbx12"), (2488, "cmbx12"),
+    ];
+    const ITALIC: &[(u32, &str)] = &[
+        (500, "cmti7"), (600, "cmti7"), (700, "cmti7"), (800, "cmti8"), (900, "cmti9"),
+        (1000, "cmti10"), (1095, "cmti10"), (1200, "cmti12"), (1440, "cmti12"),
+        (1728, "cmti12"), (2074, "cmti12"), (2488, "cmti12"),
+    ];
+    const TYPEWRITER: &[(u32, &str)] = &[
+        (500, "cmtt8"), (600, "cmtt8"), (700, "cmtt8"), (800, "cmtt8"), (900, "cmtt9"),
+        (1000, "cmtt10"), (1095, "cmtt10"), (1200, "cmtt12"), (1440, "cmtt12"),
+        (1728, "cmtt12"), (2074, "cmtt12"), (2488, "cmtt12"),
+    ];
+    const MATH_ITALIC: &[(u32, &str)] = &[
+        (500, "cmmi5"), (600, "cmmi6"), (700, "cmmi7"), (800, "cmmi8"), (900, "cmmi9"),
+        (1000, "cmmi10"), (1095, "cmmi10"), (1200, "cmmi12"), (1440, "cmmi12"),
+        (1728, "cmmi12"), (2074, "cmmi12"), (2488, "cmmi12"),
+    ];
+    const MATH_SYMBOL: &[(u32, &str)] = &[
+        (500, "cmsy5"), (600, "cmsy6"), (700, "cmsy7"), (800, "cmsy8"), (900, "cmsy9"),
+        (1000, "cmsy10"), (1095, "cmsy10"), (1200, "cmsy10"), (1440, "cmsy10"),
+        (1728, "cmsy10"), (2074, "cmsy10"), (2488, "cmsy10"),
+    ];
+    match style {
+        FontStyle::Roman => Some(ROMAN),
+        FontStyle::Bold => Some(BOLD),
+        FontStyle::Italic => Some(ITALIC),
+        FontStyle::Typewriter => Some(TYPEWRITER),
+        FontStyle::MathItalic => Some(MATH_ITALIC),
+        FontStyle::MathSymbol => Some(MATH_SYMBOL),
+        // cmbxti10 and cmex10 come in one size (`<->cmbxti10`, `sfixed*cmex10`).
+        FontStyle::BoldItalic | FontStyle::MathExtension => None,
+    }
+}
+
+const STANDARD_STYLES: [FontStyle; 8] = [
+    FontStyle::Roman,
+    FontStyle::Bold,
+    FontStyle::Italic,
+    FontStyle::BoldItalic,
+    FontStyle::Typewriter,
+    FontStyle::MathItalic,
+    FontStyle::MathSymbol,
+    FontStyle::MathExtension,
+];
 
 /// Read and parse `name.tfm`; a missing (if `report_missing`) or rejected file is recorded.
 fn load_tfm_file(
@@ -795,7 +855,7 @@ impl FontSystem {
             arc
         });
 
-        Self {
+        let mut fs = Self {
             fonts,
             dynamic_tfms,
             virtual_fonts: HashMap::new(),
@@ -803,7 +863,77 @@ impl FontSystem {
             loaded_real_tfms,
             loaded_virtual_fonts: 0,
             issues,
+            design_sizes: Default::default(),
+        };
+        fs.load_design_sizes(vfs);
+        fs
+    }
+
+    /// Load the design-size fonts LaTeX uses for the standard styles (cmr7 for 7pt, cmr12 for
+    /// 12pt, ...) as extra slots, reusing a slot that already holds the font. Fonts missing
+    /// from `vfs` are skipped: that size then scales the style's base font, as before.
+    fn load_design_sizes(&mut self, vfs: &dyn VirtualFileSystem) {
+        for style in STANDARD_STYLES {
+            let idx = style as usize;
+            let mut table = Vec::new();
+            if let Some(sizes) = design_size_table(style) {
+                // Only for the Computer Modern base font (not e.g. the Times virtual fonts).
+                let base_cm = sizes.iter().any(|&(_, n)| n == self.slots[idx].tfm_name)
+                    && self.slots[idx].tfm_name.ends_with("10");
+                if base_cm {
+                    for &(hundredths, name) in sizes {
+                        let size_sp = (hundredths as i64 * 65_536 / 100) as i32;
+                        if let Some(slot) = self.design_size_slot(style, name, vfs) {
+                            table.push((size_sp, slot));
+                        }
+                    }
+                }
+            }
+            self.design_sizes[idx] = table;
         }
+    }
+
+    fn design_size_slot(&mut self, style: FontStyle, name: &str, vfs: &dyn VirtualFileSystem) -> Option<u16> {
+        if self.slots[style as usize].tfm_name == name {
+            return Some(style as u16);
+        }
+        if let Some(i) = self.slots.iter().position(|d| d.tfm_name == name && d.style == style) {
+            return Some(i as u16);
+        }
+        let tfm = load_tfm_file(&mut self.issues, vfs, name, false)?;
+        self.loaded_real_tfms += 1;
+        let id = self.slots.len() as u16;
+        self.slots.push(FontSlotDescriptor {
+            tfm_name: name.to_string(),
+            style,
+            at_size: tfm.design_size(),
+            skewchar: -1,
+        });
+        self.dynamic_tfms.push(Arc::new(tfm));
+        Some(id)
+    }
+
+    /// The key LaTeX would actually typeset with: a standard-style key (`FontKey::styled`)
+    /// at a size LaTeX's tables give a design size for uses that font (7pt Roman is cmr7,
+    /// not cmr10 scaled). The size is kept; the nearest listed size picks the font.
+    #[inline]
+    pub fn resolve(&self, key: FontKey) -> FontKey {
+        let idx = key.style as usize;
+        if key.tfm_id as usize != idx || idx >= 8 {
+            return key;
+        }
+        let table = &self.design_sizes[idx];
+        if table.is_empty() {
+            return key;
+        }
+        let s = key.size_sp.sp();
+        let mut best = table[0];
+        for &e in &table[1..] {
+            if (e.0 - s).abs() < (best.0 - s).abs() {
+                best = e;
+            }
+        }
+        FontKey { tfm_id: best.1, ..key }
     }
 
     pub fn restore_slots(&mut self, saved_slots: Vec<FontSlotDescriptor>, vfs: &dyn VirtualFileSystem) {
@@ -823,6 +953,7 @@ impl FontSystem {
             self.dynamic_tfms.push(tfm_arc);
             self.slots.push(desc);
         }
+        self.load_design_sizes(vfs);
     }
 
     pub fn slots(&self) -> &[FontSlotDescriptor] {
@@ -929,6 +1060,8 @@ impl FontSystem {
             // The Times fonts are optional: only a present-but-bad file is an issue.
             if let Some(parsed) = load_tfm_file(&mut self.issues, vfs, vf_name, false) {
                 let arc = Arc::new(parsed);
+                // Times is one font scaled to every size.
+                self.design_sizes[idx].clear();
                 self.fonts[idx] = Arc::clone(&arc);
                 if idx < self.dynamic_tfms.len() {
                     self.dynamic_tfms[idx] = Arc::clone(&arc);
@@ -951,6 +1084,7 @@ impl FontSystem {
 
     #[inline]
     pub fn tfm_for_key(&self, key: FontKey) -> &TfmFont {
+        let key = self.resolve(key);
         self.dynamic_tfms
             .get(key.tfm_id as usize)
             .map(|a| a.as_ref())

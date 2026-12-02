@@ -386,6 +386,8 @@ impl CountReg {
     pub const LETTERSPACE_PERMILLE: usize = 4230;
     /// LaTeX's \flushbottom (1) or \raggedbottom (0): whether page glue stretches to \vsize.
     pub const FLUSH_BOTTOM: usize = 4231;
+    /// The class's size option in pt (10, 11, 12), which selects LaTeX's size tables.
+    pub const CLASS_PT: usize = 4232;
     pub const TOTAL_SLOTS: usize = 4240;
 }
 
@@ -667,6 +669,7 @@ impl Eqtb {
         counts.set(CountReg::INTERACTION_MODE, 2);
         counts.set(CountReg::LAST_NODE_TYPE, -1);
         counts.set(CountReg::COLUMN_COUNT, 1);
+        counts.set(CountReg::CLASS_PT, 10);
 
         let mut dimens = CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
         dimens.set(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295));

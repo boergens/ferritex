@@ -173,7 +173,9 @@ pub fn candidates(ch: char) -> Vec<String> {
         '\u{03B2}' => add(&["beta"]),
         '\u{03B3}' => add(&["gamma"]),
         '\u{03B4}' => add(&["delta"]),
-        '\u{03B5}' => add(&["epsilon1", "epsilon"]),
+        // cmmi10 names its curly ε (slot 34, \varepsilon) "epsilon" and the lunate ϵ
+        // (slot 15, \epsilon) "epsilon1"; Adobe Symbol's "epsilon" is ε as well.
+        '\u{03B5}' => add(&["epsilon"]),
         '\u{03B6}' => add(&["zeta"]),
         '\u{03B7}' => add(&["eta"]),
         '\u{03B8}' => add(&["theta"]),
@@ -198,7 +200,7 @@ pub fn candidates(ch: char) -> Vec<String> {
         '\u{03D5}' => add(&["phi", "phi1"]),
         '\u{03D6}' => add(&["pi1", "omega1"]),
         '\u{03F1}' => add(&["rho1"]),
-        '\u{03F5}' => add(&["epsilon"]),
+        '\u{03F5}' => add(&["epsilon1"]),
         // Letterlike symbols
         '\u{2111}' => add(&["Ifractur", "Ifraktur"]),
         '\u{2113}' => add(&["lscript", "afii61289"]),
