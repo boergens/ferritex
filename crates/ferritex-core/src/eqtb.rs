@@ -836,6 +836,16 @@ impl Eqtb {
             } else {
                 1000
             };
+            // plain.tex's and latex.ltx's \nonfrenchspacing (more space after punctuation)
+            // and `\sfcode`\)=0` etc. (transparent closing marks).
+            let sf = match x as u8 {
+                b'.' | b'?' | b'!' => 3000,
+                b':' => 2000,
+                b';' => 1500,
+                b',' => 1250,
+                b')' | b'\'' | b']' => 0,
+                _ => sf,
+            };
             char_codes.set(CodeTable::SfCode as usize + x, sf);
             if (b'A'..=b'Z').contains(&(x as u8)) {
                 char_codes.set(CodeTable::LcCode as usize + x, (x as i32) + 32);
@@ -863,6 +873,7 @@ impl Eqtb {
         counts.set(CountReg::WIDOW_PENALTY, 150);
         counts.set(CountReg::LEFT_HYPHEN_MIN, 2);
         counts.set(CountReg::RIGHT_HYPHEN_MIN, 3);
+        counts.set(CountReg::UCHYPH, 1);
         counts.set(CountReg::MAX_DEAD_CYCLES, 25);
         counts.set(CountReg::HANG_AFTER, 1);
         counts.set(CountReg::MAG, 1000);
