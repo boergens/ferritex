@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferritex_core::{
-    det_hash128, Checkpoint, CheckpointTimeline, CountReg, DimenReg, Eqtb, FontKey, FontStyle,
+    det_hash128, det_hash64, Checkpoint, CheckpointTimeline, CountReg, DimenReg, Eqtb, FontKey, FontStyle,
     FormatSnapshot, GlueOrder, GlueSpec, HyphenationDict, LinkTarget, MacroArena, OutlineEntry,
-    Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
+    FileId, Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
 };
 use ferritex_fonts::{FontSystem, ResolvedLigKern};
 use ferritex_vfs::VirtualFileSystem;
@@ -121,6 +121,9 @@ pub struct IncrementalEngine {
     pub job_date: JobDate,
     /// Terminal/log line length (TeX Live's `max_print_line`, 79 by default).
     pub max_print_line: usize,
+    /// Files read through `\input`, `\include` or `\bibliography`, with a hash of their
+    /// contents, so an incremental compile notices when one of them changes.
+    input_deps: Vec<(String, u64)>,
 }
 
 /// Apply the job's name and date to a fresh VM (TeX's `fix_date_and_time` at job start).
@@ -178,6 +181,7 @@ impl IncrementalEngine {
             main_file_name: String::from("texput.tex"),
             job_date: JobDate::now(),
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
+            input_deps: Vec::new(),
         }
     }
 
@@ -210,6 +214,7 @@ impl IncrementalEngine {
             main_file_name: String::from("texput.tex"),
             job_date: JobDate::now(),
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
+            input_deps: Vec::new(),
         }
     }
 
@@ -236,6 +241,22 @@ impl IncrementalEngine {
 
     pub fn pages(&self) -> &[ShippedPage] {
         &self.pages
+    }
+
+    fn record_input_deps(&mut self, names: &[String], vfs: &dyn VirtualFileSystem) {
+        for name in names {
+            let h = vfs.read_file(name).map_or(0, |b| det_hash64(&b[..]));
+            match self.input_deps.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => entry.1 = h,
+                None => self.input_deps.push((name.clone(), h)),
+            }
+        }
+    }
+
+    fn input_deps_changed(&self, vfs: &dyn VirtualFileSystem) -> bool {
+        self.input_deps
+            .iter()
+            .any(|(name, h)| vfs.read_file(name).map_or(0, |b| det_hash64(&b[..])) != *h)
     }
 
     pub fn compile_cold(
@@ -311,7 +332,7 @@ impl IncrementalEngine {
                     let co = snapshot_carryover(&stomach, &vm, sc_state);
                     new_checkpoints.push(Checkpoint::capture(0, off, line, &vm.eqtb, co));
                 }
-            } else if stomach.shipped_since_last_check > 0 {
+            } else if stomach.shipped_since_last_check > 0 && stomach.at_safe_point() {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     stomach.shipped_since_last_check = 0;
                     let after_page = stomach.total_shipped_count();
@@ -345,6 +366,9 @@ impl IncrementalEngine {
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
         let transcript = vm.transcript.clone();
+        let inputs = vm.input_files.clone();
+        self.input_deps.clear();
+        self.record_input_deps(&inputs, vfs);
 
         for cp in new_checkpoints {
             self.timeline.push(cp);
@@ -464,7 +488,7 @@ impl IncrementalEngine {
                     self.timeline
                         .push(Checkpoint::capture(0, off, line, &vm.eqtb, co));
                 }
-            } else if stomach.shipped_since_last_check > 0 {
+            } else if stomach.shipped_since_last_check > 0 && stomach.at_safe_point() {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     stomach.shipped_since_last_check = 0;
                     let after_page = stomach.total_shipped_count();
@@ -541,9 +565,20 @@ impl IncrementalEngine {
         }
 
         let total_clock = PerfClock::start();
-        let (edit_start, byte_delta, line_delta) = compute_byte_diff(&self.current_source, new_source);
+        let (edit_start, byte_delta, line_delta, edit_end_new) =
+            compute_byte_diff(&self.current_source, new_source);
 
-        if edit_start == new_source.len() && byte_delta == 0 {
+        // A file read with \input (or a .bbl) changed on disk: the checkpoints do not cover
+        // it, so compile from scratch.
+        if self.input_deps_changed(vfs) {
+            let upd = self.compile_cold(new_source, vfs);
+            for p in &self.pages {
+                on_page_ready(p);
+            }
+            return upd;
+        }
+
+        if edit_start == new_source.len() && byte_delta == 0 && edit_end_new <= edit_start {
             return IncrementalUpdate {
                 dirty_page_indices: Vec::new(),
                 stats: CompileStats {
@@ -649,7 +684,7 @@ impl IncrementalEngine {
                 streamed_local_idx += 1;
             }
 
-            if stomach.shipped_since_last_check > 0 {
+            if stomach.shipped_since_last_check > 0 && stomach.at_safe_point() {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     stomach.shipped_since_last_check = 0;
                     let cur_after_page = stomach.total_shipped_count();
@@ -664,7 +699,10 @@ impl IncrementalEngine {
                         Some(cur_after_page + 1),
                     ];
                     for cand_old in candidates.into_iter().flatten() {
-                        if cand_old >= 1
+                        // Only past the end of the edited region: a checkpoint inside it says
+                        // nothing about edits further on (two same-length edits).
+                        if (off as usize) >= edit_end_new
+                            && cand_old >= 1
                             && cand_old < old_total_pages
                             && self.timeline.matches_early_cutoff(
                                 cand_old,
@@ -706,9 +744,21 @@ impl IncrementalEngine {
         let pages_recompiled = stomach.shipped_pages.len();
         let diagnostics = vm.diagnostics.clone();
         let transcript = vm.transcript.clone();
+        let new_inputs = vm.input_files.clone();
+        // A changed \label value can change \ref text on pages that are not typeset again
+        // (forward references, pages after a cutoff): recompile everything.
+        let refs_changed = vm.labels.iter().any(|(k, v)| self.labels.get(k) != Some(v));
         for (k, v) in vm.labels {
             self.labels.insert(k, v);
         }
+        if refs_changed {
+            let upd = self.compile_cold(new_source, vfs);
+            for p in &self.pages {
+                on_page_ready(p);
+            }
+            return upd;
+        }
+        self.record_input_deps(&new_inputs, vfs);
 
         let mut dirty_page_indices = Vec::new();
         let mut updated_pages =
@@ -733,6 +783,7 @@ impl IncrementalEngine {
             let page_num_delta = (new_base_page as isize) - (matched_old as isize);
             for mut reused in self.pages[matched_old..].iter().cloned() {
                 pages_reused_after_cutoff += 1;
+                shift_page_spans(&mut reused, byte_delta, line_delta);
                 if page_num_delta != 0 {
                     reused.page_number = ((reused.page_number as isize) + page_num_delta) as usize;
                     reused.display_number += page_num_delta as i32;
@@ -854,7 +905,9 @@ fn snapshot_carryover(
     }
 }
 
-fn compute_byte_diff(old: &[u8], new: &[u8]) -> (usize, isize, i32) {
+/// `(first differing byte, length change, line-count change, end of the changed region in
+/// the new source)`.
+fn compute_byte_diff(old: &[u8], new: &[u8]) -> (usize, isize, i32, usize) {
     let min_len = old.len().min(new.len());
     let mut prefix = 0usize;
     while prefix < min_len && old[prefix] == new[prefix] {
@@ -870,7 +923,30 @@ fn compute_byte_diff(old: &[u8], new: &[u8]) -> (usize, isize, i32) {
     }
     let old_nl = old[prefix..old_suffix].iter().filter(|&&b| b == b'\n').count() as i32;
     let new_nl = new[prefix..new_suffix].iter().filter(|&&b| b == b'\n').count() as i32;
-    (prefix, byte_delta, new_nl - old_nl)
+    (prefix, byte_delta, new_nl - old_nl, new_suffix)
+}
+
+/// Move the main-file source positions of a reused page by the edit's length and line change.
+fn shift_page_spans(page: &mut ShippedPage, byte_delta: isize, line_delta: i32) {
+    let shift = |span: &mut SourceSpan| {
+        if span.file == FileId::MAIN && (span.start != 0 || span.end != 0) {
+            span.start = (span.start as isize + byte_delta).max(0) as u32;
+            span.end = (span.end as isize + byte_delta).max(0) as u32;
+            if span.line > 0 {
+                span.line = (span.line as i64 + line_delta as i64).max(1) as u32;
+            }
+        }
+    };
+    for el in &mut page.elements {
+        match el {
+            LayoutElement::GlyphRun { span, .. }
+            | LayoutElement::Rule { span, .. }
+            | LayoutElement::Image { span, .. }
+            | LayoutElement::VectorGraphic { span, .. }
+            | LayoutElement::LinkAnnotation { span, .. } => shift(span),
+            LayoutElement::Destination { .. } => {}
+        }
+    }
 }
 
 struct SavedVListContext {
@@ -904,6 +980,20 @@ struct StomachBuilder {
 }
 
 impl StomachBuilder {
+    /// No paragraph, float, sub-figure, link, spanning header or outline in progress: the
+    /// state a checkpoint restores (`PageCarryover`) is then complete. Checkpoints taken
+    /// elsewhere lost the half-built paragraph (e.g. a list item or theorem head that
+    /// straddles a page break).
+    fn at_safe_point(&self) -> bool {
+        self.hlist.is_empty()
+            && self.float_stack.is_empty()
+            && self.subfig_stack.is_empty()
+            && self.active_link.is_none()
+            && self.pending_outlines.is_empty()
+            && !self.in_spanning_header
+            && self.saved_caption_centering.is_none()
+    }
+
     fn new(base_shipped_count: usize) -> Self {
         Self {
             base_shipped_count,
