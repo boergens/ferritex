@@ -81,7 +81,7 @@ pub fn layout_display(
         }
         let b = hpack(hl);
         let tag = row.tag.as_deref().map(|t| text_pbox(&ctx, t, dc.tag_font));
-        return single_display(&ctx, b, tag, dc, color_rgba, span);
+        return single_display(&ctx, b, tag, row.tag_left, dc, color_rgba, span);
     }
     multi_display(&ctx, rows, kind, dc, color_rgba, span)
 }
@@ -95,11 +95,13 @@ fn text_pbox(ctx: &MathCtx<'_>, t: &str, font: FontKey) -> PBox {
     super::text::text_box(ctx, &mt, TEXT)
 }
 
-/// §1199–§1205: a display with an equation number on the right (`\eqno`).
+/// §1199–§1205: a display, with an equation number on the right (`\eqno`) or on the left
+/// (`\leqno`, `l`).
 fn single_display(
     ctx: &MathCtx<'_>,
     mut b: PBox,
     tag: Option<PBox>,
+    l: bool,
     dc: &DisplayContext,
     color_rgba: u32,
     span: SourceSpan,
@@ -136,26 +138,44 @@ fn single_display(
     let mut out = Vec::with_capacity(6);
     // §1203.
     out.push(DisplayPiece::Penalty(dc.pre_display_penalty));
-    let (g1, mut g2) = if d + s <= dc.pre_display_size {
+    let (g1, mut g2) = if d + s <= dc.pre_display_size || l {
         (dc.above_skip, dc.below_skip)
     } else {
         (dc.above_short_skip, dc.below_short_skip)
     };
-    out.push(DisplayPiece::Glue(g1));
+    let mut tag = tag;
+    if l && e == Scaled::ZERO {
+        // A left number that did not fit goes on a line of its own, above.
+        if let Some(a) = tag.take() {
+            out.push(line_piece(&a, s, color_rgba, span, DisplaySpacing::Normal));
+            out.push(DisplayPiece::Penalty(10_000));
+        } else {
+            out.push(DisplayPiece::Glue(g1));
+        }
+    } else {
+        out.push(DisplayPiece::Glue(g1));
+    }
     // §1204.
     let mut line = vec![Node::boxed(b)];
     let mut eq_line = None;
     match tag {
         Some(a) if e != Scaled::ZERO => {
-            line.push(Node::Kern(z - w - e - d));
-            line.push(Node::boxed(a));
+            let r = Node::Kern(z - w - e - d);
+            if l {
+                line.insert(0, r);
+                line.insert(0, Node::boxed(a));
+                d = Scaled::ZERO;
+            } else {
+                line.push(r);
+                line.push(Node::boxed(a));
+            }
         }
         Some(a) => eq_line = Some(a),
         None => {}
     }
     let row = hpack(line);
     out.push(line_piece(&row, s + d, color_rgba, span, DisplaySpacing::Normal));
-    // §1205: an equation number that did not fit goes on a line of its own.
+    // §1205: a right number that did not fit goes on a line of its own.
     if let Some(a) = eq_line {
         out.push(DisplayPiece::Penalty(10_000));
         let x = s + z - a.width;

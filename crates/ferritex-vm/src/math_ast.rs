@@ -459,4 +459,6 @@ pub enum DisplayKind {
 pub struct DisplayRow {
     pub cells: Vec<Vec<MathItem>>,
     pub tag: Option<String>,
+    /// The number is on the left (`\leqno`).
+    pub tag_left: bool,
 }

@@ -80,6 +80,8 @@ pub(crate) struct MathState {
     /// The formula is displayed (amsmath's `\if@display`).
     pub display: bool,
     pub tag: RowTag,
+    /// The row's number came from `\leqno`.
+    pub leqno: bool,
     pub labels: Vec<String>,
 }
 
@@ -91,6 +93,7 @@ impl MathState {
             opname: false,
             display,
             tag: RowTag::Auto,
+            leqno: false,
             labels: Vec::new(),
         }
     }
@@ -536,10 +539,12 @@ impl<'a> TexVm<'a> {
                 if !empty_last {
                     // `multline` has one number, on its last row.
                     let numbered_row = numbered && (kind != DisplayKind::Multline || row_end);
+                    let tag_left = std::mem::take(&mut st.leqno);
                     let tag = self.display_row_tag(numbered_row, &mut st);
                     rows.push(DisplayRow {
                         cells: std::mem::take(&mut cells),
                         tag,
+                        tag_left,
                     });
                 }
                 cells.clear();
@@ -2035,7 +2040,7 @@ impl<'a> TexVm<'a> {
             }),
             "eqno" | "leqno" if st.display => {
                 // §1140–§1142: the rest of the display is the equation number, set in text
-                // style; the built-in layer keeps it as text on the right.
+                // style; the built-in layer keeps it as text.
                 let mut toks = Vec::new();
                 while let Some(t) = self.next_raw_token() {
                     let stop = match t.kind {
@@ -2058,6 +2063,7 @@ impl<'a> TexVm<'a> {
                 let toks = self.expand_token_vec(toks);
                 let text = self.tokens_to_plain_text(&toks);
                 st.tag = RowTag::Tag(text.trim().to_string(), true);
+                st.leqno = name == "leqno";
             }
             "ensuremath" => {
                 if self.peek_is_begin_group() {
