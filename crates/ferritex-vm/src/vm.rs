@@ -14,6 +14,7 @@ use crate::color::{parse_pdf_color_cmd, ColorPalette};
 use crate::lexer::{InputFrame, ScannerState};
 use crate::math_ast::{decode_knuth_mathchar, MathAccentKind, MathAtom, MathAtomKind, MathNode};
 use crate::tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzLabelSpec};
+use crate::transcript::{Selector, Transcript};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColAlign {
@@ -407,11 +408,18 @@ pub enum PrimId {
     AlgCall,
     TextSc,
     PhysicsMathMacro,
+    // Terminal/log output (appended to keep `.rtexfmt` primitive ids stable)
+    Show,
+    ShowThe,
+    ShowBox,
+    ShowLists,
+    TypeOut,
+    Today,
 }
 
 impl PrimId {
     pub fn from_u16(v: u16) -> Option<Self> {
-        if v >= 1 && v <= (Self::PhysicsMathMacro as u16) {
+        if v >= 1 && v <= (Self::Today as u16) {
             Some(unsafe { core::mem::transmute::<u16, PrimId>(v) })
         } else {
             None
@@ -419,10 +427,92 @@ impl PrimId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
 #[derive(Clone, Debug)]
 pub struct VmDiagnostic {
+    pub severity: Severity,
     pub message: String,
+    /// Name of the source file the span refers to (main file or an `\input` file).
+    pub file: String,
     pub span: SourceSpan,
+}
+
+/// Date and time of the run, as TeX sets `\year`, `\month`, `\day` and `\time` at job start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobDate {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    /// Minutes since midnight.
+    pub minutes: i32,
+}
+
+impl JobDate {
+    /// Civil date (UTC) for a Unix timestamp.
+    pub fn from_unix_seconds(secs: i64) -> Self {
+        let days = secs.div_euclid(86_400);
+        let minutes = (secs.rem_euclid(86_400) / 60) as i32;
+        // Howard Hinnant's days-to-civil algorithm.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as i32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+        let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
+        Self { year, month, day, minutes }
+    }
+
+    /// The current date, or `SOURCE_DATE_EPOCH` when set (reproducible builds).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn now() -> Self {
+        if let Some(secs) = std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            return Self::from_unix_seconds(secs);
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::from_unix_seconds(secs)
+    }
+
+    /// `wasm32-unknown-unknown` has no clock; the host sets the date explicitly.
+    #[cfg(target_arch = "wasm32")]
+    pub fn now() -> Self {
+        Self::from_unix_seconds(0)
+    }
+
+    /// LaTeX's `\today`, e.g. "December 1, 2026".
+    pub fn latex_today(&self) -> String {
+        const MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June", "July", "August",
+            "September", "October", "November", "December",
+        ];
+        let m = MONTHS[(self.month.clamp(1, 12) - 1) as usize];
+        format!("{m} {}, {}", self.day, self.year)
+    }
+
+    /// `\pdfcreationdate` format, e.g. "D:20261201153000Z".
+    pub fn pdf_date(&self) -> String {
+        format!(
+            "D:{:04}{:02}{:02}{:02}{:02}00Z",
+            self.year,
+            self.month,
+            self.day,
+            self.minutes / 60,
+            self.minutes % 60
+        )
+    }
 }
 
 /// Typed layout instruction emitted by `TexVm` (Mouth + Expander) into `ferritex-layout` (Stomach).
@@ -754,6 +844,13 @@ pub struct TexVm<'a> {
     outer_main_offset: u32,
     outer_main_line: u32,
     pub diagnostics: Vec<VmDiagnostic>,
+    /// Terminal and log output (`\message`, `\write16`, `\show`, errors).
+    pub transcript: Transcript,
+    /// Name of the main input file, for diagnostics.
+    pub main_file_name: String,
+    /// Files opened with `\input`/`\include`/`.bbl`; entry `i` is `FileId(i + 1)`.
+    pub input_files: Vec<String>,
+    pub job_date: JobDate,
 }
 
 impl<'a> TexVm<'a> {
@@ -801,10 +898,10 @@ impl<'a> TexVm<'a> {
             in_csname: false,
             if_level: 0,
             base_font_pt: 10.0,
-            jobname: String::from("paper"),
+            jobname: String::from("texput"),
             title_text: String::new(),
             author_text: String::new(),
-            date_text: String::from("November 2026"),
+            date_text: String::new(),
             last_ref_value: String::from("1"),
             last_ref_kind: String::from("Section"),
             labels: HashMap::new(),
@@ -828,6 +925,10 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            transcript: Transcript::new(),
+            main_file_name: String::from("texput.tex"),
+            input_files: Vec::new(),
+            job_date: JobDate::now(),
         };
         vm.eqtb.set_cs(
             noexpand_marker_cs,
@@ -907,6 +1008,10 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            transcript: Transcript::new(),
+            main_file_name: String::from("texput.tex"),
+            input_files: Vec::new(),
+            job_date: JobDate::now(),
         };
         helper.register_all_primitives(!is_latex);
         fresh_eqtb = helper.eqtb;
@@ -1001,6 +1106,10 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            transcript: Transcript::new(),
+            main_file_name: String::from("texput.tex"),
+            input_files: Vec::new(),
+            job_date: JobDate::now(),
         };
         vm.eqtb.set_cs(
             noexpand_marker_cs,
@@ -1180,10 +1289,10 @@ impl<'a> TexVm<'a> {
             ("nonstopmode", PrimId::InteractionCmd),
             ("scrollmode", PrimId::InteractionCmd),
             ("errorstopmode", PrimId::InteractionCmd),
-            ("show", PrimId::ShowIgnore),
-            ("showthe", PrimId::ShowIgnore),
-            ("showbox", PrimId::ShowIgnore),
-            ("showlists", PrimId::ShowIgnore),
+            ("show", PrimId::Show),
+            ("showthe", PrimId::ShowThe),
+            ("showbox", PrimId::ShowBox),
+            ("showlists", PrimId::ShowLists),
             ("showtokens", PrimId::PdfNoopGroup),
             ("showgroups", PrimId::Relax),
             ("showifs", PrimId::Relax),
@@ -1797,6 +1906,8 @@ impl<'a> TexVm<'a> {
                 ("}", PrimId::EscapedChar),
                 ("TeX", PrimId::TexLogo),
                 ("LaTeX", PrimId::LatexLogo),
+                ("typeout", PrimId::TypeOut),
+                ("today", PrimId::Today),
             ];
             for &(name, prim) in latex_prims {
                 let id = self.interner.intern(name);
@@ -2059,7 +2170,12 @@ impl<'a> TexVm<'a> {
                     tok.span,
                 )),
                 Some(PrimId::PdfCreationDate) => {
-                    Ok(Self::str_to_other_tokens("D:20261130120000Z", tok.span))
+                    let d = self.job_date.pdf_date();
+                    Ok(Self::str_to_other_tokens(&d, tok.span))
+                }
+                Some(PrimId::Today) => {
+                    let d = self.job_date.latex_today();
+                    Ok(Self::str_to_other_tokens(&d, tok.span))
                 }
                 Some(PrimId::FontName) => {
                     let fk = self.read_font_ident();
@@ -2336,9 +2452,20 @@ impl<'a> TexVm<'a> {
                 }
                 Some(PrimId::Input) => {
                     let path = self.read_input_filename();
-                    if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(path.trim()) {
+                    let name = path.trim().to_string();
+                    if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(&name) {
+                        // TeX tries `<name>.tex` first when the name has no extension.
+                        let has_ext = name.rsplit('/').next().map_or(false, |b| b.contains('.'));
+                        let shown = if has_ext { name.clone() } else { format!("{name}.tex") };
+                        let fid = self.register_input_file(&shown);
                         self.input_stack
-                            .push(InputFrame::from_source(FileId(1), bytes, 0, 1));
+                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                    } else {
+                        self.report(
+                            Severity::Error,
+                            tok.span,
+                            format!("I can't find file `{name}'"),
+                        );
                     }
                     Ok(Vec::new())
                 }
@@ -2355,10 +2482,11 @@ impl<'a> TexVm<'a> {
             let tok = self.next_raw_token()?;
             budget += 1;
             if budget > 32_768 {
-                self.diagnostics.push(VmDiagnostic {
-                    message: "macro expansion depth limit exceeded".into(),
-                    span: tok.span,
-                });
+                self.report(
+                    Severity::Error,
+                    tok.span,
+                    "macro expansion depth limit exceeded",
+                );
                 return Some(tok);
             }
             match self.expand_token_once(tok) {
@@ -2385,6 +2513,117 @@ impl<'a> TexVm<'a> {
                 }
             }
         }
+    }
+
+    /// Packages whose commands the built-in LaTeX layer implements (fully or in part).
+    fn is_emulated_package(name: &str) -> bool {
+        matches!(
+            name,
+            "amsmath"
+                | "amssymb"
+                | "amsthm"
+                | "amsfonts"
+                | "booktabs"
+                | "graphicx"
+                | "graphics"
+                | "xcolor"
+                | "color"
+                | "hyperref"
+                | "cleveref"
+                | "url"
+                | "geometry"
+                | "microtype"
+                | "times"
+                | "mathptmx"
+                | "newtxtext"
+                | "ptm"
+                | "natbib"
+                | "siunitx"
+                | "algorithm"
+                | "algorithmic"
+                | "algpseudocode"
+                | "listings"
+                | "tikz"
+                | "physics"
+                | "braket"
+                | "inputenc"
+                | "fontenc"
+                | "lmodern"
+                | "verbatim"
+                | "subcaption"
+        ) || ["neurips", "icml", "cvpr", "acl", "emnlp"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    }
+
+    /// Name of the file a span points into, for diagnostics.
+    pub fn file_name_of(&self, file: FileId) -> String {
+        if file == FileId::MAIN {
+            return self.main_file_name.clone();
+        }
+        let idx = file.0 as usize;
+        if idx >= 1 && idx <= self.input_files.len() {
+            return self.input_files[idx - 1].clone();
+        }
+        String::from("<internal>")
+    }
+
+    /// Record an error or warning and print it to the terminal and log like TeX does.
+    pub fn report(&mut self, severity: Severity, span: SourceSpan, message: impl Into<String>) {
+        let message = message.into();
+        let file = self.file_name_of(span.file);
+        match severity {
+            Severity::Error => {
+                self.transcript.print_nl(Selector::TermAndLog, "! ");
+                self.transcript.print(Selector::TermAndLog, &message);
+                self.transcript.print_char(Selector::TermAndLog, '.');
+                if span.line > 0 {
+                    self.transcript
+                        .print_nl(Selector::TermAndLog, &format!("l.{} ({file})", span.line));
+                }
+                self.transcript.print_ln(Selector::TermAndLog);
+            }
+            Severity::Warning => {
+                self.transcript.print_nl(Selector::TermAndLog, "Ferritex Warning: ");
+                self.transcript.print(Selector::TermAndLog, &message);
+                if span.line > 0 {
+                    self.transcript.print(
+                        Selector::TermAndLog,
+                        &format!(" on input line {} ({file})", span.line),
+                    );
+                }
+                self.transcript.print_char(Selector::TermAndLog, '.');
+                self.transcript.print_ln(Selector::TermAndLog);
+            }
+        }
+        self.diagnostics.push(VmDiagnostic {
+            severity,
+            message,
+            file,
+            span,
+        });
+    }
+
+    /// Register a file opened for reading and return the id its tokens will carry.
+    fn register_input_file(&mut self, name: &str) -> FileId {
+        if let Some(pos) = self.input_files.iter().position(|f| f == name) {
+            return FileId((pos + 1) as u16);
+        }
+        if self.input_files.len() + 1 >= FileId::BUILTIN.0 as usize {
+            return FileId(FileId::BUILTIN.0 - 1);
+        }
+        self.input_files.push(name.to_string());
+        FileId(self.input_files.len() as u16)
+    }
+
+    fn control_sequence_name(&self, tok: &Token) -> Option<String> {
+        if let TokenKind::ControlSeq(id) = tok.kind {
+            if let Some(active_ch) = self.interner.resolve_active_char(id) {
+                return Some(active_ch.to_string());
+            }
+            return Some(format!("{}{}", self.escape_prefix_str(), self.interner.resolve(id)));
+        }
+        None
     }
 
     fn stringify_token(&self, tok: Token, span: SourceSpan) -> Vec<Token> {
@@ -5940,7 +6179,17 @@ impl<'a> TexVm<'a> {
                     "{" | "lbrace" => MathAtomKind::OpenDelim('{'),
                     "}" | "rbrace" => MathAtomKind::CloseDelim('}'),
                     "|" => MathAtomKind::Symbol("\u{2016}"),
-                    _ => MathAtomKind::OperatorName(name),
+                    _ => {
+                        if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
+                            self.report(
+                                Severity::Error,
+                                span,
+                                format!("Undefined control sequence \\{name}"),
+                            );
+                            return None;
+                        }
+                        MathAtomKind::OperatorName(name)
+                    }
                 };
                 Some(MathAtom { kind, span })
             }
@@ -6127,10 +6376,11 @@ impl<'a> TexVm<'a> {
                     CsBinding::Undefined => {
                         let _ = self.take_global_flag();
                         let name = self.interner.resolve(cs_id).to_string();
-                        self.diagnostics.push(VmDiagnostic {
-                            message: format!("undefined control sequence \\{name}"),
+                        self.report(
+                            Severity::Error,
                             span,
-                        });
+                            format!("Undefined control sequence \\{name}"),
+                        );
                     }
                     CsBinding::Macro(mid) => {
                         let mdef = self.macros.get(mid).clone();
@@ -6933,9 +7183,26 @@ impl<'a> TexVm<'a> {
                 }
                 None
             }
-            PrimId::Message | PrimId::ErrMessage | PrimId::Special => {
-                // Expand general text per TeX82 `\message` / `\errmessage` / `\special` semantics
+            PrimId::Special => {
                 let _ = self.read_expanded_general_string();
+                None
+            }
+            PrimId::Message => {
+                let text = self.read_expanded_general_string();
+                self.transcript.message(&text);
+                None
+            }
+            PrimId::ErrMessage => {
+                let text = self.read_expanded_general_string();
+                self.report(Severity::Error, span, text);
+                None
+            }
+            PrimId::TypeOut => {
+                // LaTeX `\typeout`: `\immediate\write` to an unopened stream (terminal and log).
+                let raw = self.read_general_box_group();
+                let exp = self.expand_token_vec(raw);
+                let written = self.tokens_to_write_string(&exp);
+                self.transcript.write_line(Selector::TermAndLog, &written);
                 None
             }
             PrimId::Write => {
@@ -6943,16 +7210,28 @@ impl<'a> TexVm<'a> {
                 let raw = self.read_general_box_group();
                 let exp = self.expand_token_vec(raw);
                 let written = self.tokens_to_write_string(&exp);
-                if (0..=15).contains(&stream) {
-                    if let Some(fname) = self.open_out[stream as usize].clone() {
-                        let entry = self.scratch_files.entry(fname).or_default();
-                        for ln in written.split('\n') {
-                            entry.push(ln.to_string());
-                        }
-                        if written.ends_with('\n') && entry.last().map_or(false, |s| s.is_empty()) {
-                            entry.pop();
-                        }
+                let open_file = if (0..=15).contains(&stream) {
+                    self.open_out[stream as usize].clone()
+                } else {
+                    None
+                };
+                if let Some(fname) = open_file {
+                    let entry = self.scratch_files.entry(fname).or_default();
+                    for ln in written.split('\n') {
+                        entry.push(ln.to_string());
                     }
+                    if written.ends_with('\n') && entry.last().map_or(false, |s| s.is_empty()) {
+                        entry.pop();
+                    }
+                } else {
+                    // TeX §1370: negative streams go to the log only; streams above 15 and
+                    // unopened streams go to the terminal and the log.
+                    let sel = if stream < 0 {
+                        Selector::LogOnly
+                    } else {
+                        Selector::TermAndLog
+                    };
+                    self.transcript.write_line(sel, &written);
                 }
                 None
             }
@@ -7086,6 +7365,19 @@ impl<'a> TexVm<'a> {
                 }
                 let class_name = self.read_braced_or_word_text();
                 let cls_lower = class_name.trim().to_ascii_lowercase();
+                if !matches!(
+                    cls_lower.as_str(),
+                    "article" | "ieeetran" | "acmart" | "revtex4-2" | "revtex4" | "sigconf"
+                ) {
+                    self.report(
+                        Severity::Warning,
+                        span,
+                        format!(
+                            "Document class `{}' is not supported by the built-in LaTeX layer; using article",
+                            class_name.trim()
+                        ),
+                    );
+                }
                 if matches!(
                     cls_lower.as_str(),
                     "ieeetran" | "acmart" | "revtex4-2" | "revtex4" | "sigconf"
@@ -7131,6 +7423,15 @@ impl<'a> TexVm<'a> {
                 let pkg = self.read_braced_or_word_text();
                 let mut switched_twocol = false;
                 for single_pkg in pkg.split(',').map(|p| p.trim()) {
+                    if !single_pkg.is_empty() && !Self::is_emulated_package(single_pkg) {
+                        self.report(
+                            Severity::Warning,
+                            span,
+                            format!(
+                                "Package `{single_pkg}' is not supported by the built-in LaTeX layer; ignored"
+                            ),
+                        );
+                    }
                     if matches!(single_pkg, "times" | "mathptmx" | "newtxtext" | "ptm") {
                         self.fonts.activate_times_virtual_fonts(self.vfs);
                     }
@@ -7610,6 +7911,11 @@ impl<'a> TexVm<'a> {
                         });
                     }
                     _ => {
+                        self.report(
+                            Severity::Error,
+                            span,
+                            format!("Environment {env} undefined"),
+                        );
                         self.open_group();
                         self.env_stack.push(env);
                         None
@@ -8315,7 +8621,7 @@ impl<'a> TexVm<'a> {
                 }
                 let raw_path = self.read_expanded_general_string();
                 let (resolved_path, nat_w, nat_h, total_pages) =
-                    self.resolve_and_measure_graphic(&raw_path);
+                    self.resolve_and_measure_graphic(&raw_path, span);
                 let (w, h) = Self::compute_scaled_dimensions(nat_w, nat_h, req_w, req_h, 1.0, false);
                 self.ximages.push(XImageRecord {
                     asset_path: resolved_path,
@@ -8675,6 +8981,45 @@ impl<'a> TexVm<'a> {
                 let _ = self.next_raw_token();
                 None
             }
+            PrimId::Show => {
+                if let Some(t) = self.next_raw_token() {
+                    let meaning = self.format_meaning(t);
+                    let head = match self.control_sequence_name(&t) {
+                        Some(n) => format!("> {n}="),
+                        None => String::from("> "),
+                    };
+                    self.transcript.print_nl(Selector::TermAndLog, &head);
+                    // TeX §296: a macro's parameter text and body follow "macro:" on a new line.
+                    if let Some(rest) = meaning.find("macro:").map(|i| i + "macro:".len()) {
+                        let (kind, body) = meaning.split_at(rest);
+                        self.transcript.print(Selector::TermAndLog, kind);
+                        self.transcript.print_ln(Selector::TermAndLog);
+                        self.transcript.print(Selector::TermAndLog, body);
+                    } else {
+                        self.transcript.print(Selector::TermAndLog, &meaning);
+                    }
+                    self.transcript.print_char(Selector::TermAndLog, '.');
+                    self.transcript.print_ln(Selector::TermAndLog);
+                }
+                None
+            }
+            PrimId::ShowThe => {
+                let toks = self.eval_the_tokens(span);
+                let text = self.tokens_to_serialized_tex(&toks);
+                self.transcript.print_nl(Selector::TermAndLog, "> ");
+                self.transcript.print(Selector::TermAndLog, &text);
+                self.transcript.print_char(Selector::TermAndLog, '.');
+                self.transcript.print_ln(Selector::TermAndLog);
+                None
+            }
+            PrimId::ShowBox => {
+                let n = self.read_integer();
+                self.transcript
+                    .print_nl(Selector::TermAndLog, &format!("> \\box{n}= (box display not implemented)"));
+                self.transcript.print_ln(Selector::TermAndLog);
+                None
+            }
+            PrimId::ShowLists => None,
             PrimId::PdfNoopGroup => {
                 let _ = self.read_general_box_group();
                 None
@@ -8807,16 +9152,29 @@ impl<'a> TexVm<'a> {
             }
             PrimId::Bibliography => {
                 let bib_arg = self.read_braced_or_word_text();
+                // LaTeX reads `\jobname.bbl` (the argument names the .bib files for BibTeX);
+                // `<argument>.bbl` is kept as a fallback for documents that relied on it.
                 let candidates = [
-                    format!("{}.bbl", bib_arg.trim()),
                     format!("{}.bbl", self.jobname),
+                    format!("{}.bbl", bib_arg.trim()),
                 ];
+                let mut loaded = false;
                 for cand in &candidates {
                     if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(cand) {
+                        let fid = self.register_input_file(cand);
                         self.input_stack
-                            .push(InputFrame::from_source(FileId(2), bytes, 0, 1));
+                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                        loaded = true;
                         break;
                     }
+                }
+                if !loaded {
+                    let missing = candidates[0].clone();
+                    self.report(
+                        Severity::Warning,
+                        span,
+                        format!("No file {missing} (run BibTeX to create it)"),
+                    );
                 }
                 None
             }
@@ -9035,12 +9393,23 @@ impl<'a> TexVm<'a> {
                 };
                 let np_id = self.interner.intern("clearpage");
                 self.push_tokens(vec![Token::new(TokenKind::ControlSeq(np_id), span)]);
-                if let Some(bytes) = self
+                let found = self
                     .lookup_virtual_or_vfs_bytes(&cand_tex)
-                    .or_else(|| self.lookup_virtual_or_vfs_bytes(clean))
-                {
+                    .map(|b| (cand_tex.clone(), b))
+                    .or_else(|| {
+                        self.lookup_virtual_or_vfs_bytes(clean)
+                            .map(|b| (clean.to_string(), b))
+                    });
+                if let Some((fname, bytes)) = found {
+                    let fid = self.register_input_file(&fname);
                     self.input_stack
-                        .push(InputFrame::from_source(FileId(3), bytes, 0, 1));
+                        .push(InputFrame::from_source(fid, bytes, 0, 1));
+                } else {
+                    self.report(
+                        Severity::Error,
+                        span,
+                        format!("I can't find file `{cand_tex}'"),
+                    );
                 }
                 self.in_hmode_hint = false;
                 let (safe_offset, line) = self.current_safe_main_cursor();
@@ -10300,7 +10669,7 @@ impl<'a> TexVm<'a> {
     }
 
     fn build_includegraphics_cmd(
-        &self,
+        &mut self,
         opt_s: &str,
         raw_file: &str,
         span: SourceSpan,
@@ -10333,7 +10702,7 @@ impl<'a> TexVm<'a> {
             }
         }
 
-        let (resolved_path, nat_w, nat_h, _) = self.resolve_and_measure_graphic(raw_file);
+        let (resolved_path, nat_w, nat_h, _) = self.resolve_and_measure_graphic(raw_file, span);
         let (width, height) =
             Self::compute_scaled_dimensions(nat_w, nat_h, req_w, req_h, scale, keep_aspect);
         let angle_milli_deg = (angle_deg * 1000.0).round() as i32;
@@ -10357,7 +10726,29 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    fn resolve_and_measure_graphic(&self, raw_file: &str) -> (String, Scaled, Scaled, u32) {
+    fn resolve_and_measure_graphic(
+        &mut self,
+        raw_file: &str,
+        span: SourceSpan,
+    ) -> (String, Scaled, Scaled, u32) {
+        if let Some(found) = self.try_resolve_graphic(raw_file) {
+            return found;
+        }
+        let clean = raw_file.trim().trim_matches('"');
+        self.report(
+            Severity::Error,
+            span,
+            format!("File `{clean}' not found (or not a supported PDF, PNG or JPEG image)"),
+        );
+        (
+            clean.to_string(),
+            Scaled::from_pt_int(160),
+            Scaled::from_pt_int(100),
+            1,
+        )
+    }
+
+    fn try_resolve_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled, u32)> {
         let clean = raw_file.trim().trim_matches('"');
         let has_ext = clean
             .rsplit('/')
@@ -10381,23 +10772,17 @@ impl<'a> TexVm<'a> {
                 let cand = format!("{pref}{clean}{ext}");
                 if let Some(bytes) = self.vfs.read_file(&cand) {
                     if let Some(meta) = inspect_graphic_bytes(&bytes) {
-                        return (
+                        return Some((
                             cand,
                             meta.natural_width,
                             meta.natural_height,
                             meta.page_count,
-                        );
+                        ));
                     }
                 }
             }
         }
-
-        (
-            clean.to_string(),
-            Scaled::from_pt_int(160),
-            Scaled::from_pt_int(100),
-            1,
-        )
+        None
     }
 
     fn compute_scaled_dimensions(

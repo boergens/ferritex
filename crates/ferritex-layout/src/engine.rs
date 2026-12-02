@@ -9,8 +9,8 @@ use ferritex_core::{
 use ferritex_fonts::{FontSystem, ResolvedLigKern};
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
-    ColAlign, ColorPalette, HyperrefConfig, ScannerState, StomachCommand, TableCell,
-    TableCellSegment, TableRow, TexVm, TheoremEnvSpec, TikzAnchor, VmDiagnostic,
+    ColAlign, ColorPalette, HyperrefConfig, JobDate, ScannerState, StomachCommand, TableCell,
+    TableCellSegment, TableRow, TexVm, TheoremEnvSpec, TikzAnchor, Transcript, VmDiagnostic,
 };
 
 use crate::boxes::{
@@ -88,6 +88,8 @@ pub struct IncrementalUpdate {
     pub dirty_page_indices: Vec<usize>,
     pub stats: CompileStats,
     pub diagnostics: Vec<VmDiagnostic>,
+    /// Terminal and log output of the (re)typeset part of the document.
+    pub transcript: Transcript,
 }
 
 /// Pure-Rust Copy-on-Write Incremental TeX/LaTeX Compilation Engine.
@@ -111,6 +113,26 @@ pub struct IncrementalEngine {
     graphics_paths: Vec<String>,
     hyperref_cfg: HyperrefConfig,
     pub box_memo: HashMap<u128, LayoutBox>,
+    /// `\jobname` (TeX's default for a document without a file is `texput`).
+    pub jobname: String,
+    /// Main source file name, used in diagnostics.
+    pub main_file_name: String,
+    /// Date and time TeX reports through `\year`, `\month`, `\day`, `\time` and `\today`.
+    pub job_date: JobDate,
+}
+
+/// Apply the job's name and date to a fresh VM (TeX's `fix_date_and_time` at job start).
+fn start_job(vm: &mut TexVm, jobname: &str, main_file: &str, date: JobDate, fresh_job: bool) {
+    vm.jobname = jobname.to_string();
+    vm.main_file_name = main_file.to_string();
+    vm.job_date = date;
+    if fresh_job {
+        vm.eqtb.set_count(CountReg::YEAR, date.year, true);
+        vm.eqtb.set_count(CountReg::MONTH, date.month, true);
+        vm.eqtb.set_count(CountReg::DAY, date.day, true);
+        vm.eqtb.set_count(CountReg::TIME, date.minutes, true);
+        vm.date_text = date.latex_today();
+    }
 }
 
 impl IncrementalEngine {
@@ -142,6 +164,9 @@ impl IncrementalEngine {
             graphics_paths: Vec::new(),
             hyperref_cfg: HyperrefConfig::default(),
             box_memo: HashMap::new(),
+            jobname: String::from("texput"),
+            main_file_name: String::from("texput.tex"),
+            job_date: JobDate::now(),
         }
     }
 
@@ -170,6 +195,9 @@ impl IncrementalEngine {
             graphics_paths: Vec::new(),
             hyperref_cfg: HyperrefConfig::default(),
             box_memo: HashMap::new(),
+            jobname: String::from("texput"),
+            main_file_name: String::from("texput.tex"),
+            job_date: JobDate::now(),
         }
     }
 
@@ -216,6 +244,7 @@ impl IncrementalEngine {
             .unwrap_or_else(Eqtb::new);
         let has_preloaded_format = self.base_eqtb.is_some();
 
+        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
         let mut vm = TexVm::new(
             eqtb,
             &mut self.interner,
@@ -224,6 +253,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
+        start_job(&mut vm, &job.0, &job.1, job.2, true);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -297,6 +327,7 @@ impl IncrementalEngine {
         self.hyperref_cfg = vm.hyperref_cfg.clone();
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
+        let transcript = vm.transcript.clone();
 
         for cp in new_checkpoints {
             self.timeline.push(cp);
@@ -336,6 +367,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            transcript,
         }
     }
 
@@ -357,6 +389,7 @@ impl IncrementalEngine {
             .unwrap_or_else(Eqtb::new);
         let has_preloaded_format = self.base_eqtb.is_some();
 
+        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
         let mut vm = TexVm::new(
             eqtb,
             &mut self.interner,
@@ -365,6 +398,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
+        start_job(&mut vm, &job.0, &job.1, job.2, true);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -433,6 +467,7 @@ impl IncrementalEngine {
         self.hyperref_cfg = vm.hyperref_cfg.clone();
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
+        let transcript = vm.transcript.clone();
         self.pages = stomach.shipped_pages;
         let total_pages = self.pages.len();
         let shared_cow = if self.timeline.checkpoints().len() >= 2 {
@@ -462,6 +497,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            transcript,
         }
     }
 
@@ -505,6 +541,7 @@ impl IncrementalEngine {
                     },
                 },
                 diagnostics: Vec::new(),
+                transcript: Transcript::new(),
             };
         }
 
@@ -524,6 +561,7 @@ impl IncrementalEngine {
         let src_arc: Arc<[u8]> = Arc::from(new_source);
         self.current_source = Arc::clone(&src_arc);
 
+        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
         let mut vm = TexVm::new(
             eqtb_restored,
             &mut self.interner,
@@ -532,6 +570,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
+        start_job(&mut vm, &job.0, &job.1, job.2, false);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -639,6 +678,7 @@ impl IncrementalEngine {
 
         let pages_recompiled = stomach.shipped_pages.len();
         let diagnostics = vm.diagnostics.clone();
+        let transcript = vm.transcript.clone();
         for (k, v) in vm.labels {
             self.labels.insert(k, v);
         }
@@ -713,6 +753,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            transcript,
         }
     }
 

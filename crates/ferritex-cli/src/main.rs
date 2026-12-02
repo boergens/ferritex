@@ -11,6 +11,7 @@ use ferritex_layout::IncrementalEngine;
 use ferritex_pdf::write_pdf_with_fonts;
 use ferritex_render::{serialize_live_delta_json, write_synctex};
 use ferritex_vfs::{native::NativeVfs, AssetBundle, VirtualFileSystem};
+use ferritex_vm::Severity;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,7 +33,7 @@ fn print_usage() {
         "Ferritex v0.3.0 — Pure-Rust Incremental CoW TeX82/e-TeX/LaTeX Engine\n\n\
          USAGE:\n  \
            ferritex initex [plain.tex] [-o plain.rtexfmt]\n  \
-           ferritex build <input.tex> [--fmt plain.rtexfmt] [--synctex] [-o output.pdf]\n  \
+           ferritex build <input.tex> [--fmt plain.rtexfmt] [--jobname name] [--synctex] [-o output.pdf]\n  \
            ferritex bundle [-o web/texlive-core.ftxbundle] [--no-pfb]\n  \
            ferritex bench [--sections 40]\n  \
            ferritex corpus [--count 120] [--with-pdflatex]\n  \
@@ -115,39 +116,73 @@ fn cmd_initex(args: &[String]) {
 }
 
 fn cmd_build(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("error: missing <input.tex>");
-        std::process::exit(1);
-    }
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut fmt_path: Option<PathBuf> = None;
+    let mut jobname: Option<String> = None;
     let mut emit_synctex = false;
 
     let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "-o" && i + 1 < args.len() {
-            output_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else if args[i] == "--fmt" && i + 1 < args.len() {
-            fmt_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else if args[i] == "--synctex" || args[i] == "-synctex=1" {
-            emit_synctex = true;
-            i += 1;
-        } else if !args[i].starts_with('-') && input_path.is_none() {
-            input_path = Some(PathBuf::from(&args[i]));
-            i += 1;
-        } else {
-            i += 1;
+        let a = args[i].as_str();
+        let value = |i: usize| -> String {
+            args.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: {a} needs a value");
+                std::process::exit(2);
+            })
+        };
+        match a {
+            "-o" | "--output" => {
+                output_path = Some(PathBuf::from(value(i)));
+                i += 2;
+            }
+            "--fmt" => {
+                fmt_path = Some(PathBuf::from(value(i)));
+                i += 2;
+            }
+            "--jobname" => {
+                jobname = Some(value(i));
+                i += 2;
+            }
+            "--synctex" | "-synctex=1" => {
+                emit_synctex = true;
+                i += 1;
+            }
+            _ if a.starts_with('-') => {
+                eprintln!("error: unknown option {a}");
+                print_usage();
+                std::process::exit(2);
+            }
+            _ => {
+                if input_path.is_some() {
+                    eprintln!("error: more than one input file given ({a})");
+                    std::process::exit(2);
+                }
+                input_path = Some(PathBuf::from(a));
+                i += 1;
+            }
         }
     }
 
     let Some(in_path) = input_path else {
         eprintln!("error: missing <input.tex>");
-        std::process::exit(1);
+        print_usage();
+        std::process::exit(2);
     };
-    let out_path = output_path.unwrap_or_else(|| in_path.with_extension("pdf"));
+    let jobname = jobname.unwrap_or_else(|| {
+        in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("texput")
+            .to_string()
+    });
+    let out_path = output_path.unwrap_or_else(|| {
+        in_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(format!("{jobname}.pdf"))
+    });
+    let log_path = out_path.with_file_name(format!("{jobname}.log"));
 
     let source = std::fs::read(&in_path).unwrap_or_else(|e| {
         eprintln!("error reading {}: {e}", in_path.display());
@@ -157,9 +192,7 @@ fn cmd_build(args: &[String]) {
     let vfs = NativeVfs::new(root_dir);
 
     let t0 = Instant::now();
-    let mut fmt_load_ms = 0.0f64;
     let mut engine = if let Some(ref fp) = fmt_path {
-        let ft0 = Instant::now();
         let fmt_bytes = std::fs::read(fp).unwrap_or_else(|e| {
             eprintln!("error reading format {}: {e}", fp.display());
             std::process::exit(1);
@@ -168,67 +201,107 @@ fn cmd_build(args: &[String]) {
             eprintln!("invalid format {}: {e}", fp.display());
             std::process::exit(1);
         });
-        let eng = IncrementalEngine::from_format(snap, &vfs);
-        fmt_load_ms = ft0.elapsed().as_secs_f64() * 1000.0;
-        eng
+        IncrementalEngine::from_format(snap, &vfs)
     } else {
         IncrementalEngine::new(&vfs)
     };
+    engine.jobname = jobname.clone();
+    engine.main_file_name = in_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("texput.tex")
+        .to_string();
+    let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let upd = engine.compile_cold(&source, &vfs);
     let compile_ms = upd.stats.timings.total_compile_us as f64 / 1000.0;
 
-    let pdf_t0 = Instant::now();
-    let pdf_bytes = write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(&vfs));
-    std::fs::write(&out_path, &pdf_bytes).unwrap_or_else(|e| {
-        eprintln!("error writing {}: {e}", out_path.display());
-        std::process::exit(1);
-    });
-    let pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
-    if emit_synctex {
-        let synctex_path = out_path.with_extension("synctex");
-        let input_name = in_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("input.tex");
-        let synctex_bytes = write_synctex(input_name, engine.pages());
-        std::fs::write(&synctex_path, &synctex_bytes).unwrap_or_else(|e| {
-            eprintln!("error writing {}: {e}", synctex_path.display());
+    // Terminal output of the run (\message, \write16, \show, errors), as TeX prints it.
+    let term = upd.transcript.terminal();
+    if !term.is_empty() {
+        print!("{term}");
+        if !term.ends_with('\n') {
+            println!();
+        }
+    }
+    let errors = upd
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let warnings = upd.diagnostics.len() - errors;
+    for d in &upd.diagnostics {
+        let kind = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        eprintln!("{}:{}: {kind}: {}", d.file, d.span.line, d.message);
+    }
+
+    let mut summary = String::new();
+    let pages = engine.pages().len();
+    let mut pdf_ms = 0.0f64;
+    if pages == 0 {
+        summary.push_str("No pages of output.");
+    } else {
+        let pdf_t0 = Instant::now();
+        let pdf_bytes = write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(&vfs));
+        std::fs::write(&out_path, &pdf_bytes).unwrap_or_else(|e| {
+            eprintln!("error writing {}: {e}", out_path.display());
             std::process::exit(1);
         });
-        println!(
-            "  SyncTeX written: {} ({:.1} KB)",
-            synctex_path.display(),
-            synctex_bytes.len() as f64 / 1024.0
-        );
+        pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
+        summary.push_str(&format!(
+            "Output written on {} ({pages} page{}, {} bytes).",
+            out_path.display(),
+            if pages == 1 { "" } else { "s" },
+            pdf_bytes.len()
+        ));
+        if emit_synctex {
+            let synctex_path = out_path.with_extension("synctex");
+            let input_name = in_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("input.tex");
+            let synctex_bytes = write_synctex(input_name, engine.pages());
+            std::fs::write(&synctex_path, &synctex_bytes).unwrap_or_else(|e| {
+                eprintln!("error writing {}: {e}", synctex_path.display());
+                std::process::exit(1);
+            });
+            summary.push_str(&format!("\nSyncTeX written on {}.", synctex_path.display()));
+        }
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    summary.push_str(&format!(
+        "\n{errors} error{}, {warnings} warning{}. Setup {setup_ms:.1} ms, typesetting {compile_ms:.1} ms, PDF {pdf_ms:.1} ms, total {total_ms:.1} ms.",
+        if errors == 1 { "" } else { "s" },
+        if warnings == 1 { "" } else { "s" },
+    ));
+    println!("{summary}");
 
-    if fmt_path.is_some() {
-        println!(
-            "Compiled {} -> {} ({} pages, {} KB)\n  Format load: {:.2} ms | Layout: {:.2} ms | PDF write: {:.2} ms | Total: {:.2} ms",
-            in_path.display(),
-            out_path.display(),
-            engine.pages().len(),
-            pdf_bytes.len() / 1024,
-            fmt_load_ms,
-            compile_ms,
-            pdf_ms,
-            total_ms
-        );
-    } else {
-        println!(
-            "Compiled {} -> {} ({} pages, {} KB)\n  Real TeX Live .tfm fonts: {} | Liang patterns: {} | Layout: {:.2} ms | PDF write: {:.2} ms | Total: {:.2} ms",
-            in_path.display(),
-            out_path.display(),
-            engine.pages().len(),
-            pdf_bytes.len() / 1024,
-            engine.fonts.loaded_real_tfms,
-            engine.hyphenation.pattern_count(),
-            compile_ms,
-            pdf_ms,
-            total_ms
-        );
+    let d = engine.job_date;
+    let mut log = format!(
+        "This is Ferritex {} (TeX/LaTeX engine)  {:04}-{:02}-{:02} {:02}:{:02}\n**{}\n",
+        env!("CARGO_PKG_VERSION"),
+        d.year,
+        d.month,
+        d.day,
+        d.minutes / 60,
+        d.minutes % 60,
+        in_path.display()
+    );
+    log.push_str(upd.transcript.log());
+    if !log.ends_with('\n') {
+        log.push('\n');
+    }
+    log.push_str(&summary);
+    log.push('\n');
+    if let Err(e) = std::fs::write(&log_path, log) {
+        eprintln!("error writing {}: {e}", log_path.display());
+    }
+
+    if errors > 0 {
+        std::process::exit(1);
     }
 }
 
