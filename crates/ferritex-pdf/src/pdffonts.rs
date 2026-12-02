@@ -445,6 +445,19 @@ impl<'a> PdfFonts<'a> {
         };
         let mut ids = Vec::with_capacity(self.embedded.len());
         for f in &self.embedded {
+            // Subset tag: six capital letters derived from the glyph set (PDF 1.7 §9.6.4).
+            let tag = {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for n in f.codes.iter().flatten() {
+                    for b in n.bytes().chain(std::iter::once(0)) {
+                        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+                (0..6)
+                    .map(|i| (b'A' + ((h >> (i * 5)) % 26) as u8) as char)
+                    .collect::<String>()
+            };
+            let ps_tagged = format!("{tag}+{}", f.ps_name);
             let font_id = alloc(offsets);
             let desc_id = alloc(offsets);
             let file_id = alloc(offsets);
@@ -474,7 +487,7 @@ impl<'a> PdfFonts<'a> {
             offsets[font_id] = pdf.len();
             let dict = format!(
                 "{font_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{ps} /FirstChar {first} /LastChar {last} /Widths [ {widths}] /Encoding << /Type /Encoding /Differences [ {diffs}] >> /FontDescriptor {desc_id} 0 R /ToUnicode {tou_id} 0 R >>\nendobj\n",
-                ps = f.ps_name
+                ps = ps_tagged
             );
             pdf.extend_from_slice(dict.as_bytes());
 
@@ -496,20 +509,21 @@ impl<'a> PdfFonts<'a> {
                 fmt_num(y1),
                 fmt_num(y0),
                 fmt_num(cap),
-                ps = f.ps_name
+                ps = ps_tagged
             );
             pdf.extend_from_slice(desc.as_bytes());
 
             offsets[file_id] = pdf.len();
+            let keep: BTreeSet<String> = f.codes.iter().flatten().cloned().collect();
+            let (data, l1, l2, l3) = crate::type1::subset(&f.pfb, &keep).unwrap_or_else(|| {
+                (f.pfb.raw_stream.clone(), f.pfb.length1, f.pfb.length2, f.pfb.length3)
+            });
             let hdr = format!(
-                "{file_id} 0 obj\n<< /Length {} /Length1 {} /Length2 {} /Length3 {} >>\nstream\n",
-                f.pfb.raw_stream.len(),
-                f.pfb.length1,
-                f.pfb.length2,
-                f.pfb.length3
+                "{file_id} 0 obj\n<< /Length {} /Length1 {l1} /Length2 {l2} /Length3 {l3} >>\nstream\n",
+                data.len()
             );
             pdf.extend_from_slice(hdr.as_bytes());
-            pdf.extend_from_slice(&f.pfb.raw_stream);
+            pdf.extend_from_slice(&data);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
             let cmap = to_unicode_cmap(&f.unicode);

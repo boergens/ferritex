@@ -25,9 +25,11 @@ fn embeds_the_tex_fonts_by_name_with_tounicode_and_composed_accents() {
         return;
     };
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert!(pdf.contains("/BaseFont /CMR10"), "CMR10 not embedded");
-    assert!(pdf.contains("/BaseFont /CMMI10"), "CMMI10 not embedded for math italic");
-    assert!(pdf.contains("/BaseFont /CMSY10"), "CMSY10 not embedded for \\le");
+    let has_font = |name: &str| pdf.match_indices(&format!("+{name} ")).count() > 0;
+    assert!(has_font("CMR10"), "CMR10 not embedded as a subset");
+    assert!(has_font("CMMI10"), "CMMI10 not embedded for math italic");
+    assert!(has_font("CMSY10"), "CMSY10 not embedded for \\le");
+    assert!(pdf.len() < 120_000, "fonts not subset: {} bytes", pdf.len());
     assert!(pdf.contains("/ToUnicode"), "no ToUnicode CMaps");
     // CMR10 has no precomposed é: it is composed from e and the acute accent.
     assert!(pdf.contains("/acute"), "acute accent glyph not used");

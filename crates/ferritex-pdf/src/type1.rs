@@ -313,3 +313,175 @@ mod tests {
         assert_eq!(eexec_decrypt(&cipher), b"/lenIV 4 def");
     }
 }
+
+/// Adobe StandardEncoding (PLRM appendix E), needed to resolve `seac` accent composites.
+fn standard_encoding_name(code: u8) -> Option<&'static str> {
+    const LOW: [&str; 95] = [
+        "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+        "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+        "slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D",
+        "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
+        "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+        "underscore", "quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+        "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar",
+        "braceright", "asciitilde",
+    ];
+    if (32..=126).contains(&code) {
+        return Some(LOW[(code - 32) as usize]);
+    }
+    Some(match code {
+        161 => "exclamdown", 162 => "cent", 163 => "sterling", 164 => "fraction", 165 => "yen",
+        166 => "florin", 167 => "section", 168 => "currency", 169 => "quotesingle",
+        170 => "quotedblleft", 171 => "guillemotleft", 172 => "guilsinglleft",
+        173 => "guilsinglright", 174 => "fi", 175 => "fl", 177 => "endash", 178 => "dagger",
+        179 => "daggerdbl", 180 => "periodcentered", 182 => "paragraph", 183 => "bullet",
+        184 => "quotesinglbase", 185 => "quotedblbase", 186 => "quotedblright",
+        187 => "guillemotright", 188 => "ellipsis", 189 => "perthousand", 191 => "questiondown",
+        193 => "grave", 194 => "acute", 195 => "circumflex", 196 => "tilde", 197 => "macron",
+        198 => "breve", 199 => "dotaccent", 200 => "dieresis", 202 => "ring", 203 => "cedilla",
+        205 => "hungarumlaut", 206 => "ogonek", 207 => "caron", 208 => "emdash", 225 => "AE",
+        227 => "ordfeminine", 232 => "Lslash", 233 => "Oslash", 234 => "OE", 235 => "ordmasculine",
+        241 => "ae", 245 => "dotlessi", 248 => "lslash", 249 => "oslash", 250 => "oe",
+        251 => "germandbls",
+        _ => return None,
+    })
+}
+
+/// Glyphs a charstring builds on through `seac` (accented composites).
+fn seac_components(cs: &[u8]) -> Vec<&'static str> {
+    let mut stack: Vec<i32> = Vec::with_capacity(8);
+    let mut i = 0;
+    while i < cs.len() {
+        let v = cs[i];
+        match v {
+            32..=246 => {
+                stack.push(v as i32 - 139);
+                i += 1;
+            }
+            247..=250 => {
+                let Some(&w) = cs.get(i + 1) else { break };
+                stack.push((v as i32 - 247) * 256 + w as i32 + 108);
+                i += 2;
+            }
+            251..=254 => {
+                let Some(&w) = cs.get(i + 1) else { break };
+                stack.push(-(v as i32 - 251) * 256 - w as i32 - 108);
+                i += 2;
+            }
+            255 => {
+                let Some(b) = cs.get(i + 1..i + 5) else { break };
+                stack.push(i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                i += 5;
+            }
+            12 => {
+                if cs.get(i + 1) == Some(&6) && stack.len() >= 5 {
+                    let n = stack.len();
+                    let (bchar, achar) = (stack[n - 2], stack[n - 1]);
+                    return [bchar, achar]
+                        .iter()
+                        .filter_map(|&c| u8::try_from(c).ok().and_then(standard_encoding_name))
+                        .collect();
+                }
+                stack.clear();
+                i += 2;
+            }
+            _ => {
+                stack.clear();
+                i += 1;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn eexec_encrypt(plain: &[u8]) -> Vec<u8> {
+    let mut r: u16 = 55665;
+    let mut out = Vec::with_capacity(plain.len() + 4);
+    for &p in [0u8, 0, 0, 0].iter().chain(plain.iter()) {
+        let c = p ^ (r >> 8) as u8;
+        r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+        out.push(c);
+    }
+    out
+}
+
+/// A copy of the font program with only the glyphs in `keep` (plus `.notdef` and the
+/// components of any `seac` composite kept). Subrs are kept whole. Returns the new font file
+/// and its Length1/2/3, or `None` if the program cannot be subset (then embed it whole).
+pub fn subset(pfb: &ParsedPfb, keep: &std::collections::BTreeSet<String>) -> Option<(Vec<u8>, usize, usize, usize)> {
+    let raw = &pfb.raw_stream;
+    let l1 = pfb.length1.min(raw.len());
+    let l2 = pfb.length2.min(raw.len() - l1);
+    let clear = &raw[..l1];
+    let trailer = &raw[l1 + l2..];
+    let private = eexec_decrypt(&raw[l1..l1 + l2]);
+
+    let len_iv = find(&private, b"/lenIV", 0)
+        .map(|i| read_token(&private, i + 6).1)
+        .and_then(|t| std::str::from_utf8(t).ok()?.parse::<i32>().ok())
+        .unwrap_or(4);
+    let cs_key = find(&private, b"/CharStrings", 0)?;
+    let begin = find(&private, b"begin", cs_key)? + 5;
+
+    // Collect every entry: name -> (byte range of the whole entry, decrypted charstring).
+    let mut entries: Vec<(String, std::ops::Range<usize>, Vec<u8>)> = Vec::new();
+    let mut i = begin;
+    let end_of_entries;
+    loop {
+        let j = skip_ws(&private, i);
+        if j >= private.len() || private[j] != b'/' {
+            end_of_entries = j;
+            break;
+        }
+        let (after_name, name) = read_token(&private, j + 1);
+        let (after_len, len_tok) = read_token(&private, after_name);
+        let len = std::str::from_utf8(len_tok).ok()?.parse::<usize>().ok()?;
+        let (after_rd, _) = read_token(&private, after_len);
+        let data_start = after_rd + 1;
+        let data_end = data_start.checked_add(len)?;
+        if data_end > private.len() {
+            return None;
+        }
+        let (after_nd, _) = read_token(&private, data_end);
+        let plain = if len_iv < 0 {
+            private[data_start..data_end].to_vec()
+        } else {
+            charstring_decrypt(&private[data_start..data_end], len_iv as usize)
+        };
+        entries.push((String::from_utf8_lossy(name).into_owned(), j..after_nd, plain));
+        i = after_nd;
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut wanted: std::collections::BTreeSet<String> = keep.clone();
+    wanted.insert(String::from(".notdef"));
+    for (name, _, plain) in &entries {
+        if keep.contains(name) {
+            for comp in seac_components(plain) {
+                wanted.insert(comp.to_string());
+            }
+        }
+    }
+    let kept: Vec<&(String, std::ops::Range<usize>, Vec<u8>)> =
+        entries.iter().filter(|(n, _, _)| wanted.contains(n)).collect();
+
+    let mut new_private = Vec::with_capacity(private.len());
+    new_private.extend_from_slice(&private[..cs_key]);
+    new_private.extend_from_slice(format!("/CharStrings {} dict dup begin", kept.len()).as_bytes());
+    for (_, range, _) in &kept {
+        new_private.push(b'\n');
+        new_private.extend_from_slice(&private[range.clone()]);
+    }
+    new_private.push(b'\n');
+    new_private.extend_from_slice(&private[end_of_entries..]);
+
+    let encrypted = eexec_encrypt(&new_private);
+    let mut out = Vec::with_capacity(clear.len() + encrypted.len() + trailer.len());
+    out.extend_from_slice(clear);
+    out.extend_from_slice(&encrypted);
+    out.extend_from_slice(trailer);
+    Some((out, clear.len(), encrypted.len(), trailer.len()))
+}
