@@ -515,8 +515,72 @@ pub(crate) static GLYPH_TO_UNICODE: &[(&str, &str)] = &[
     ("zeta", "\u{3B6}"),
 ];
 
-/// The Unicode text of glyph `name`, if glyphtounicode.tex has one.
-pub(crate) fn glyph_unicode(name: &str) -> Option<&'static str> {
+/// Font-specific entries (`tfm:<font>/<glyph>`), which take precedence; sorted.
+pub(crate) static FONT_GLYPH_TO_UNICODE: &[(&str, &str, &str)] = &[
+    ("cmbsy10", "diamond", "\u{2662}"),
+    ("cmbsy10", "heart", "\u{2661}"),
+    ("cmbsy5", "diamond", "\u{2662}"),
+    ("cmbsy5", "heart", "\u{2661}"),
+    ("cmbsy6", "diamond", "\u{2662}"),
+    ("cmbsy6", "heart", "\u{2661}"),
+    ("cmbsy7", "diamond", "\u{2662}"),
+    ("cmbsy7", "heart", "\u{2661}"),
+    ("cmbsy8", "diamond", "\u{2662}"),
+    ("cmbsy8", "heart", "\u{2661}"),
+    ("cmbsy9", "diamond", "\u{2662}"),
+    ("cmbsy9", "heart", "\u{2661}"),
+    ("cmmi10", "phi", "\u{3D5}"),
+    ("cmmi10", "phi1", "\u{3C6}"),
+    ("cmmi12", "phi", "\u{3D5}"),
+    ("cmmi12", "phi1", "\u{3C6}"),
+    ("cmmi5", "phi", "\u{3D5}"),
+    ("cmmi5", "phi1", "\u{3C6}"),
+    ("cmmi6", "phi", "\u{3D5}"),
+    ("cmmi6", "phi1", "\u{3C6}"),
+    ("cmmi7", "phi", "\u{3D5}"),
+    ("cmmi7", "phi1", "\u{3C6}"),
+    ("cmmi8", "phi", "\u{3D5}"),
+    ("cmmi8", "phi1", "\u{3C6}"),
+    ("cmmi9", "phi", "\u{3D5}"),
+    ("cmmi9", "phi1", "\u{3C6}"),
+    ("cmmib10", "phi", "\u{3D5}"),
+    ("cmmib10", "phi1", "\u{3C6}"),
+    ("cmmib5", "phi", "\u{3D5}"),
+    ("cmmib5", "phi1", "\u{3C6}"),
+    ("cmmib6", "phi", "\u{3D5}"),
+    ("cmmib6", "phi1", "\u{3C6}"),
+    ("cmmib7", "phi", "\u{3D5}"),
+    ("cmmib7", "phi1", "\u{3C6}"),
+    ("cmmib8", "phi", "\u{3D5}"),
+    ("cmmib8", "phi1", "\u{3C6}"),
+    ("cmmib9", "phi", "\u{3D5}"),
+    ("cmmib9", "phi1", "\u{3C6}"),
+    ("cmsy10", "diamond", "\u{2662}"),
+    ("cmsy10", "heart", "\u{2661}"),
+    ("cmsy5", "heart", "\u{2661}"),
+    ("cmsy6", "diamond", "\u{2662}"),
+    ("cmsy6", "heart", "\u{2661}"),
+    ("cmsy7", "diamond", "\u{2662}"),
+    ("cmsy7", "heart", "\u{2661}"),
+    ("cmsy8", "diamond", "\u{2662}"),
+    ("cmsy8", "heart", "\u{2661}"),
+    ("cmsy9", "diamond", "\u{2662}"),
+    ("cmsy9", "heart", "\u{2661}"),
+    ("msam10", "diamond", "\u{2662}"),
+    ("msam5", "diamond", "\u{2662}"),
+    ("msam6", "diamond", "\u{2662}"),
+    ("msam7", "diamond", "\u{2662}"),
+    ("msam8", "diamond", "\u{2662}"),
+    ("msam9", "diamond", "\u{2662}"),
+];
+
+/// The Unicode text pdfTeX gives glyph `name` of TFM font `font`, if any.
+pub(crate) fn glyph_unicode(font: &str, name: &str) -> Option<&'static str> {
+    if let Ok(i) = FONT_GLYPH_TO_UNICODE.binary_search_by(|(f, g, _)| {
+        (f.as_bytes(), g.as_bytes()).cmp(&(font.as_bytes(), name.as_bytes()))
+    }) {
+        return Some(FONT_GLYPH_TO_UNICODE[i].2);
+    }
     GLYPH_TO_UNICODE
         .binary_search_by(|(k, _)| k.as_bytes().cmp(name.as_bytes()))
         .ok()

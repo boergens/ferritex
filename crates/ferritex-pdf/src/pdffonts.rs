@@ -317,7 +317,7 @@ impl<'a> PdfFonts<'a> {
                     .iter()
                     .find(|(c, _)| *c == code)
                     .map(|(_, n)| n.clone())?;
-                let text = glyph_unicode(&name).unwrap_or("");
+                let text = glyph_unicode(tfm, &name).unwrap_or("");
                 let pdf_code = font.code_for(&name, text)?;
                 Some(Resolved {
                     glyphs: vec![Placed {

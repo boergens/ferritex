@@ -24,10 +24,23 @@ for f in FONTS:
         names.add(m.group(2))
 
 g2u = {}
+per_font = {}
+FAMILIES = ('cmmi', 'cmmib', 'cmsy', 'cmbsy', 'msam')
 for line in open(kpse('glyphtounicode.tex'), encoding='latin-1'):
     m = re.match(r'\\pdfglyphtounicode\{([^}]*)\}\{([0-9A-Fa-f ]+)\}', line.strip())
     if m:
-        g2u[m.group(1)] = m.group(2).split()
+        key = m.group(1)
+        if key.startswith('tfm:'):
+            font, glyph = key[4:].split('/', 1)
+            if re.sub(r'[0-9]+$', '', font) in FAMILIES:
+                per_font[(font, glyph)] = m.group(2).split()
+        else:
+            g2u[key] = m.group(2).split()
+
+
+def utf(cps):
+    units = b''.join(int(cp, 16).to_bytes(2, 'big') for cp in cps)
+    return ''.join('\\u{%X}' % ord(ch) for ch in units.decode('utf-16-be'))
 
 out = ['//! Glyph names of the Computer Modern and AMS math fonts and the Unicode text pdfTeX gives',
        '//! them in ToUnicode maps (TeX Live\'s glyphtounicode.tex, which pdflatex loads). Generated',
@@ -38,14 +51,24 @@ out = ['//! Glyph names of the Computer Modern and AMS math fonts and the Unicod
 count = 0
 for n in sorted(names, key=lambda s: s.encode()):
     if n in g2u:
-        units = b''.join(int(cp, 16).to_bytes(2, 'big') for cp in g2u[n])
-        text = ''.join('\\u{%X}' % ord(ch) for ch in units.decode('utf-16-be'))
+        text = utf(g2u[n])
         out.append(f'    ("{n}", "{text}"),')
         count += 1
 out.append('];')
 out.append('')
-out.append('''/// The Unicode text of glyph `name`, if glyphtounicode.tex has one.
-pub(crate) fn glyph_unicode(name: &str) -> Option<&'static str> {
+out.append('/// Font-specific entries (`tfm:<font>/<glyph>`), which take precedence; sorted.')
+out.append('pub(crate) static FONT_GLYPH_TO_UNICODE: &[(&str, &str, &str)] = &[')
+for (font, glyph) in sorted(per_font, key=lambda k: (k[0].encode(), k[1].encode())):
+    out.append(f'    ("{font}", "{glyph}", "{utf(per_font[(font, glyph)])}"),')
+out.append('];')
+out.append('')
+out.append('''/// The Unicode text pdfTeX gives glyph `name` of TFM font `font`, if any.
+pub(crate) fn glyph_unicode(font: &str, name: &str) -> Option<&'static str> {
+    if let Ok(i) = FONT_GLYPH_TO_UNICODE.binary_search_by(|(f, g, _)| {
+        (f.as_bytes(), g.as_bytes()).cmp(&(font.as_bytes(), name.as_bytes()))
+    }) {
+        return Some(FONT_GLYPH_TO_UNICODE[i].2);
+    }
     GLYPH_TO_UNICODE
         .binary_search_by(|(k, _)| k.as_bytes().cmp(name.as_bytes()))
         .ok()
