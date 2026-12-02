@@ -1,3 +1,4 @@
+pub mod bytes;
 pub mod checkpoint;
 pub mod cow_table;
 pub mod eqtb;
@@ -9,6 +10,7 @@ pub mod interner;
 pub mod scaled;
 pub mod span;
 
+pub use bytes::{ByteReader, ReadError};
 pub use checkpoint::{Checkpoint, CheckpointTimeline};
 pub use cow_table::CowPageTable;
 pub use eqtb::{

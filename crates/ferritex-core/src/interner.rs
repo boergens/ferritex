@@ -79,6 +79,22 @@ impl SymbolInterner {
         Self { map, names }
     }
 
+    /// Like [`SymbolInterner::from_names_vec`] for untrusted input (format files): a name that
+    /// occurs twice would give two `CsId`s for one control sequence, so it is rejected.
+    pub fn try_from_names_vec(names: Vec<Box<str>>) -> Result<Self, String> {
+        if names.len() > u32::MAX as usize {
+            return Err("too many control sequence names".into());
+        }
+        let mut map = DetHashMap::default();
+        map.reserve(names.len());
+        for (i, name) in names.iter().enumerate() {
+            if map.insert(name.clone(), CsId(i as u32)).is_some() {
+                return Err(format!("control sequence name {name:?} occurs twice"));
+            }
+        }
+        Ok(Self { map, names })
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.names.len()
