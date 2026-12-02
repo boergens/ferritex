@@ -7333,8 +7333,14 @@ impl<'a> TexVm<'a> {
             PrimId::EndJob | PrimId::Dump => Some(StomachCommand::EndDocument),
             PrimId::DocumentClass => {
                 let mut want_twocol = false;
+                let mut twoside_opt: Option<bool> = None;
                 if let Some(opts) = self.try_read_bracket_tokens() {
                     let opt_str = self.tokens_to_plain_text(&opts);
+                    if opt_str.contains("oneside") {
+                        twoside_opt = Some(false);
+                    } else if opt_str.contains("twoside") {
+                        twoside_opt = Some(true);
+                    }
                     if opt_str.contains("12pt") {
                         self.base_font_pt = 12.0;
                     } else if opt_str.contains("11pt") {
@@ -7389,32 +7395,24 @@ impl<'a> TexVm<'a> {
                 }
                 self.set_scaled_font_size(1.0);
 
-                let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-                let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-                if want_twocol {
+                let conference = matches!(
+                    cls_lower.as_str(),
+                    "ieeetran" | "acmart" | "revtex4-2" | "revtex4" | "sigconf"
+                );
+                if conference && want_twocol {
                     self.apply_conference_twocolumn_geometry();
                     return Some(StomachCommand::SetColumns {
                         columns: 2,
                         spanning_header: false,
                     });
-                } else if self.eqtb.dimen(DimenReg::VSIZE) > ph
-                    || self.eqtb.dimen(DimenReg::HSIZE) > pw
-                    || self.eqtb.dimen(DimenReg::HSIZE) <= Scaled::from_pt_int(72)
-                {
-                    let h_margin = Scaled::from_pt_f64(72.27);
-                    let v_margin = Scaled::from_pt_f64(86.0);
-                    let full_tw = pw - h_margin - h_margin;
-                    self.eqtb.set_dimen(DimenReg::HOFFSET, h_margin, true);
-                    self.eqtb.set_dimen(DimenReg::VOFFSET, v_margin, true);
-                    self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
-                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
-                    self.eqtb
-                        .set_dimen(DimenReg::VSIZE, ph - v_margin - v_margin, true);
-                    self.eqtb
-                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0), true);
-                } else {
-                    let cur_h = self.eqtb.dimen(DimenReg::HSIZE);
-                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, cur_h, true);
+                }
+                let twoside = twoside_opt.unwrap_or(cls_lower == "book");
+                self.apply_standard_class_geometry(want_twocol, twoside);
+                if want_twocol {
+                    return Some(StomachCommand::SetColumns {
+                        columns: 2,
+                        spanning_header: false,
+                    });
                 }
                 None
             }
@@ -10387,6 +10385,62 @@ impl<'a> TexVm<'a> {
             return is_bg;
         }
         false
+    }
+
+    /// Page geometry of the standard classes (article, report, book) as size10/11/12.clo
+    /// compute it: \textwidth from the point size capped by the paper, \textheight a whole
+    /// number of baselines plus \topskip, margins truncated to whole points (\@settopoint).
+    pub fn apply_standard_class_geometry(&mut self, twocolumn: bool, twoside: bool) {
+        const PT: i64 = 65_536;
+        const INCH: i64 = 4_736_286;
+        let size = self.base_font_pt.round() as i64;
+        let (base_tw, bls, parindent_one, em) = match size {
+            11 => (360 * PT, Scaled::from_pt_f64(13.6).sp() as i64, 17 * PT, Scaled::from_pt_f64(10.95).sp() as i64),
+            12 => (390 * PT, Scaled::from_pt_f64(14.5).sp() as i64, Scaled::from_pt_f64(17.61).sp() as i64, Scaled::from_pt_f64(11.74).sp() as i64),
+            _ => (345 * PT, 12 * PT, 15 * PT, 10 * PT),
+        };
+        let topskip = size.clamp(9, 12) * PT;
+        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH).sp() as i64;
+        let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT).sp() as i64;
+        let settopoint = |v: i64| (v / PT) * PT;
+
+        let room = pw - 2 * INCH;
+        let tw = settopoint(if twocolumn { (2 * base_tw).min(room) } else { base_tw.min(room) });
+        let lines = ((ph - 2 * INCH - (3 * INCH) / 2) / bls).max(1);
+        let th = lines * bls + topskip;
+        let side = if twoside {
+            (pw - tw) * 2 / 5 - INCH
+        } else {
+            (pw - tw) / 2 - INCH
+        };
+        let oddsidemargin = settopoint(side);
+        let (headheight, headsep, footskip) = (12 * PT, 25 * PT, 30 * PT);
+        let mut topmargin = ph - 2 * INCH - headheight - headsep - th - footskip;
+        topmargin -= topmargin / 2;
+        let topmargin = settopoint(topmargin);
+        let colsep = 10 * PT;
+
+        let to_scaled = |v: i64| Scaled::from_sp(v.clamp(0, i32::MAX as i64) as i32);
+        self.eqtb
+            .set_count(CountReg::COLUMN_COUNT, if twocolumn { 2 } else { 1 }, true);
+        self.eqtb.set_dimen(DimenReg::HOFFSET, to_scaled(INCH + oddsidemargin), true);
+        self.eqtb.set_dimen(DimenReg::VOFFSET, to_scaled(INCH + topmargin + headheight + headsep), true);
+        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, to_scaled(tw), true);
+        self.eqtb.set_dimen(DimenReg::COLUMN_SEP, to_scaled(colsep), true);
+        self.eqtb.set_dimen(
+            DimenReg::HSIZE,
+            to_scaled(if twocolumn { (tw - colsep) / 2 } else { tw }),
+            true,
+        );
+        self.eqtb.set_dimen(DimenReg::VSIZE, to_scaled(th), true);
+        self.eqtb.set_dimen(
+            DimenReg::PARINDENT,
+            to_scaled(if twocolumn { em } else { parindent_one }),
+            true,
+        );
+        let mut ts = self.eqtb.skip(SkipReg::TOPSKIP);
+        ts.width = to_scaled(topskip);
+        self.eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
     }
 
     pub fn apply_conference_twocolumn_geometry(&mut self) {

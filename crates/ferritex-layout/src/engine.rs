@@ -3298,7 +3298,8 @@ impl StomachBuilder {
         let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_int(10));
         let pg_box = self.make_marker_box(&pg_str, pg_fk, 0x0000_00ff, SourceSpan::default(), fonts);
         let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
-        let footer_y = voffset + vsize + Scaled::from_pt_int(26);
+        // LaTeX's \footskip: 30pt from the bottom of the text block to the footer baseline.
+        let footer_y = voffset + vsize + Scaled::from_pt_int(30);
         elements.push(LayoutElement::GlyphRun {
             x: footer_x,
             baseline_y: footer_y,
