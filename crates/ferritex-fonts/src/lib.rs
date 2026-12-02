@@ -122,8 +122,18 @@ pub struct RawCharInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LigKernAction {
-    Ligature { result_char: u8, keep_left: bool, keep_right: bool },
+    /// `op` is the instruction's whole op byte (tex.web §545): 0 `=:`, 1 `=:|`, 2 `|=:`,
+    /// 3 `|=:|`, 5 `=:|>`, 6 `|=:>`, 7 `|=:|>`, 11 `|=:|>>`.
+    Ligature { result_char: u8, keep_left: bool, keep_right: bool, op: u8 },
     Kern(i32), // fix_word (`design_size * 2^-20`)
+}
+
+/// A ligature/kern instruction found by [`TfmFont::lig_kern_step`] (tex.web §1039–§1040).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LigKernStep {
+    /// Ligature with the instruction's op byte and the ligature character.
+    Ligature { op: u8, result_char: u8 },
+    Kern(Scaled),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,6 +160,12 @@ pub struct TfmFont {
     depths: Vec<i32>,
     italics: Vec<i32>,
     lig_kern_map: HashMap<(u8, u8), LigKernAction>,
+    /// The left boundary's lig/kern program (`bchar_label`, tex.web §573), by next character.
+    boundary_lig_kern: HashMap<u8, LigKernAction>,
+    has_bchar_label: bool,
+    /// `font_bchar` and `font_false_bchar` (tex.web §576); 256 is `non_char`.
+    bchar: u16,
+    false_bchar: u16,
     params: Vec<i32>,
     /// Extensible recipes `[top, mid, bot, rep]`, indexed by the `remainder` of characters
     /// with tag 3.
@@ -369,7 +385,46 @@ impl TfmFont {
             params.push(i32::from_be_bytes(w));
         }
 
-        // Pre-compile ligature/kerning programs into O(1) lookup pairs
+        // Pre-compile ligature/kerning programs into O(1) lookup pairs: the first instruction
+        // for each next character before the program stops wins, as in tex.web §1039.
+        let compile_program = |mut step_idx: usize| -> Vec<(u8, LigKernAction)> {
+            let mut out = Vec::new();
+            let mut insert = |next: u8, act: LigKernAction| out.push((next, act));
+            let mut safety = 0usize;
+            while step_idx < lig_kern_raw.len() && safety < 512 {
+                safety += 1;
+                let instr = lig_kern_raw[step_idx];
+                let skip_byte = ((instr >> 24) & 0xff) as u8;
+                let next_char = ((instr >> 16) & 0xff) as u8;
+                let op_byte = ((instr >> 8) & 0xff) as u8;
+                let rem_byte = (instr & 0xff) as u8;
+
+                if skip_byte <= 128 {
+                    if op_byte >= 128 {
+                        let kern_idx = 256 * ((op_byte - 128) as usize) + (rem_byte as usize);
+                        if let Some(&k) = kerns.get(kern_idx) {
+                            insert(next_char, LigKernAction::Kern(k));
+                        }
+                    } else {
+                        let b = op_byte & 0x03;
+                        insert(
+                            next_char,
+                            LigKernAction::Ligature {
+                                result_char: rem_byte,
+                                keep_left: (b & 0x02) != 0,
+                                keep_right: (b & 0x01) != 0,
+                                op: op_byte,
+                            },
+                        );
+                    }
+                }
+                if skip_byte >= 128 {
+                    break;
+                }
+                step_idx += 1 + (skip_byte as usize);
+            }
+            out
+        };
         let mut lig_kern_map = HashMap::new();
         for (offset, ci) in char_info.iter().enumerate() {
             if ci.tag != 1 || ci.width_idx == 0 {
@@ -387,42 +442,28 @@ impl TfmFont {
                 let lo = (first & 0xff) as usize;
                 step_idx = 256 * hi + lo;
             }
-            let mut safety = 0usize;
-            while step_idx < lig_kern_raw.len() && safety < 512 {
-                safety += 1;
-                let instr = lig_kern_raw[step_idx];
-                let skip_byte = ((instr >> 24) & 0xff) as u8;
-                let next_char = ((instr >> 16) & 0xff) as u8;
-                let op_byte = ((instr >> 8) & 0xff) as u8;
-                let rem_byte = (instr & 0xff) as u8;
-
-                if skip_byte <= 128 {
-                    if op_byte >= 128 {
-                        let kern_idx = 256 * ((op_byte - 128) as usize) + (rem_byte as usize);
-                        if let Some(&k) = kerns.get(kern_idx) {
-                            lig_kern_map
-                                .entry((left_ch, next_char))
-                                .or_insert(LigKernAction::Kern(k));
-                        }
-                    } else {
-                        let b = op_byte & 0x03;
-                        let keep_left = (b & 0x02) != 0;
-                        let keep_right = (b & 0x01) != 0;
-                        lig_kern_map.entry((left_ch, next_char)).or_insert(
-                            LigKernAction::Ligature {
-                                result_char: rem_byte,
-                                keep_left,
-                                keep_right,
-                            },
-                        );
-                    }
-                }
-                if skip_byte >= 128 {
-                    break;
-                }
-                step_idx += 1 + (skip_byte as usize);
+            for (next, act) in compile_program(step_idx) {
+                lig_kern_map.entry((left_ch, next)).or_insert(act);
             }
         }
+        // TeX §573: a final instruction with skip byte 255 gives the left boundary's program
+        // (`bchar_label`); §576: `font_bchar`, and `font_false_bchar` unless that character
+        // exists.
+        let mut boundary_lig_kern = HashMap::new();
+        let mut has_bchar_label = false;
+        if let Some(&last) = lig_kern_raw.last() {
+            if (last >> 24) & 0xff == 255 {
+                let label = 256 * ((last >> 8) & 0xff) as usize + (last & 0xff) as usize;
+                if label < lig_kern_raw.len() {
+                    has_bchar_label = true;
+                    for (next, act) in compile_program(label) {
+                        boundary_lig_kern.entry(next).or_insert(act);
+                    }
+                }
+            }
+        }
+        let bchar_u16 = bchar.min(256) as u16;
+        let false_bchar = if bchar < 256 && exists(bchar) { 256 } else { bchar_u16 };
 
         Ok(Self {
             name: name.into(),
@@ -436,6 +477,10 @@ impl TfmFont {
             depths,
             italics,
             lig_kern_map,
+            boundary_lig_kern,
+            has_bchar_label,
+            bchar: bchar_u16,
+            false_bchar,
             params,
             exten,
         })
@@ -586,6 +631,10 @@ impl TfmFont {
             depths,
             italics,
             lig_kern_map: HashMap::new(),
+            boundary_lig_kern: HashMap::new(),
+            has_bchar_label: false,
+            bchar: 256,
+            false_bchar: 256,
             params,
             exten: Vec::new(),
         }
@@ -615,6 +664,48 @@ impl TfmFont {
         }
     }
 
+    /// The instruction TeX's main loop finds for the pair (`left`, `right`) (tex.web §1039):
+    /// the first one for `right` in `left`'s lig/kern program, or in the left boundary's
+    /// program (`bchar_label`) when `left` is `None`. `right` is 256 (`non_char`) for no
+    /// character, which never matches.
+    #[inline]
+    pub fn lig_kern_step(&self, left: Option<u8>, right: u16, at_size: Scaled) -> Option<LigKernStep> {
+        let right = u8::try_from(right).ok()?;
+        let act = match left {
+            Some(l) => self.lig_kern_map.get(&(l, right))?,
+            None => self.boundary_lig_kern.get(&right)?,
+        };
+        Some(match *act {
+            LigKernAction::Ligature { result_char, op, .. } => LigKernStep::Ligature { op, result_char },
+            LigKernAction::Kern(fix) => LigKernStep::Kern(Scaled::from_tfm_fix_word(fix, at_size)),
+        })
+    }
+
+    /// The font's boundary character (`font_bchar`, tex.web §576), or 256 (`non_char`).
+    #[inline]
+    pub fn boundary_char(&self) -> u16 {
+        self.bchar
+    }
+
+    /// `font_false_bchar` (tex.web §576): the boundary character unless it exists in the
+    /// font, else 256.
+    #[inline]
+    pub fn false_boundary_char(&self) -> u16 {
+        self.false_bchar
+    }
+
+    /// Whether the font has a lig/kern program for the left boundary (`bchar_label`).
+    #[inline]
+    pub fn has_left_boundary_program(&self) -> bool {
+        self.has_bchar_label
+    }
+
+    /// Whether character `code` has a lig/kern program (`char_tag = lig_tag`, tex.web §545).
+    #[inline]
+    pub fn has_lig_kern_program(&self, code: u8) -> bool {
+        self.info(code).is_some_and(|ci| ci.tag == TAG_LIG && ci.width_idx != 0)
+    }
+
     #[inline]
     pub fn lig_kern(&self, left: u8, right: u8, at_size: Scaled) -> Option<ResolvedLigKern> {
         match self.lig_kern_map.get(&(left, right))? {
@@ -622,6 +713,7 @@ impl TfmFont {
                 result_char,
                 keep_left,
                 keep_right,
+                ..
             } => Some(ResolvedLigKern::Ligature {
                 result_char: *result_char,
                 keep_left: *keep_left,
