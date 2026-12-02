@@ -2271,7 +2271,7 @@ impl<'a> TexVm<'a> {
                 }
                 Some(PrimId::Vtop) => return self.begin_box(BoxKind::Vtop, context, span),
                 Some(PrimId::BoxUse | PrimId::CopyBox) => {
-                    let idx = self.read_integer().clamp(0, 4095) as usize;
+                    let idx = self.scan_register_num();
                     let data = self.eqtb.box_reg(idx).cloned();
                     if prim == Some(PrimId::BoxUse) {
                         self.eqtb.replace_box_reg_in_place(idx, None);
@@ -4073,15 +4073,15 @@ impl<'a> TexVm<'a> {
             PrimId::IfMmode => self.in_math,
             PrimId::IfInCsname => self.in_csname,
             PrimId::IfVoid => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).is_none()
             }
             PrimId::IfHbox => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).map_or(false, |b| !b.is_vbox)
             }
             PrimId::IfVbox => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).map_or(false, |b| b.is_vbox)
             }
             PrimId::IfFontChar => {
@@ -6748,7 +6748,7 @@ impl<'a> TexVm<'a> {
                 // tex.web §1241: `\setbox<n>=<box>`; the box is built by the following
                 // commands and assigned when its group ends (§1077).
                 let global = self.take_global_flag();
-                let idx = self.read_integer().clamp(0, 4095) as u16;
+                let idx = self.scan_register_num() as u16;
                 self.consume_optional_equals();
                 self.scan_box(BoxContext::SetBox { reg: idx, global }, span)
             }
@@ -6762,7 +6762,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::BoxUse | PrimId::CopyBox | PrimId::Unhbox | PrimId::Unhcopy
             | PrimId::Unvbox | PrimId::Unvcopy => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 let data = self.eqtb.box_reg(idx).cloned();
                 // §1079, §1110: `\box` and `\unhbox` leave the register void.
                 if matches!(prim, PrimId::BoxUse | PrimId::Unhbox | PrimId::Unvbox) {
@@ -6779,7 +6779,7 @@ impl<'a> TexVm<'a> {
                 // §1247: the dimension is changed in the box itself (no assignment, so no
                 // save stack entry); a void register stays void.
                 let _ = self.take_global_flag();
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.consume_optional_equals();
                 let val = self.read_stream_dimen();
                 if let Some(cur) = self.eqtb.box_reg(idx) {

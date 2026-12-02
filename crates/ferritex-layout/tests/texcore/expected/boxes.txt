@@ -46,3 +46,5 @@
 >> macro:->546134,1128677,
 === box_ligatures
 >> macro:->546135,1456358,327681,
+=== box_high_registers
+>> macro:->NVN1001247,691771,

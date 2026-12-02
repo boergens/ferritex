@@ -44,3 +44,5 @@
 \dimendef\dd=0 \setbox0\hbox{ a}\dd=\wd0 \count1=\dd \setbox0\hbox{a\ \ b}\dd=\wd0 \count2=\dd \edef\r{\the\count1,\the\count2,}\S\r
 === box_ligatures
 \dimendef\dd=0 \setbox0\hbox{ffi}\dd=\wd0 \count1=\dd \setbox0\hbox{office}\dd=\wd0 \count2=\dd \setbox0\hbox{--}\dd=\wd0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
+=== box_high_registers
+\dimendef\dd=0 \setbox5000\hbox{abc}\setbox32767\hbox{ab}\dd=\wd5000 \count1=\dd \dd=\wd32767 \count2=\dd {\setbox5000\box32767}\edef\r{\ifvoid5000 V\else N\fi\ifvoid32767 V\else N\fi\ifhbox4096 H\else N\fi\the\count1,\the\count2,}\S\r
