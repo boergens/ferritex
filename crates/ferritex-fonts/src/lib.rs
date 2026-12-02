@@ -26,13 +26,23 @@ pub enum TfmError {
         reason: &'static str,
     },
     /// A dimension is not a valid `fix_word` (absolute value 16 or more).
-    BadFixWord { table: &'static str, index: usize },
+    BadFixWord {
+        table: &'static str,
+        index: usize,
+    },
     /// Ligature/kern instruction `index` is inconsistent.
-    BadLigKern { index: usize, reason: &'static str },
+    BadLigKern {
+        index: usize,
+        reason: &'static str,
+    },
     /// Extensible recipe `index` names a character that does not exist.
-    BadExtensible { index: usize },
+    BadExtensible {
+        index: usize,
+    },
     /// The next-larger chain starting at `char_code` loops.
-    CharListCycle { char_code: u8 },
+    CharListCycle {
+        char_code: u8,
+    },
 }
 
 impl core::fmt::Display for TfmError {
@@ -183,7 +193,9 @@ impl TfmFont {
             return Err(TfmError::InvalidHeader("header shorter than two words"));
         }
         if nw == 0 || nh == 0 || nd == 0 || ni == 0 {
-            return Err(TfmError::InvalidHeader("empty width/height/depth/italic table"));
+            return Err(TfmError::InvalidHeader(
+                "empty width/height/depth/italic table",
+            ));
         }
         let char_count = ec + 1 - bc;
         let expected_lf = 6 + lh + char_count + nw + nh + nd + ni + nl + nk + ne + np;
@@ -288,11 +300,15 @@ impl TfmFont {
         let italics = fix_words(cursor, ni, "italic")?;
         cursor += ni;
         if widths[0] != 0 || heights[0] != 0 || depths[0] != 0 || italics[0] != 0 {
-            return Err(TfmError::InvalidHeader("first width/height/depth/italic is not zero"));
+            return Err(TfmError::InvalidHeader(
+                "first width/height/depth/italic is not zero",
+            ));
         }
 
         // TeX §573: ligature/kern program.
-        let lig_kern_raw: Vec<u32> = (0..nl).map(|i| u32::from_be_bytes(word(cursor + i))).collect();
+        let lig_kern_raw: Vec<u32> = (0..nl)
+            .map(|i| u32::from_be_bytes(word(cursor + i)))
+            .collect();
         let mut bchar = 256usize;
         for (k, &instr) in lig_kern_raw.iter().enumerate() {
             let [a, b, c, d] = instr.to_be_bytes().map(|x| x as usize);
@@ -443,7 +459,8 @@ impl TfmFont {
     /// Metrics of `code`, or `None` if the font has no such character. Unlike
     /// [`TfmFont::glyph_metrics`] this never invents a substitute width.
     pub fn glyph_metrics_checked(&self, code: u8, at_size: Scaled) -> Option<GlyphMetrics> {
-        self.char_exists(code).then(|| self.glyph_metrics(code, at_size))
+        self.char_exists(code)
+            .then(|| self.glyph_metrics(code, at_size))
     }
 
     /// Next larger variant of `code` (TFM `list_tag` / "charlist"), used for growing math
@@ -1123,7 +1140,9 @@ mod tests {
         let cmr = TfmFont::parse("cmr10", &real_tfm("cmr10")).expect("cmr10");
         assert_eq!(cmr.next_larger(b'('), None);
         assert!(cmr.char_exists(b'A') && !cmr.char_exists(200));
-        assert!(cmr.glyph_metrics_checked(200, Scaled::from_pt_int(10)).is_none());
+        assert!(cmr
+            .glyph_metrics_checked(200, Scaled::from_pt_int(10))
+            .is_none());
     }
 
     /// Minimal valid TFM: characters `bc..=ec` all present with width index 1.
@@ -1176,16 +1195,25 @@ mod tests {
         v[24 + 8 + 8 + 4] = 0x20; // width[1] = 32.0, not a fix_word
         assert!(matches!(
             TfmFont::parse("t", &v),
-            Err(TfmError::BadFixWord { table: "width", index: 1 })
+            Err(TfmError::BadFixWord {
+                table: "width",
+                index: 1
+            })
         ));
 
         let mut v = tiny_tfm(65, 66);
         v[24 + 5] = 0; // design size 10pt -> 0pt
-        assert!(matches!(TfmFont::parse("t", &v), Err(TfmError::InvalidHeader(_))));
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::InvalidHeader(_))
+        ));
 
         let mut v = tiny_tfm(65, 66);
         v[0] = 0x80; // lf >= 2^15
-        assert!(matches!(TfmFont::parse("t", &v), Err(TfmError::InvalidHeader(_))));
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::InvalidHeader(_))
+        ));
         assert!(matches!(
             TfmFont::parse("t", &tiny_tfm(65, 66)[..40]),
             Err(TfmError::LengthMismatch { .. })
@@ -1246,12 +1274,19 @@ mod tests {
         vfs.insert_vf("cmbx10", vec![247, 202, 0]);
         let mut fs = FontSystem::load_from_vfs(&vfs);
         let issues = fs.take_load_issues();
-        assert!(matches!(&issues[0], FontLoadIssue::BadTfm { font, error: TfmError::LengthMismatch { .. } } if font == "cmr10"));
-        assert!(issues.iter().any(|i| *i == FontLoadIssue::MissingTfm { font: "cmmi10".into() }));
+        assert!(
+            matches!(&issues[0], FontLoadIssue::BadTfm { font, error: TfmError::LengthMismatch { .. } } if font == "cmr10")
+        );
+        assert!(issues.iter().any(|i| *i
+            == FontLoadIssue::MissingTfm {
+                font: "cmmi10".into()
+            }));
         assert!(fs.load_issues().is_empty());
         let _ = fs.declare_font("cmbx10", None, None, &vfs);
         let issues = fs.take_load_issues();
-        assert!(issues.iter().any(|i| matches!(i, FontLoadIssue::BadVf { font, .. } if font == "cmbx10")));
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, FontLoadIssue::BadVf { font, .. } if font == "cmbx10")));
         assert!(issues[0].to_string().contains("cmbx10"));
     }
 
@@ -1265,7 +1300,9 @@ mod tests {
         let mut stack = vec![std::path::PathBuf::from(root)];
         let (mut ok, mut bad) = (0usize, 0usize);
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for e in rd.flatten() {
                 let p = e.path();
                 // `file_type` does not follow symlinks, so symlink cycles cannot trap the walk.
