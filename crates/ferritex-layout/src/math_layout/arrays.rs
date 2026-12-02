@@ -155,8 +155,8 @@ pub(crate) fn array_box(ctx: &MathCtx<'_>, a: &MathArray, style: u8) -> PBox {
                 // `\baselineskip\fontdimen10\scriptfont2 + \fontdimen12\scriptfont2`,
                 // `\lineskip 3\fontdimen8\scriptfont3`.
                 (
-                    ctx.sy[s].num3 + ctx.sy[s].denom2,
-                    Scaled(3 * ctx.ex[s].rule_thickness.0),
+                    ctx.sy(s).num3 + ctx.sy(s).denom2,
+                    Scaled(3 * ctx.ex(s).rule_thickness.0),
                 )
             } else {
                 // `\baselineskip6\ex@ \lineskip1.5\ex@`.
@@ -275,7 +275,7 @@ pub(crate) fn array_box(ctx: &MathCtx<'_>, a: &MathArray, style: u8) -> PBox {
     let mut v = vpack(rows);
     // `\vcenter` (§736) in the surrounding style.
     let delta = v.height + v.depth;
-    v.height = ctx.sy[size_of(style)].axis_height + Scaled(half(delta.0));
+    v.height = ctx.sy(size_of(style)).axis_height + Scaled(half(delta.0));
     v.depth = delta - v.height;
     v
 }

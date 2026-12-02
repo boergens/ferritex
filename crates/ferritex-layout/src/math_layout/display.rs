@@ -108,7 +108,7 @@ fn single_display(
     let s = dc.display_indent;
     let mut e = tag.as_ref().map_or(Scaled::ZERO, |a| a.width);
     let q = if e != Scaled::ZERO {
-        e + ctx.sy[0].quad
+        e + ctx.sy(0).quad
     } else {
         Scaled::ZERO
     };

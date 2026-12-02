@@ -1,6 +1,8 @@
 //! `mlist_to_hlist` (tex.web §719–§767, with pdfTeX's e-TeX changes): The TeXbook's Appendix G.
 //! Section numbers in comments are tex.web's.
 
+use std::cell::Cell;
+
 use ferritex_core::scaled::{half, nx_plus_y, x_over_n, xn_over_d};
 use ferritex_core::{FontKey, GlueOrder, GlueSpec, Scaled, SourceSpan};
 use ferritex_fonts::{FontSystem, ResolvedLigKern};
@@ -127,9 +129,10 @@ pub(crate) struct ExParams {
 pub(crate) struct MathCtx<'a> {
     pub fonts: &'a FontSystem,
     pub env: &'a MathEnv,
-    fam_keys: [[Option<FontKey>; 3]; 16],
-    pub sy: [SyParams; 3],
-    pub ex: [ExParams; 3],
+    /// `fam_fnt`, filled on first use (most formulas use a few families at one or two sizes).
+    fam_keys: [[Cell<Option<Option<FontKey>>>; 3]; 16],
+    sy: [Cell<Option<SyParams>>; 3],
+    ex: [Cell<Option<ExParams>>; 3],
     pub span: SourceSpan,
 }
 
@@ -241,71 +244,88 @@ fn skew_char(fonts: &FontSystem, key: FontKey) -> i32 {
 
 impl<'a> MathCtx<'a> {
     pub fn new(fonts: &'a FontSystem, env: &'a MathEnv, span: SourceSpan) -> Self {
-        let mut fam_keys = [[None; 3]; 16];
-        for (fam, row) in fam_keys.iter_mut().enumerate() {
-            for (s, slot_key) in row.iter_mut().enumerate() {
-                let slot = env.fam_slots[fam][s];
-                let key = if slot != 0 {
-                    Some(fonts.slot_font_key(slot))
-                } else {
-                    fonts.math_family_key(fam as u8, env.sizes[s], env.ams_cmex)
-                };
-                *slot_key = key.map(|k| fonts.resolve(k));
-            }
-        }
-        let mut sy = [SyParams::default(); 3];
-        let mut ex = [ExParams::default(); 3];
-        for s in 0..3 {
-            if let Some(k) = fam_keys[2][s] {
-                let t = fonts.tfm_for_key(k);
-                let p = |i: usize| t.font_dimen(i, k.size_sp);
-                sy[s] = SyParams {
-                    x_height: p(5),
-                    quad: p(6),
-                    num1: p(8),
-                    num2: p(9),
-                    num3: p(10),
-                    denom1: p(11),
-                    denom2: p(12),
-                    sup1: p(13),
-                    sup2: p(14),
-                    sup3: p(15),
-                    sub1: p(16),
-                    sub2: p(17),
-                    sup_drop: p(18),
-                    sub_drop: p(19),
-                    delim1: p(20),
-                    delim2: p(21),
-                    axis_height: p(22),
-                };
-            }
-            if let Some(k) = fam_keys[3][s] {
-                let t = fonts.tfm_for_key(k);
-                let p = |i: usize| t.font_dimen(i, k.size_sp);
-                ex[s] = ExParams {
-                    rule_thickness: p(8),
-                    big_op_spacing: [p(9), p(10), p(11), p(12), p(13)],
-                };
-            }
-        }
         Self {
             fonts,
             env,
-            fam_keys,
-            sy,
-            ex,
+            fam_keys: Default::default(),
+            sy: Default::default(),
+            ex: Default::default(),
             span,
         }
     }
 
     /// The font of family `fam` at size index `size` (`fam_fnt`).
     pub fn fam_font(&self, fam: u8, size: usize) -> Option<FontKey> {
-        self.fam_keys.get(fam as usize).and_then(|r| r[size])
+        let cell = self.fam_keys.get(fam as usize)?.get(size)?;
+        if let Some(k) = cell.get() {
+            return k;
+        }
+        let slot = self.env.fam_slots[fam as usize][size];
+        let key = if slot != 0 {
+            Some(self.fonts.slot_font_key(slot))
+        } else {
+            self.fonts
+                .math_family_key(fam, self.env.sizes[size], self.env.ams_cmex)
+        };
+        let key = key.map(|k| self.fonts.resolve(k));
+        cell.set(Some(key));
+        key
+    }
+
+    /// fam2's parameters at size index `size` (§700).
+    pub fn sy(&self, size: usize) -> SyParams {
+        if let Some(p) = self.sy[size].get() {
+            return p;
+        }
+        let mut sy = SyParams::default();
+        if let Some(k) = self.fam_font(2, size) {
+            let t = self.fonts.tfm_for_key(k);
+            let p = |i: usize| t.font_dimen(i, k.size_sp);
+            sy = SyParams {
+                x_height: p(5),
+                quad: p(6),
+                num1: p(8),
+                num2: p(9),
+                num3: p(10),
+                denom1: p(11),
+                denom2: p(12),
+                sup1: p(13),
+                sup2: p(14),
+                sup3: p(15),
+                sub1: p(16),
+                sub2: p(17),
+                sup_drop: p(18),
+                sub_drop: p(19),
+                delim1: p(20),
+                delim2: p(21),
+                axis_height: p(22),
+            };
+        }
+        self.sy[size].set(Some(sy));
+        sy
+    }
+
+    /// fam3's parameters at size index `size` (§701).
+    pub fn ex(&self, size: usize) -> ExParams {
+        if let Some(p) = self.ex[size].get() {
+            return p;
+        }
+        let mut ex = ExParams::default();
+        if let Some(k) = self.fam_font(3, size) {
+            let t = self.fonts.tfm_for_key(k);
+            let p = |i: usize| t.font_dimen(i, k.size_sp);
+            ex = ExParams {
+                rule_thickness: p(8),
+                big_op_spacing: [p(9), p(10), p(11), p(12), p(13)],
+            };
+        }
+        self.ex[size].set(Some(ex));
+        ex
     }
 
     /// `cur_mu` (§703).
     pub fn mu(&self, style: u8) -> Scaled {
-        Scaled(x_over_n(self.sy[size_of(style)].quad.0, 18).map_or(0, |v| v.0))
+        Scaled(x_over_n(self.sy(size_of(style)).quad.0, 18).map_or(0, |v| v.0))
     }
 
     /// `fetch` (§722): the font of a math character, if the character exists.
@@ -807,7 +827,7 @@ impl<'a> MathCtx<'a> {
     /// amsmath `\bBigg@` (`\hbox{$\left<d>\vcenter to<f>\big@size{}\right.$}` with
     /// `\nulldelimiterspace` 0) or the kernel's `\big` (`\vbox to 8.5pt{}`), in text style.
     fn big_box(&self, b: &BigDelimiter) -> PBox {
-        let axis = self.sy[0].axis_height;
+        let axis = self.sy(0).axis_height;
         let (h, d) = if b.ams_factor_permille > 0 {
             // \big@size = 1.2\ht\Mathstrutbox@ + 1.2\dp\Mathstrutbox@, the box being `(` of
             // the text font of `(`'s family.
@@ -850,7 +870,7 @@ impl<'a> MathCtx<'a> {
     /// `make_left_right` (§762, pdfTeX's version §938).
     fn make_left_right(&self, d: &Delimiter, style: u8, max_h: Scaled, max_d: Scaled) -> PBox {
         let size = size_of(style);
-        let mut delta2 = max_d + self.sy[size].axis_height;
+        let mut delta2 = max_d + self.sy(size).axis_height;
         let mut delta1 = max_h + max_d - delta2;
         if delta2 > delta1 {
             delta1 = delta2;
@@ -916,7 +936,7 @@ impl<'a> MathCtx<'a> {
                 ..PBox::default()
             },
         };
-        b.shift = Scaled(half((b.height - b.depth).0)) - self.sy[s].axis_height;
+        b.shift = Scaled(half((b.height - b.depth).0)) - self.sy(s).axis_height;
         b
     }
 
@@ -1014,7 +1034,7 @@ impl<'a> MathCtx<'a> {
                 if !scripts.sub.is_empty() && !limits {
                     x.width -= delta;
                 }
-                x.shift = Scaled(half((x.height - x.depth).0)) - self.sy[size].axis_height;
+                x.shift = Scaled(half((x.height - x.depth).0)) - self.sy(size).axis_height;
                 *nuc = Nuc::Box(x);
             } else {
                 *nuc = Nuc::Empty;
@@ -1040,7 +1060,7 @@ impl<'a> MathCtx<'a> {
             depth: y.depth,
             ..PBox::default()
         };
-        let bos = self.ex[size].big_op_spacing;
+        let bos = self.ex(size).big_op_spacing;
         let mut list = Vec::with_capacity(7);
         // §751.
         if !scripts.sup.is_empty() {
@@ -1130,13 +1150,13 @@ impl<'a> MathCtx<'a> {
     /// `make_scripts` (§756–§759).
     fn make_scripts(&self, p: &mut Vec<Node>, scripts: &Scripts<'_>, delta: Scaled, cur_style: u8) {
         let size = size_of(cur_style);
-        let sy = &self.sy[size];
+        let sy = &self.sy(size);
         let (mut shift_up, mut shift_down) = match p.first() {
             Some(Node::Char(_)) => (Scaled::ZERO, Scaled::ZERO),
             _ => {
                 let (_, h, d) = hlist_dims(p);
                 let t = if cur_style < SCRIPT { 1 } else { 2 };
-                (h - self.sy[t].sup_drop, d + self.sy[t].sub_drop)
+                (h - self.sy(t).sup_drop, d + self.sy(t).sub_drop)
             }
         };
         let xh = sy.x_height.0.abs();
@@ -1181,7 +1201,7 @@ impl<'a> MathCtx<'a> {
                 if shift_down < sy.sub2 {
                     shift_down = sy.sub2;
                 }
-                let drt = self.ex[size].rule_thickness;
+                let drt = self.ex(size).rule_thickness;
                 let clr = Scaled(4 * drt.0) - ((shift_up - x.depth) - (y.height - shift_down));
                 if clr > Scaled::ZERO {
                     shift_down += clr;
@@ -1204,8 +1224,8 @@ impl<'a> MathCtx<'a> {
     /// `make_fraction` (§743–§748).
     fn make_fraction(&self, q: &Fraction, cur_style: u8) -> PBox {
         let size = size_of(cur_style);
-        let sy = &self.sy[size];
-        let thickness = q.thickness.unwrap_or(self.ex[size].rule_thickness);
+        let sy = &self.sy(size);
+        let thickness = q.thickness.unwrap_or(self.ex(size).rule_thickness);
         // §744.
         let mut x = self.clean_list(&q.num, num_style(cur_style));
         let mut z = self.clean_list(&q.den, denom_style(cur_style));
@@ -1226,7 +1246,7 @@ impl<'a> MathCtx<'a> {
         let mut delta = Scaled::ZERO;
         if thickness == Scaled::ZERO {
             // §745.
-            let drt = self.ex[size].rule_thickness;
+            let drt = self.ex(size).rule_thickness;
             let clr = if cur_style < TEXT {
                 Scaled(7 * drt.0)
             } else {
@@ -1302,14 +1322,14 @@ impl<'a> MathCtx<'a> {
 
     /// `make_over` (§734).
     fn make_over(&self, nuc: &mut Nuc<'_>, cur_style: u8) {
-        let drt = self.ex[size_of(cur_style)].rule_thickness;
+        let drt = self.ex(size_of(cur_style)).rule_thickness;
         let x = self.clean_nuc(nuc, cramped(cur_style), self.span);
         *nuc = Nuc::Box(Self::overbar(x, Scaled(3 * drt.0), drt));
     }
 
     /// `make_under` (§735).
     fn make_under(&self, nuc: &mut Nuc<'_>, cur_style: u8) {
-        let drt = self.ex[size_of(cur_style)].rule_thickness;
+        let drt = self.ex(size_of(cur_style)).rule_thickness;
         let x = self.clean_nuc(nuc, cur_style, self.span);
         let xh = x.height;
         let mut y = vpack(vec![
@@ -1331,7 +1351,7 @@ impl<'a> MathCtx<'a> {
     fn make_vcenter(&self, nuc: &mut Nuc<'_>, cur_style: u8) {
         let mut v = self.clean_nuc(nuc, cur_style, self.span);
         let delta = v.height + v.depth;
-        v.height = self.sy[size_of(cur_style)].axis_height + Scaled(half(delta.0));
+        v.height = self.sy(size_of(cur_style)).axis_height + Scaled(half(delta.0));
         v.depth = delta - v.height;
         *nuc = Nuc::Box(v);
     }
@@ -1339,10 +1359,10 @@ impl<'a> MathCtx<'a> {
     /// `make_radical` (§737).
     fn make_radical(&self, nuc: &mut Nuc<'_>, d: &Delimiter, cur_style: u8) {
         let size = size_of(cur_style);
-        let drt = self.ex[size].rule_thickness;
+        let drt = self.ex(size).rule_thickness;
         let x = self.clean_nuc(nuc, cramped(cur_style), self.span);
         let mut clr = if cur_style < TEXT {
-            drt + Scaled(self.sy[size].x_height.0.abs() / 4)
+            drt + Scaled(self.sy(size).x_height.0.abs() / 4)
         } else {
             drt + Scaled(drt.0.abs() / 4)
         };
