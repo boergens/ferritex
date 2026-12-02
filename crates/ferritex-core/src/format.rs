@@ -891,6 +891,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reviewer_reproducer_files_are_refused() {
+        // Version-3 files from the review: refused by the version check before any decoding.
+        let evil_count = include_bytes!("../tests/data/evil_count.rtexfmt");
+        let evil_strlen = include_bytes!("../tests/data/evil_strlen.rtexfmt");
+        for bytes in [&evil_count[..], &evil_strlen[..]] {
+            assert!(load_err(bytes).contains("regenerate"));
+        }
+        // The same bytes relabelled as the current version stop at the header checks.
+        let mut v = evil_count.to_vec();
+        v[..8].copy_from_slice(FORMAT_MAGIC);
+        assert!(load_err(&v).contains("header"));
+    }
+
     fn with_tiny<F: FnOnce(&mut FormatSnapshot)>(f: F) -> String {
         let mut snap = tiny_snapshot();
         f(&mut snap);

@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use ferritex_core::bytes::ByteReader;
+
 pub const BUNDLE_MAGIC: &[u8; 8] = b"FTXBND01";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,61 +143,74 @@ impl AssetBundle {
         out
     }
 
+    /// Parse a `FTXBND01` bundle. Every length is checked against the bytes that remain before
+    /// anything is allocated, so a corrupt or hostile bundle yields `Err`, never a panic, an
+    /// abort, or (on `wasm32`) a trap from a wrapped `cursor + len`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 12 || &bytes[0..8] != BUNDLE_MAGIC {
-            return Err(String::from("invalid FTXBND01 bundle header"));
+        Self::parse(bytes).map_err(|e| format!("invalid FTXBND01 bundle: {e}"))
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = ByteReader::new(bytes);
+        if r.bytes(8).ok() != Some(&BUNDLE_MAGIC[..]) {
+            return Err(String::from("bad header"));
         }
-        let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let mut cursor = 12usize;
-        let mut entries = Vec::with_capacity(count.min(4096));
+        let raw = r.u32_le()?;
+        // kind + u16 name length + u32 payload length
+        let count = r.count(raw as u64, 7, MAX_BUNDLE_ENTRIES, "entry")?;
+        let mut entries = Vec::with_capacity(count);
 
         for _ in 0..count {
-            if cursor >= bytes.len() {
-                return Err(String::from("truncated bundle entry kind"));
-            }
-            let kind = bytes[cursor];
-            cursor += 1;
-            match kind {
+            let entry = match r.u8()? {
                 0 => {
-                    let path = read_str16(bytes, &mut cursor)?;
-                    let data = read_bytes32(bytes, &mut cursor)?;
-                    entries.push(BundleEntry::File { path, data });
+                    let path = read_str16(&mut r)?;
+                    let data = read_bytes32(&mut r)?;
+                    BundleEntry::File { path, data }
                 }
                 1 => {
-                    let font_name = read_str16(bytes, &mut cursor)?;
-                    let data = read_bytes32(bytes, &mut cursor)?;
-                    entries.push(BundleEntry::Tfm { font_name, data });
+                    let font_name = read_str16(&mut r)?;
+                    let data = read_bytes32(&mut r)?;
+                    BundleEntry::Tfm { font_name, data }
                 }
                 2 => {
-                    let font_name = read_str16(bytes, &mut cursor)?;
-                    let data = read_bytes32(bytes, &mut cursor)?;
-                    entries.push(BundleEntry::Vf { font_name, data });
+                    let font_name = read_str16(&mut r)?;
+                    let data = read_bytes32(&mut r)?;
+                    BundleEntry::Vf { font_name, data }
                 }
                 3 => {
-                    let tfm_name = read_str16(bytes, &mut cursor)?;
-                    let ps_name = read_str16(bytes, &mut cursor)?;
-                    let data = read_bytes32(bytes, &mut cursor)?;
-                    entries.push(BundleEntry::Pfb {
+                    let tfm_name = read_str16(&mut r)?;
+                    let ps_name = read_str16(&mut r)?;
+                    let data = read_bytes32(&mut r)?;
+                    BundleEntry::Pfb {
                         tfm_name,
                         ps_name,
                         data,
-                    });
+                    }
                 }
                 other => {
-                    return Err(format!("unknown bundle entry kind {other}"));
+                    return Err(format!("unknown entry kind {other}"));
                 }
-            }
+            };
+            entries.push(entry);
+        }
+        if !r.is_at_end() {
+            return Err(format!("{} unexpected trailing bytes", r.remaining()));
         }
 
         Ok(Self { entries })
     }
 }
 
+/// Upper bound on the number of entries accepted from a bundle file.
+const MAX_BUNDLE_ENTRIES: usize = 1 << 20;
+
 fn write_str16(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let len = b.len().min(u16::MAX as usize);
+    let mut len = s.len().min(u16::MAX as usize);
+    while !s.is_char_boundary(len) {
+        len -= 1;
+    }
     out.extend_from_slice(&(len as u16).to_le_bytes());
-    out.extend_from_slice(&b[..len]);
+    out.extend_from_slice(&s.as_bytes()[..len]);
 }
 
 fn write_bytes32(out: &mut Vec<u8>, data: &[u8]) {
@@ -203,37 +218,90 @@ fn write_bytes32(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-fn read_str16(bytes: &[u8], cursor: &mut usize) -> Result<String, String> {
-    if *cursor + 2 > bytes.len() {
-        return Err(String::from("truncated string length in bundle"));
-    }
-    let len = u16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]) as usize;
-    *cursor += 2;
-    if *cursor + len > bytes.len() {
-        return Err(String::from("truncated string bytes in bundle"));
-    }
-    let s = std::str::from_utf8(&bytes[*cursor..*cursor + len])
-        .map_err(|_| String::from("invalid utf-8 string in bundle"))?
-        .to_string();
-    *cursor += len;
-    Ok(s)
+fn read_str16(r: &mut ByteReader<'_>) -> Result<String, String> {
+    let len = r.u16_le()? as usize;
+    let raw = r.bytes(len)?;
+    std::str::from_utf8(raw)
+        .map(str::to_string)
+        .map_err(|_| String::from("invalid utf-8 name"))
 }
 
-fn read_bytes32(bytes: &[u8], cursor: &mut usize) -> Result<Arc<[u8]>, String> {
-    if *cursor + 4 > bytes.len() {
-        return Err(String::from("truncated payload length in bundle"));
+fn read_bytes32(r: &mut ByteReader<'_>) -> Result<Arc<[u8]>, String> {
+    let len = r.u32_le()?;
+    Ok(Arc::from(r.bytes_u64(len as u64)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> AssetBundle {
+        let mut b = AssetBundle::new();
+        b.add_file("hyphen.tex", &b"\\patterns{a1b}"[..]);
+        b.add_tfm("cmr10.tfm", &b"tfm"[..]);
+        b.add_vf("ptmr7t.vf", &b"vf"[..]);
+        b.add_pfb("cmr10", "CMR10", &b"\x80\x01pfb"[..]);
+        b
     }
-    let len = u32::from_le_bytes([
-        bytes[*cursor],
-        bytes[*cursor + 1],
-        bytes[*cursor + 2],
-        bytes[*cursor + 3],
-    ]) as usize;
-    *cursor += 4;
-    if *cursor + len > bytes.len() {
-        return Err(String::from("truncated payload bytes in bundle"));
+
+    // Reviewer reproducer `evil_len.ftxbundle` (22 bytes): a payload length of ~4 GiB made
+    // `cursor + len` wrap on wasm32 and trap.
+    #[test]
+    fn evil_lengths_are_refused() {
+        let evil = include_bytes!("../tests/data/evil_len.ftxbundle");
+        assert!(AssetBundle::from_bytes(evil).is_err());
+
+        let mut v = BUNDLE_MAGIC.to_vec();
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.push(0);
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.push(b'a');
+        v.extend_from_slice(&0xffff_fff0u32.to_le_bytes());
+        let e = AssetBundle::from_bytes(&v).unwrap_err();
+        assert!(e.contains("unexpected end of data"), "{e}");
+
+        let mut v = BUNDLE_MAGIC.to_vec();
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        let e = AssetBundle::from_bytes(&v).unwrap_err();
+        assert!(e.contains("implausible entry count"), "{e}");
+
+        let mut v = sample().to_bytes();
+        v.push(0);
+        assert!(AssetBundle::from_bytes(&v).unwrap_err().contains("trailing"));
+        assert!(AssetBundle::from_bytes(b"FTXBND0").is_err());
+        assert!(AssetBundle::from_bytes(b"FTXBND02\0\0\0\0").is_err());
     }
-    let arc: Arc<[u8]> = Arc::from(&bytes[*cursor..*cursor + len]);
-    *cursor += len;
-    Ok(arc)
+
+    #[test]
+    fn long_names_are_cut_at_a_char_boundary() {
+        let mut b = AssetBundle::new();
+        let name = "\u{e9}".repeat(40_000);
+        b.add_file(name, &b"x"[..]);
+        let back = AssetBundle::from_bytes(&b.to_bytes()).expect("round trip");
+        match &back.entries()[0] {
+            BundleEntry::File { path, .. } => assert_eq!(path.len(), 65_534),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Deterministic truncations and bit flips: every mutant parses or fails cleanly.
+    #[test]
+    fn mutated_bundles_never_panic() {
+        let good = sample().to_bytes();
+        assert_eq!(AssetBundle::from_bytes(&good).unwrap(), sample());
+        for cut in 0..good.len() {
+            assert!(AssetBundle::from_bytes(&good[..cut]).is_err(), "cut {cut}");
+        }
+        for byte in 0..good.len() {
+            for bit in 0..8 {
+                let mut v = good.clone();
+                v[byte] ^= 1 << bit;
+                let _ = AssetBundle::from_bytes(&v);
+            }
+            let mut v = good.clone();
+            let end = (byte + 4).min(v.len());
+            v[byte..end].fill(0xff);
+            let _ = AssetBundle::from_bytes(&v);
+        }
+    }
 }
