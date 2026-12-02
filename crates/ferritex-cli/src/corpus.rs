@@ -1826,7 +1826,9 @@ mod tests {
                 pass_ms: vec![100.0],
                 error: None,
                 log_pages: Some(3),
-                pdf_path: PathBuf::from("Cargo.toml"), // any existing file
+                // A path that does not exist (any more): the verdict must not depend on it.
+                pdf_path: PathBuf::from("/nonexistent/ferritex-corpus-test/paper.pdf"),
+                pdf_written: true,
             }),
             ferritex_build: Ok(ProcessRun {
                 wall_ms: 10.0,

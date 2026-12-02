@@ -84,6 +84,9 @@ pub struct PdflatexRun {
     /// Page count from the log ("Output written on X (N pages").
     pub log_pages: Option<usize>,
     pub pdf_path: PathBuf,
+    /// Whether the PDF existed when pdflatex finished (the work directory may be gone by the
+    /// time a report is printed, so this is recorded, not looked up later).
+    pub pdf_written: bool,
 }
 
 impl PdflatexRun {
@@ -91,7 +94,7 @@ impl PdflatexRun {
         self.pass_ms.iter().sum()
     }
     pub fn ok(&self) -> bool {
-        self.error.is_none() && self.pdf_path.is_file()
+        self.error.is_none() && self.pdf_written
     }
 }
 
@@ -138,6 +141,7 @@ pub fn run_pdflatex(dir: &Path, tex_name: &str) -> Result<PdflatexRun, RunError>
         pass_ms,
         error,
         log_pages,
+        pdf_written: pdf_path.is_file(),
         pdf_path,
     })
 }
@@ -284,8 +288,34 @@ impl TextSimilarity {
     }
 }
 
+/// Fold an accented Latin letter (already lowercased) to its base letter, so that a precomposed
+/// "é" and "e" + U+0301 (which the two engines' PDFs extract differently) compare equal.
+fn fold_accent(c: char) -> char {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' => 't',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        // MICRO SIGN is a compatibility form of GREEK SMALL LETTER MU (NFKC).
+        'µ' => 'μ',
+        c => c,
+    }
+}
+
 /// Split extracted PDF text into comparable words:
-/// - ligature code points (U+FB00..U+FB06) are expanded;
+/// - ligature code points (U+FB00..U+FB06) are expanded, accented Latin letters are folded to
+///   their base letter, combining accents (U+0300..U+036F) are dropped, and the micro sign is
+///   read as Greek mu, so Unicode normalization forms do not count as differences;
 /// - a token ending in a hyphen is joined with the next token (line-end hyphenation);
 /// - hyphens inside a word are dropped (`copy-on-write` -> `copyonwrite`), so explicit and
 ///   discretionary hyphens compare equal whether or not a line break falls there;
@@ -336,11 +366,11 @@ pub fn normalize_words(text: &str) -> Vec<String> {
     for tok in joined {
         let mut cur = String::new();
         for ch in tok.chars() {
-            if ch == '-' {
+            if ch == '-' || ('\u{0300}'..='\u{036F}').contains(&ch) {
                 continue;
             }
             if ch.is_alphanumeric() {
-                cur.extend(ch.to_lowercase());
+                cur.extend(ch.to_lowercase().map(fold_accent));
             } else if !cur.is_empty() {
                 words.push(std::mem::take(&mut cur));
             }
@@ -584,6 +614,9 @@ mod tests {
         );
         // A trailing hyphen before a capitalised word is not a line-end hyphenation.
         assert_eq!(normalize_words("pre- Post"), vec!["pre", "post"]);
+        // Precomposed vs. combining accents, and micro sign vs. Greek mu, compare equal.
+        assert_eq!(normalize_words("Moiré Erdős 5 µs"), normalize_words("Moire\u{301} Erdo\u{30B}s 5 μs"));
+        assert_eq!(normalize_words("Moiré"), vec!["moire"]);
     }
 
     #[test]
