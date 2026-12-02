@@ -60,3 +60,76 @@
 >> macro:->the letter x
 === ifdim_units
 >> macro:->FTTT
+=== dimexpr_misc
+>> macro:->0.66667pt,-0.33333pt,3.0pt,0.0pt,0.00003pt,-2.0pt,
+=== glueexpr
+>> macro:->2.0pt plus 4.0fil,3.0pt plus 1.0fil minus 1.0fill,0.0pt plus 1.0fil,0.5pt plus 1.0pt,2.0pt,
+=== glue_parts_v2
+>> macro:->-2.0pt,3.0pt,1,2,3.0pt,
+=== mu_glue
+>> macro:->3.0mu plus 2.0fill minus 1.0mu,6.0mu plus 4.0fill minus 2.0mu,3.0pt plus 2.0fill minus 1.0pt,0.0mu,5.0mu plus 5.0mu,
+>> macro:->-3.0mu plus -2.0fill minus -1.0mu,
+=== keyword_case
+>> macro:->1.0pt plus 2.0fill minus 3.0pt,
+>> macro:->1.0pt plus 1.0fil,
+>> macro:->1.0pt plus 1.0filll,
+=== dim_limits
+>> macro:->16383.99998pt,
+>> macro:->16383.99998pt,
+>> macro:->16383.99998pt,
+>> macro:->-16383.99998pt,
+>> macro:->2.0pt,
+>> macro:->16383.99998pt,
+>> macro:->16383.99998pt,
+=== dim_mag
+>> macro:->36.135pt,
+>> macro:->21.33955pt,
+>> macro:->1.5pt,
+=== dim_em_fonts
+>> macro:->11.49994pt,
+>> macro:->6.66666pt,
+>> macro:->15.94449pt,
+=== the_fontdimen_v2
+>> macro:->0.25pt,3.33333pt,4.44444pt,7.97224pt,7.50002pt,4.30554pt,1.94444pt,2.11945pt,
+=== coerce_mu
+>> macro:->196608,
+>> macro:->3.0pt,
+>> macro:->3.0mu,
+=== glue_neg
+>> macro:->-1.0pt plus -2.0fil minus -3.0pt,
+>> macro:->-2.0pt plus -4.0fil minus -6.0pt,
+>> macro:->1.0pt plus 2.0fil,
+>> macro:->1.0pt,
+=== arith_divide_glue
+>> macro:->3.33333pt plus 2.33333pt minus 1.66666fil,
+>> macro:->-6.66666pt plus -4.66666pt minus -3.33331fil,
+>> macro:->-3.33333pt plus -2.33333pt,
+=== print_scaled
+>> macro:->0.00002pt,
+>> macro:->0.00002pt,
+>> macro:->-0.00002pt,
+>> macro:->0.99998pt,
+>> macro:->12.34567pt,
+>> macro:->-0.5pt,
+>> macro:->0.49998pt,
+=== dimen_from_int
+>> macro:->0.00005pt,
+>> macro:->0.00009pt,
+>> macro:->-3.0pt,
+>> macro:->11.0pt,
+>> macro:->0.0pt,
+=== optspace_units
+>> macro:->the letter x
+>> macro:->the letter x
+>> macro:->the letter x
+>> macro:->the letter x
+>> macro:->the letter x
+>> macro:->the letter x
+=== illegal_unit
+>> macro:->3.0pt,
+>> macro:->3.0pt,
+>> macro:->3.0mu,
+>> macro:->3.0mu,
+=== dimen_px
+>> macro:->2.0075pt,
+>> macro:->3.0pt,

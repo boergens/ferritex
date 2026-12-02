@@ -19,12 +19,15 @@ use crate::span::{FileId, SourceSpan};
 /// `ferritex-vm` are inserted or reordered (primitive bindings are stored as raw `PrimId`
 /// discriminants). Older files are then refused with a "regenerate it" message instead of
 /// silently binding control sequences to the wrong primitives.
-pub const FORMAT_VERSION: u32 = 4;
-const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT04";
+///
+/// Version 5: muskips hold mu units (not sp), registers above 4095 moved to their own slots
+/// (`eqtb::reg_slot`), and dimensions are computed with TeX's exact arithmetic.
+pub const FORMAT_VERSION: u32 = 5;
+const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT05";
 const FORMAT_MAGIC_FAMILY: &[u8; 6] = b"FTXFMT";
 /// Magic, `u64` payload length, `u64` payload checksum.
 const FORMAT_HEADER_LEN: usize = 8 + 8 + 8;
-const FORMAT_CHECKSUM_SEED: u64 = 0x4654_5846_4d54_3034;
+const FORMAT_CHECKSUM_SEED: u64 = 0x4654_5846_4d54_3035;
 
 /// Upper bound for control sequence names, macros and tokens per list in a format file.
 const MAX_FORMAT_ITEMS: usize = 1 << 24;
@@ -131,7 +134,9 @@ impl FormatSnapshot {
         for idx in 0..1280 {
             write_i32(&mut out, *self.eqtb.char_codes.get(idx));
         }
-        let nz_counts: Vec<(u16, i32)> = (0..CountReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.counts.capacity().max(CountReg::TOTAL_SLOTS);
+        let nz_counts: Vec<(u16, i32)> = (0..slots)
             .filter_map(|idx| {
                 let v = self.eqtb.count(idx);
                 (v != 0).then_some((idx as u16, v))
@@ -143,7 +148,9 @@ impl FormatSnapshot {
             write_i32(&mut out, v);
         }
 
-        let nz_dimens: Vec<(u16, i32)> = (0..DimenReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.dimens.capacity().max(DimenReg::TOTAL_SLOTS);
+        let nz_dimens: Vec<(u16, i32)> = (0..slots)
             .filter_map(|idx| {
                 let v = self.eqtb.dimen(idx).sp();
                 (v != 0).then_some((idx as u16, v))
@@ -155,7 +162,9 @@ impl FormatSnapshot {
             write_i32(&mut out, v);
         }
 
-        let nz_skips: Vec<(u16, GlueSpec)> = (0..SkipReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.skips.capacity().max(SkipReg::TOTAL_SLOTS);
+        let nz_skips: Vec<(u16, GlueSpec)> = (0..slots)
             .filter_map(|idx| {
                 let g = self.eqtb.skip(idx);
                 (g != GlueSpec::ZERO).then_some((idx as u16, g))
@@ -167,7 +176,9 @@ impl FormatSnapshot {
             encode_glue(&mut out, g);
         }
 
-        let nz_muskips: Vec<(u16, GlueSpec)> = (0..MuskipReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.muskips.capacity().max(MuskipReg::TOTAL_SLOTS);
+        let nz_muskips: Vec<(u16, GlueSpec)> = (0..slots)
             .filter_map(|idx| {
                 let g = self.eqtb.muskip(idx);
                 (g != GlueSpec::ZERO).then_some((idx as u16, g))
@@ -179,7 +190,9 @@ impl FormatSnapshot {
             encode_glue(&mut out, g);
         }
 
-        let nz_toks: Vec<(u16, &Arc<Vec<Token>>)> = (0..ToksReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.toks.capacity().max(ToksReg::TOTAL_SLOTS);
+        let nz_toks: Vec<(u16, &Arc<Vec<Token>>)> = (0..slots)
             .filter_map(|idx| self.eqtb.toks(idx).map(|t| (idx as u16, t)))
             .collect();
         write_u32(&mut out, nz_toks.len() as u32);
@@ -188,7 +201,9 @@ impl FormatSnapshot {
             encode_tokens(&mut out, t);
         }
 
-        let nz_boxes: Vec<(u16, &Arc<BoxRegData>)> = (0..4096)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.boxes.capacity().max(4096);
+        let nz_boxes: Vec<(u16, &Arc<BoxRegData>)> = (0..slots)
             .filter_map(|idx| self.eqtb.box_reg(idx).map(|b| (idx as u16, b)))
             .collect();
         write_u32(&mut out, nz_boxes.len() as u32);

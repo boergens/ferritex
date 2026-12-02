@@ -491,6 +491,38 @@ impl ToksReg {
     pub const TOTAL_SLOTS: usize = 4128;
 }
 
+/// The largest e-TeX register number (`\count`, `\dimen`, `\skip`, `\muskip`, `\toks`, `\box`).
+pub const MAX_REG_NUM: usize = 32767;
+
+/// First table slot of the registers numbered 4096 and above.
+pub const HIGH_REG_BASE: usize = 8192;
+
+/// Table slot of register `n` (`0..=MAX_REG_NUM`) in the count, dimen, skip, muskip and toks
+/// tables. Registers below 4096 use their own number; higher ones live above all internal
+/// parameters (which occupy `4096..HIGH_REG_BASE`), so no register aliases a parameter.
+/// Box registers have no parameters and use `n` directly.
+#[inline]
+pub const fn reg_slot(n: usize) -> usize {
+    if n < 4096 {
+        n
+    } else {
+        n - 4096 + HIGH_REG_BASE
+    }
+}
+
+/// Inverse of [`reg_slot`]: the register number stored in `slot`, or `None` for the slot of an
+/// internal parameter.
+#[inline]
+pub const fn slot_reg(slot: usize) -> Option<usize> {
+    if slot < 4096 {
+        Some(slot)
+    } else if slot >= HIGH_REG_BASE {
+        Some(slot - HIGH_REG_BASE + 4096)
+    } else {
+        None
+    }
+}
+
 /// Control sequence resolution inside `Eqtb`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum CsBinding {

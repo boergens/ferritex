@@ -88,3 +88,44 @@
 >> macro:->7,
 === number_spaces
 >> macro:->12,12,1\relax 2,1 2,
+=== arith_overflow
+>> macro:->16000.0pt,
+>> macro:->5,
+>> macro:->32000.0pt,
+>> macro:->-2147483648,
+>> macro:->65536,
+=== numexpr_overflow
+>> macro:->0,
+>> macro:->0,
+>> macro:->0,
+>> macro:->65536,
+>> macro:->0,
+=== numexpr_misc
+>> macro:->14,11,-11,-11,6,0,
+=== regs_high
+>> macro:->7,8,8,3.0pt,1.0pt plus 1.0fil,ab,200,
+=== bad_register
+>> macro:->5,
+>> macro:->6,
+=== num_constants
+>> macro:->2147483647,2147483647,2147483647,2147483647,2147483647,10bC,0,97,123,
+=== num_hex_letters
+>> macro:->161,
+>> macro:->161,
+=== the_codes
+>> macro:->11,0,999,29025,98,66,0,28721,
+=== missing_number
+>> macro:->0,
+>> macro:->0.0pt,
+>> macro:->0,
+=== the_params_v2
+>> macro:->92,0,1000,10.0pt,0.0pt plus 1.0fil,12.0pt plus 3.0pt minus 9.0pt,2,1.00375pt,
+=== num_romannumeral
+>> macro:->mcmlxxxiv,,,x,
+=== arith_advance_by
+>> macro:->15,
+=== toks_assign
+>> macro:->a b,
+>> macro:->c,
+>> macro:->[],
+>> macro:->x,

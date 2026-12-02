@@ -68,3 +68,29 @@
 \count5000=7 \count6000=9 \edef\r{\the\count5000,}\S\r
 === number_spaces
 \edef\r{\number 1 2,\number 1  2,\number 1\relax 2,\number\numexpr 1\relax\space 2,}\S\r
+=== arith_overflow
+\dimen0=16000pt \multiply\dimen0 by 2 \edef\r{\the\dimen0,}\S\r \count1=5 \divide\count1 by 0 \edef\r{\the\count1,}\S\r \dimen0=16000pt \advance\dimen0 by 16000pt \edef\r{\the\dimen0,}\S\r \count1=2147483647 \advance\count1 by 1 \edef\r{\the\count1,}\S\r \count1=65536 \multiply\count1 by 65536 \edef\r{\the\count1,}\S\r
+=== numexpr_overflow
+\count1=\numexpr 2147483647+1\relax \edef\r{\the\count1,}\S\r \count1=\numexpr 7/0\relax \edef\r{\the\count1,}\S\r \count1=\numexpr -2147483647-1\relax \edef\r{\the\count1,}\S\r \count1=\numexpr 65536*65536/65536\relax \edef\r{\the\count1,}\S\r \count1=\numexpr 2147483647/2*2\relax \edef\r{\the\count1,}\S\r
+=== numexpr_misc
+\edef\r{\number\numexpr 2*(3+4)\relax,\number\numexpr ((1+2)*(3+4))/2\relax,\number\numexpr -7*3/2\relax,\number\numexpr 7*-3/2\relax,\number\numexpr 1 + 2 * 3 - 4 / 3\relax,\number\numexpr\count1\relax,}\S\r
+=== regs_high
+\count32767=7 \countdef\c=5000 \c=8 \dimen4096=3pt \skip30000=1pt plus 1fil \toks4500={ab} \edef\r{\the\count32767,\the\c,\the\count5000,\the\dimen4096,\the\skip30000,\the\toks4500,\the\tolerance,}\S\r
+=== bad_register
+\count32768=5 \edef\r{\the\count0,}\S\r \count-1=6 \edef\r{\the\count0,}\S\r
+=== num_constants
+\edef\r{\number"7FFFFFFF,\number'17777777777,\number"80000000,\number'20000000000,\number 2147483648,\number"AbC,\number`\^^@,\number`\a,\number`\{,}\S\r
+=== num_hex_letters
+\catcode`\A=12 \edef\r{\number"A1,}\S\r \catcode`\A=11 \edef\r{\number"A1,}\S\r
+=== the_codes
+\edef\r{\the\catcode`\a,\the\catcode`\\,\the\sfcode`A,\the\mathcode`a,\the\lccode`B,\the\uccode`b,\the\delcode`.,\the\mathcode`1,}\S\r
+=== missing_number
+\count1=x \edef\r{\the\count1,}\S\r \dimen0=pt \edef\r{\the\dimen0,}\S\r \count1=\tenrm \edef\r{\the\count1,}\S\r
+=== the_params_v2
+\edef\r{\the\escapechar,\the\fam,\the\mag,\the\topskip,\the\parfillskip,\the\abovedisplayskip,\the\eTeXversion,\the\pdfpxdimen,}\S\r
+=== num_romannumeral
+\edef\r{\romannumeral 1984,\romannumeral\count1,\romannumeral-5,\romannumeral 0 x,}\S\r
+=== arith_advance_by
+\count1=1 \advance\count1 by 2 \advance\count1 3 \advance\count1 BY 4 \advance \count1by5 \edef\r{\the\count1,}\S\r
+=== toks_assign
+\toks1={a b} \toks2\toks1 \edef\r{\the\toks2,}\S\r \toks3= \relax {c} \edef\r{\the\toks3,}\S\r \toks4={} \edef\r{[\the\toks4],}\S\r \everypar={x}\toks5=\everypar \edef\r{\the\toks5,}\S\r \everypar{}
