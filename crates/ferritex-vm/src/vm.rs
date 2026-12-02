@@ -3679,11 +3679,16 @@ impl<'a> TexVm<'a> {
         // below `saved_stack_len` stay put while the list is expanded.
         self.pop_finished_token_frames();
         let saved_stack_len = self.input_stack.len();
+        // The list ends with the `}` that closed it in the source (tex.web §473 `scan_toks`
+        // stops at the matching right brace), so that a scanner at the very end
+        // (`\edef\r{\the\count1}`) stops there instead of reading past the list.
+        let span = raw_tokens.last().map_or(SourceSpan::default(), |t| t.span);
+        let mut raw_tokens = raw_tokens;
+        raw_tokens.push(Token::new(TokenKind::Char { ch: '}', cat: CatCode::EndGroup }, span));
         self.push_tokens(raw_tokens);
         let mut expanded = Vec::new();
-        let mut safety = 0usize;
-        while self.input_stack.len() > saved_stack_len && safety < 4_096 {
-            safety += 1;
+        let mut depth = 0usize;
+        while self.input_stack.len() > saved_stack_len {
             let Some(top) = self.input_stack.last_mut() else {
                 break;
             };
@@ -3693,7 +3698,24 @@ impl<'a> TexVm<'a> {
             };
             match self.expand_token_once(tok) {
                 Ok(repl) => self.push_tokens(repl),
-                Err(unexp) => expanded.push(unexp),
+                Err(unexp) => {
+                    match unexp.kind {
+                        TokenKind::Char { cat: CatCode::BeginGroup, .. } => depth += 1,
+                        TokenKind::Char { cat: CatCode::EndGroup, .. } => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    expanded.push(unexp);
+                    // Runaway expansion (`\edef\a{\b}` with `\def\b{x\b}`) fills TeX's memory.
+                    if expanded.len() > self.guard.limits.main_memory {
+                        self.overflow("main memory size", self.guard.limits.main_memory);
+                        break;
+                    }
+                }
             }
         }
         while self.input_stack.len() > saved_stack_len {
