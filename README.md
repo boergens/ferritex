@@ -14,6 +14,9 @@ against pdfTeX.
 Live demo: <https://ferritex-live.pages.dev>. The WebAssembly build compiles a LaTeX document in your
 browser while a slider changes one `\vspace`.
 
+Contributors (human or AI) start with [HANDOVER.md](HANDOVER.md): how the work is checked
+against pdflatex, a map of the code, and the work queue.
+
 ## What works today
 
 Numbers measured on 2026-12-02 on the repository's test documents (Linux, release build).
