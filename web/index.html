@@ -636,7 +636,7 @@ runtimeSelect.addEventListener('change', () => {
 
 templateSelect.addEventListener('change', async () => {
   const name = templateSelect.value;
-  const res = await fetch(`/api/template?name=${encodeURIComponent(name)}`);
+  const res = await fetch(`/api/template?name=${encodeURIComponent(name)}`, { method: 'POST', body: '' });
   if (!res.ok) return;
   const data = await res.json();
   currentFilename = data.filename || 'manuscript.tex';
@@ -686,7 +686,7 @@ viewer.addEventListener('click', (ev) => {
 
 (async () => {
   initWorker();
-  const res = await fetch('/api/init');
+  const res = await fetch('/api/init', { method: 'POST', body: '' });
   const data = await res.json();
   currentFilename = data.filename || 'manuscript.tex';
   editor.value = data.source;
