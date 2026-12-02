@@ -19,12 +19,15 @@ use crate::span::{FileId, SourceSpan};
 /// `ferritex-vm` are inserted or reordered (primitive bindings are stored as raw `PrimId`
 /// discriminants). Older files are then refused with a "regenerate it" message instead of
 /// silently binding control sequences to the wrong primitives.
-pub const FORMAT_VERSION: u32 = 4;
-const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT04";
+///
+/// Version 5: muskips hold mu units (not sp), registers above 4095 moved to their own slots
+/// (`eqtb::reg_slot`), and dimensions are computed with TeX's exact arithmetic.
+pub const FORMAT_VERSION: u32 = 5;
+const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT05";
 const FORMAT_MAGIC_FAMILY: &[u8; 6] = b"FTXFMT";
 /// Magic, `u64` payload length, `u64` payload checksum.
 const FORMAT_HEADER_LEN: usize = 8 + 8 + 8;
-const FORMAT_CHECKSUM_SEED: u64 = 0x4654_5846_4d54_3034;
+const FORMAT_CHECKSUM_SEED: u64 = 0x4654_5846_4d54_3035;
 
 /// Upper bound for control sequence names, macros and tokens per list in a format file.
 const MAX_FORMAT_ITEMS: usize = 1 << 24;
