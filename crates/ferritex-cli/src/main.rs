@@ -9,7 +9,7 @@ use std::time::Instant;
 use ferritex_core::FormatSnapshot;
 use ferritex_layout::IncrementalEngine;
 use ferritex_pdf::write_pdf_report;
-use ferritex_render::{serialize_live_delta_json, write_synctex};
+use ferritex_render::write_synctex;
 use ferritex_vfs::{native::NativeVfs, AssetBundle, VirtualFileSystem};
 use ferritex_vm::Severity;
 
@@ -35,7 +35,7 @@ fn print_usage() {
            ferritex initex [plain.tex] [-o plain.rtexfmt]\n  \
            ferritex build <input.tex> [--fmt plain.rtexfmt] [--jobname name] [--synctex] [-o output.pdf]\n  \
            ferritex bundle [-o web/texlive-core.ftxbundle] [--no-pfb]\n  \
-           ferritex bench [--sections 40]\n  \
+           ferritex bench [--sections 40] [--runs 3] [--out-dir DIR]\n  \
            ferritex corpus [--count 30] [--with-pdflatex] [--out-dir DIR]\n  \
            ferritex serve [input.tex] [--port 8420]"
     );
@@ -423,166 +423,495 @@ fn cmd_bundle(args: &[String]) {
 
 fn cmd_bench(args: &[String]) {
     let mut sections = 40usize;
+    let mut runs = 3usize;
+    let mut out_dir: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--sections" && i + 1 < args.len() {
-            sections = args[i + 1].parse().unwrap_or(40);
+            sections = args[i + 1].parse().unwrap_or(40).max(1);
+            i += 2;
+        } else if args[i] == "--runs" && i + 1 < args.len() {
+            runs = args[i + 1].parse().unwrap_or(3).max(1);
+            i += 2;
+        } else if args[i] == "--out-dir" && i + 1 < args.len() {
+            out_dir = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else {
-            i += 1;
+            eprintln!("bench: unknown argument '{}'", args[i]);
+            std::process::exit(2);
         }
     }
 
-    let base_doc = paper_gen::generate_arxiv_benchmark_paper(sections, "2.0mm");
+    use corpus::reference;
+    use corpus::{Check, EditSample, OracleComparison};
+
+    let base = paper_gen::BenchPaper::new(sections);
+    let base_doc = base.render();
     let vfs = NativeVfs::new(".");
+    let work = reference::WorkDir::new("bench", out_dir.as_deref()).unwrap_or_else(|e| {
+        eprintln!("bench: cannot create work directory: {e}");
+        std::process::exit(2);
+    });
+    let mut checks: Vec<Check> = Vec::new();
+    let rule = "=".repeat(104);
+    let thin = "-".repeat(104);
 
-    println!("================================================================================");
-    println!(" Ferritex v0.2 Incremental Benchmark (arXiv Manuscript, {sections} sections)");
-    println!("================================================================================");
-
-    let pdflatex_ms = measure_system_pdflatex(&base_doc);
-
-    let mut engine = IncrementalEngine::new(&vfs);
-    let cold_upd = engine.compile_cold(base_doc.as_bytes(), &vfs);
-    let total_pages = cold_upd.stats.total_pages;
-    let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
-
+    println!("{rule}");
     println!(
-        "Document size        : {:.1} KB ({total_pages} pages, {} .tfm fonts, {} Liang patterns)",
-        base_doc.len() as f64 / 1024.0,
-        engine.fonts.loaded_real_tfms,
-        engine.hyphenation.pattern_count()
+        " Ferritex benchmark: synthetic {sections}-section paper (article + amsmath, {:.1} KB of source; not an arXiv paper)",
+        base_doc.len() as f64 / 1024.0
     );
-    if let Some(pdf_ms) = pdflatex_ms {
-        println!("System pdflatex cold : {:>8.2} ms", pdf_ms);
+    println!("{rule}");
+    let pdflatex_version = system_pdflatex_version();
+    println!(
+        "Tools: pdflatex: {} | pdftotext: {} | pdfinfo: {} | process timings: {runs} run(s) each",
+        pdflatex_version.as_deref().unwrap_or("NOT FOUND"),
+        if reference::tool_available("pdftotext", "-v") { "found" } else { "NOT FOUND" },
+        if reference::tool_available("pdfinfo", "-v") { "found" } else { "NOT FOUND" },
+    );
+
+    // [1] End-to-end cold builds in separate processes.
+    println!("{thin}");
+    println!("[1] Cold build of the whole document, separate processes, wall clock (min / median of {runs})");
+    println!("    Both include process start-up, loading fonts (and pdflatex's format) and writing the PDF.");
+    let pdflatex = measure_system_pdflatex(&base_doc, &work.path, runs, pdflatex_version.is_some());
+    let mut pdflatex_median = None;
+    match &pdflatex {
+        PdflatexBench::Missing => {
+            println!("    pdflatex       : not found on PATH -- no reference timing, no output comparison");
+        }
+        PdflatexBench::Failed(err) => {
+            println!("    pdflatex       : FAILED: {err}");
+            checks.push(Check::new("pdflatex compiles the benchmark document", false, err.clone()));
+        }
+        PdflatexBench::Ok { totals, first_pass, passes, .. } => {
+            pdflatex_median = Some(reference::median(totals));
+            println!(
+                "    pdflatex       : {:>8.1} / {:>8.1} ms  ({passes} passes; a 2nd pass is needed to resolve \\cite; 1st pass alone {:.1} / {:.1} ms)",
+                min_of(totals),
+                reference::median(totals),
+                min_of(first_pass),
+                reference::median(first_pass)
+            );
+            checks.push(Check::new(
+                "pdflatex compiles the benchmark document",
+                true,
+                format!("{passes} passes"),
+            ));
+        }
     }
-    println!(
-        "Ferritex cold build  : {:>8.2} ms  (captured {} CoW page checkpoints)",
-        cold_ms,
-        engine.timeline.checkpoints().len()
-    );
-    println!("--------------------------------------------------------------------------------");
-    println!(
-        "{:<34} | {:>9} | {:>10} | {:>9} | {:>12}",
-        "Dynamic Edit Scenario", "FirstPg", "Total+SVG", "ResumePg", "Early Cutoff"
-    );
-    println!("--------------------------------------------------------------------------------");
+    let exe = std::env::current_exe().ok();
+    let mut ftx_times = Vec::new();
+    let mut ftx_failure: Option<String> = None;
+    let mut ftx_pdf: Option<PathBuf> = None;
+    for run in 0..runs {
+        let Some(exe) = &exe else {
+            ftx_failure = Some("cannot locate the ferritex binary (current_exe)".into());
+            break;
+        };
+        let dir = work.path.join(format!("ferritex-run{}", run + 1));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(dir.join("bench.tex"), &base_doc))
+        {
+            ftx_failure = Some(format!("cannot write {}: {e}", dir.display()));
+            break;
+        }
+        match reference::run_ferritex_build(exe, &dir, "bench.tex", "bench.pdf") {
+            Ok(r) if r.success && dir.join("bench.pdf").is_file() => {
+                ftx_times.push(r.wall_ms);
+                ftx_pdf = Some(dir.join("bench.pdf"));
+            }
+            Ok(r) => {
+                ftx_failure = Some(format!(
+                    "exit {:?}: {}",
+                    r.exit_code,
+                    reference::first_output_line(&r)
+                ));
+                break;
+            }
+            Err(e) => {
+                ftx_failure = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    match &ftx_failure {
+        None => {
+            println!(
+                "    ferritex build : {:>8.1} / {:>8.1} ms",
+                min_of(&ftx_times),
+                reference::median(&ftx_times)
+            );
+            if let Some(p) = pdflatex_median {
+                println!(
+                    "    ratio of medians pdflatex / ferritex build: {:.1}x -- equal work only if the outputs match, see [3]",
+                    p / reference::median(&ftx_times).max(0.001)
+                );
+            }
+        }
+        Some(err) => println!("    ferritex build : FAILED: {err}"),
+    }
 
-    let scenarios: Vec<(&str, String)> = vec![
+    // [2] In-process numbers for the same document.
+    println!("{thin}");
+    println!("[2] Ferritex in-process, same document (one run)");
+    let index_t0 = Instant::now();
+    let _ = vfs.read_tfm("cmr10");
+    let index_ms = index_t0.elapsed().as_secs_f64() * 1000.0;
+    let t0 = Instant::now();
+    let mut engine = IncrementalEngine::new(&vfs);
+    let engine_new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cold_upd = engine.compile_cold(base_doc.as_bytes(), &vfs);
+    let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
+    let ftx_pages = engine.pages().len();
+    let pdf_t0 = Instant::now();
+    let pdf_bytes =
+        ferritex_pdf::write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(&vfs));
+    let pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
+    let svg_t0 = Instant::now();
+    for p in engine.pages() {
+        let _svg = ferritex_render::render_page_svg_with_vfs(p, Some(&vfs));
+    }
+    let svg_all_ms = svg_t0.elapsed().as_secs_f64() * 1000.0;
+    let diags = corpus::DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
+    println!(
+        "    {:<60}: {index_ms:>8.2} ms",
+        "TeX Live file index from ls-R (first lookup, once per process)"
+    );
+    println!(
+        "    {:<60}: {engine_new_ms:>8.2} ms",
+        format!(
+            "engine construction (TFM fonts, {} hyphenation patterns)",
+            engine.hyphenation.pattern_count()
+        )
+    );
+    println!(
+        "    {:<60}: {cold_ms:>8.2} ms",
+        format!(
+            "cold compile ({ftx_pages} pages, {} checkpoints)",
+            engine.timeline.checkpoints().len()
+        )
+    );
+    println!(
+        "    {:<60}: {pdf_ms:>8.2} ms",
+        format!("PDF write ({:.0} KB, fonts embedded)", pdf_bytes.len() as f64 / 1024.0)
+    );
+    println!(
+        "    {:<60}: {:>8.2} ms",
+        "sum (compare with `ferritex build` in [1])",
+        index_ms + engine_new_ms + cold_ms + pdf_ms
+    );
+    println!(
+        "    {:<60}: {svg_all_ms:>8.2} ms",
+        format!("(not in the sum) SVG of all {ftx_pages} pages")
+    );
+    println!(
+        "    Ferritex diagnostics: {} error(s), {} warning(s){}",
+        diags.errors,
+        diags.warnings,
+        diags
+            .first_error
+            .as_deref()
+            .map(|e| format!("; first error {e}"))
+            .unwrap_or_default()
+    );
+    checks.push(Check::new(
+        "Ferritex compiles the benchmark document without errors",
+        diags.errors == 0 && ftx_failure.is_none(),
+        match (&ftx_failure, &diags.first_error) {
+            (Some(f), _) => format!("`ferritex build` failed: {f}"),
+            (None, Some(e)) => format!("{} error(s), first: {e}", diags.errors),
+            (None, None) => format!("`ferritex build` exit 0, in-process {ftx_pages} pages"),
+        },
+    ));
+
+    // [3] Output comparison.
+    println!("{thin}");
+    println!("[3] Output compared with pdflatex's");
+    match (&pdflatex, &ftx_pdf) {
+        (PdflatexBench::Ok { pdf, log_pages, .. }, Some(ftx_pdf)) => {
+            let fid = reference::compare_pdfs(ftx_pdf, pdf, Some(ftx_pages), *log_pages);
+            match (fid.ferritex_pages, fid.pdflatex_pages) {
+                (Some(f), Some(p)) => {
+                    println!("    pages              : ferritex {f}, pdflatex {p}");
+                    checks.push(Check::new(
+                        "Page count equal to pdflatex's",
+                        f.abs_diff(p) <= reference::MAX_PAGE_COUNT_DIFF,
+                        format!("ferritex {f}, pdflatex {p}"),
+                    ));
+                }
+                _ => checks.push(Check::not_run("Page count equal to pdflatex's", "page count unknown")),
+            }
+            match &fid.text {
+                Some(Ok(t)) => {
+                    println!(
+                        "    words (pdftotext)  : ferritex {}, pdflatex {}, common in order {}",
+                        t.candidate_words, t.reference_words, t.common_in_order
+                    );
+                    println!(
+                        "    recall / precision : {:.3} / {:.3}   (share of pdflatex's words found in order in Ferritex's text / the converse)",
+                        t.recall(),
+                        t.precision()
+                    );
+                    checks.push(Check::new(
+                        "Text close to pdflatex's",
+                        t.recall() >= reference::MIN_TEXT_RECALL
+                            && t.precision() >= reference::MIN_TEXT_PRECISION,
+                        format!(
+                            "recall {:.3}, precision {:.3} (need >= {} and >= {})",
+                            t.recall(),
+                            t.precision(),
+                            reference::MIN_TEXT_RECALL,
+                            reference::MIN_TEXT_PRECISION
+                        ),
+                    ));
+                }
+                Some(Err(why)) => {
+                    println!("    text               : not compared ({why})");
+                    checks.push(Check::not_run("Text close to pdflatex's", why.clone()));
+                }
+                None => checks.push(Check::not_run("Text close to pdflatex's", "not run")),
+            }
+        }
+        (PdflatexBench::Missing, _) => {
+            println!("    not compared: pdflatex not found on PATH");
+            checks.push(Check::not_run("Output close to pdflatex's", "pdflatex not found on PATH"));
+        }
+        (PdflatexBench::Failed(_), _) => {
+            println!("    not compared: pdflatex failed (see [1])");
+            checks.push(Check::not_run("Output close to pdflatex's", "pdflatex failed"));
+        }
+        (_, None) => {
+            println!("    not compared: `ferritex build` produced no PDF (see [1])");
+            checks.push(Check::not_run("Output close to pdflatex's", "no Ferritex PDF"));
+        }
+    }
+
+    // [4] Incremental edits.
+    println!("{thin}");
+    println!("[4] Incremental edits, in-process. Each row edits the source left by the row above; the same");
+    println!("    source is then compiled cold in a fresh engine and compared page by page (\"vs cold\").");
+    println!("    kept = pages before the edit, reused unchanged | recomp = pages typeset again |");
+    println!("    cutoff = old pages after the edit reused because early cutoff fired | total = compile + SVG delta");
+    let mut planted = base.clone();
+    planted.plant_newpage = true;
+    let variants = [
         (
-            "Mid-paper \\vspace{2mm -> -4mm}",
-            paper_gen::generate_arxiv_benchmark_paper(sections, "-4.0mm"),
+            "A: no planted \\newpage (the default document)".to_string(),
+            base.clone(),
         ),
         (
-            "Mid-paper \\vspace{-4mm -> 6mm}",
-            paper_gen::generate_arxiv_benchmark_paper(sections, "6.0mm"),
-        ),
-        (
-            "Mid-paper \\vspace{6mm -> 42mm}",
-            paper_gen::generate_arxiv_benchmark_paper(sections, "42.0mm"),
-        ),
-        (
-            "Page 1 \\vspace{2mm -> -2mm}",
-            base_doc
-                .replacen("\\vspace{2mm}", "\\vspace{-2mm}", 1)
-                .replace("\\vspace{2.0mm}", "\\vspace{42.0mm}"),
-        ),
-        (
-            "Final-page \\vspace{2mm -> 8mm}",
-            {
-                let cur = base_doc
-                    .replacen("\\vspace{2mm}", "\\vspace{-2mm}", 1)
-                    .replace("\\vspace{2.0mm}", "\\vspace{42.0mm}");
-                let pos = cur.rfind("\\vspace{2mm}").expect("tail vspace");
-                let mut edited = String::with_capacity(cur.len() + 4);
-                edited.push_str(&cur[..pos]);
-                edited.push_str("\\vspace{8mm}");
-                edited.push_str(&cur[pos + "\\vspace{2mm}".len()..]);
-                edited
-            },
+            format!(
+                "B: \\newpage planted before section {} (page boundaries after it line up again)",
+                planted.appendix_section()
+            ),
+            planted,
         ),
     ];
-
-    let mut max_total_ms = 0.0f64;
-    for (label, doc_variant) in &scenarios {
-        let upd = engine.compile_incremental(doc_variant.as_bytes(), &vfs);
-        let mut svg_render_us = 0u64;
-        let _delta_json = serialize_live_delta_json(&upd, engine.pages(), &mut svg_render_us);
-
-        let first_pg_ms = upd.stats.timings.first_page_ready_us as f64 / 1000.0;
-        let total_with_render_ms =
-            (upd.stats.timings.total_compile_us + svg_render_us) as f64 / 1000.0;
-        max_total_ms = max_total_ms.max(total_with_render_ms);
-
-        let mut oracle = IncrementalEngine::new(&vfs);
-        oracle.compile_cold(doc_variant.as_bytes(), &vfs);
-        assert_eq!(
-            engine.pages().len(),
-            oracle.pages().len(),
-            "page count mismatch vs cold oracle on scenario {label}"
+    let mut all_rows: Vec<(String, EditSample, OracleComparison)> = Vec::new();
+    for (vname, paper) in &variants {
+        let (cold_ms, pages, rows) = run_edit_variant(paper, &vfs);
+        println!("    Variant {vname}: cold compile {cold_ms:.2} ms, {pages} pages");
+        println!(
+            "    {:<38} | {:>7} | {:>8} | {:>6} | {:>8} | {:>8} | {:>4} | {:>6} | {:>6} | {}",
+            "Edit", "1st pg", "compile", "SVG", "total ms", "cold ms", "kept", "recomp", "cutoff", "vs cold"
         );
-        for (idx, (inc_p, cold_p)) in engine.pages().iter().zip(oracle.pages().iter()).enumerate() {
-            assert_eq!(
-                inc_p.content_hash,
-                cold_p.content_hash,
-                "visual hash mismatch on page {} in scenario {label}",
-                idx + 1
+        for (label, sample, cold_same_ms, cmp) in &rows {
+            let verdict = if !cmp.layout_equal() {
+                format!(
+                    "LAYOUT DIFFERS ({})",
+                    cmp.first_layout_difference.as_deref().unwrap_or("?")
+                )
+            } else if !cmp.spans_equal() {
+                format!("layout equal, spans differ on {} page(s)", cmp.span_mismatch_pages.len())
+            } else {
+                "equal".to_string()
+            };
+            let slower = if sample.total_ms() > *cold_same_ms { "*" } else { " " };
+            println!(
+                "    {:<38} | {:>7.2} | {:>8.2} | {:>6.2} | {:>7.2}{slower} | {:>8.2} | {:>4} | {:>6} | {:>6} | {}",
+                label,
+                sample.first_page_ms,
+                sample.compile_ms,
+                sample.svg_ms,
+                sample.total_ms(),
+                cold_same_ms,
+                sample.kept_before_edit,
+                sample.recompiled,
+                sample.reused_by_cutoff,
+                verdict
             );
+            all_rows.push((format!("{}: {label}", &vname[..1]), *sample, cmp.clone()));
         }
-
-        let cutoff_str = if upd.stats.cutoff_triggered {
-            format!("{}p reused", upd.stats.pages_reused_via_cutoff)
-        } else {
-            format!("{}p reused", upd.stats.resumed_from_page)
-        };
-        println!(
-            "{:<34} | {:>6.2} ms | {:>7.2} ms | {:>8} | {:>12}",
-            label,
-            first_pg_ms,
-            total_with_render_ms,
-            format!("P{}", upd.stats.resumed_from_page),
-            cutoff_str
-        );
+    }
+    println!("    * = the incremental update took longer than a cold compile of the same source");
+    let n = all_rows.len();
+    let layout_ok = all_rows.iter().filter(|r| r.2.layout_equal()).count();
+    let spans_ok = all_rows.iter().filter(|r| r.2.spans_equal()).count();
+    let first_layout_bad = all_rows.iter().find(|r| !r.2.layout_equal());
+    let first_span_bad = all_rows.iter().find(|r| !r.2.spans_equal());
+    checks.push(Check::new(
+        "Incremental == cold compile (page layout, spans ignored)",
+        layout_ok == n,
+        match first_layout_bad {
+            None => format!("{layout_ok}/{n} edits"),
+            Some((l, _, c)) => format!(
+                "{layout_ok}/{n} edits; first: {l}: {}",
+                c.first_layout_difference.as_deref().unwrap_or("?")
+            ),
+        },
+    ));
+    checks.push(Check::new(
+        "Incremental == cold compile (source spans)",
+        spans_ok == n,
+        match first_span_bad {
+            None => format!("{spans_ok}/{n} edits"),
+            Some((l, _, c)) => format!(
+                "{spans_ok}/{n} edits; first: {l}: {}",
+                c.first_span_difference.as_deref().unwrap_or("?")
+            ),
+        },
+    ));
+    let worst = all_rows
+        .iter()
+        .max_by(|a, b| a.1.total_ms().total_cmp(&b.1.total_ms()));
+    if let Some((label, s, _)) = worst {
+        checks.push(Check::new(
+            &format!(
+                "Edit latency (incremental compile + SVG delta) < {:.0} ms",
+                corpus::EDIT_LATENCY_TARGET_MS
+            ),
+            s.total_ms() < corpus::EDIT_LATENCY_TARGET_MS,
+            format!("worst {:.2} ms ({label})", s.total_ms()),
+        ));
+        if let Some(p) = pdflatex_median {
+            println!(
+                "    For scale: the worst edit above took {:.2} ms in-process; a pdflatex rebuild of the document took {:.1} ms",
+                s.total_ms(),
+                p
+            );
+            println!("    (process wall time). The two are not the same work: no PDF is written for an edit.");
+        }
     }
 
-    println!("--------------------------------------------------------------------------------");
-    println!(
-        "Oracle parity check  : PASS (100% bit-identical layout vs. cold compile across all edits)"
-    );
-    println!(
-        "100ms latency target : PASS (worst-case incremental compile + SVG delta = {:.2} ms < 100.00 ms)",
-        max_total_ms
-    );
-    if let Some(pdf_ms) = pdflatex_ms {
-        println!(
-            "Speedup vs pdflatex  : {:.1}x faster on dynamic \\vspace updates!",
-            pdf_ms / max_total_ms.max(0.05)
-        );
+    println!("{thin}");
+    if out_dir.is_some() {
+        println!("Sources and PDFs kept in {}", work.path.display());
     }
-    println!("================================================================================");
+    println!("Checks:");
+    print!("{}", corpus::render_checks(&checks));
+    println!("{rule}");
+    drop(work);
+    if !corpus::none_failed(&checks) {
+        std::process::exit(1);
+    }
 }
 
-fn measure_system_pdflatex(tex_source: &str) -> Option<f64> {
-    let tmp_dir = std::env::temp_dir().join(format!("ferritex_bench_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let tex_file = tmp_dir.join("bench.tex");
-    std::fs::write(&tex_file, tex_source).ok()?;
+fn min_of(v: &[f64]) -> f64 {
+    v.iter().copied().fold(f64::INFINITY, f64::min)
+}
 
-    let t0 = Instant::now();
-    let status = Command::new("pdflatex")
-        .arg("-interaction=nonstopmode")
-        .arg("-halt-on-error")
-        .arg("bench.tex")
-        .current_dir(&tmp_dir)
-        .output()
-        .ok()?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+/// The edit scenarios of `bench`, applied one after another: `(label, document state)`.
+fn bench_edit_scenarios(base: &paper_gen::BenchPaper) -> Vec<(String, paper_gen::BenchPaper)> {
+    let mid = base.mid_section();
+    let mut cur = base.clone();
+    let mut out = Vec::new();
+    let mut step = |label: String, f: &dyn Fn(&mut paper_gen::BenchPaper)| {
+        f(&mut cur);
+        out.push((label, cur.clone()));
+    };
+    step(format!("sec {mid} \\vspace 2.0mm -> -4.0mm"), &|p| p.mid_vspace = "-4.0mm".into());
+    step(format!("sec {mid} \\vspace -4.0mm -> 6.0mm"), &|p| p.mid_vspace = "6.0mm".into());
+    step(format!("sec {mid} \\vspace 6.0mm -> 42.0mm"), &|p| p.mid_vspace = "42.0mm".into());
+    step(format!("sec {mid}: insert one word"), &|p| p.mid_extra_word = true);
+    step("page 1 \\vspace 2mm -> -2mm".into(), &|p| p.top_vspace = "-2mm".into());
+    step("last page \\vspace 2mm -> 8mm".into(), &|p| p.tail_vspace = "8mm".into());
+    step("no change (same source again)".into(), &|_| {});
+    out
+}
 
-    if status.status.success() {
-        Some(elapsed_ms)
-    } else {
-        None
+/// Cold-compile `paper`, then run every edit scenario incrementally on the same engine and
+/// compare each result with a cold compile of the same source in a fresh engine.
+/// Returns `(cold compile ms, pages, rows)`; a row is `(label, edit, cold ms of that source, oracle)`.
+fn run_edit_variant(
+    paper: &paper_gen::BenchPaper,
+    vfs: &NativeVfs,
+) -> (f64, usize, Vec<(String, corpus::EditSample, f64, corpus::OracleComparison)>) {
+    let mut engine = IncrementalEngine::new(vfs);
+    let cold = engine.compile_cold(paper.render().as_bytes(), vfs);
+    let cold_ms = cold.stats.timings.total_compile_us as f64 / 1000.0;
+    let pages = engine.pages().len();
+    let mut rows = Vec::new();
+    for (label, state) in bench_edit_scenarios(paper) {
+        let src = state.render();
+        let upd = engine.compile_incremental(src.as_bytes(), vfs);
+        let svg_us = corpus::time_svg_delta(&upd, engine.pages(), vfs);
+        let sample = corpus::EditSample::from_update(&upd, svg_us);
+        let mut oracle = IncrementalEngine::new(vfs);
+        let oracle_upd = oracle.compile_cold(src.as_bytes(), vfs);
+        let cold_same_ms = oracle_upd.stats.timings.total_compile_us as f64 / 1000.0;
+        let cmp = corpus::compare_with_cold(engine.pages(), oracle.pages());
+        rows.push((label, sample, cold_same_ms, cmp));
+    }
+    (cold_ms, pages, rows)
+}
+
+enum PdflatexBench {
+    Missing,
+    Failed(String),
+    Ok {
+        /// Wall time of all passes, per run.
+        totals: Vec<f64>,
+        first_pass: Vec<f64>,
+        passes: usize,
+        pdf: PathBuf,
+        log_pages: Option<usize>,
+    },
+}
+
+/// First line of `pdflatex --version`, or `None` if pdflatex cannot be started.
+fn system_pdflatex_version() -> Option<String> {
+    let out = Command::new("pdflatex").arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(text.lines().next().unwrap_or("pdflatex").trim().to_string())
+}
+
+/// Time `runs` cold pdflatex builds of `tex_source`, each in a fresh directory (so no `.aux`
+/// from an earlier run helps), rerunning within a build until cross-references settle.
+fn measure_system_pdflatex(tex_source: &str, work: &Path, runs: usize, available: bool) -> PdflatexBench {
+    if !available {
+        return PdflatexBench::Missing;
+    }
+    let mut totals = Vec::new();
+    let mut first_pass = Vec::new();
+    let mut last = None;
+    for run in 0..runs {
+        let dir = work.join(format!("pdflatex-run{}", run + 1));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(dir.join("bench.tex"), tex_source))
+        {
+            return PdflatexBench::Failed(format!("cannot write {}: {e}", dir.display()));
+        }
+        match corpus::reference::run_pdflatex(&dir, "bench.tex") {
+            Err(corpus::reference::RunError::Missing(_)) => return PdflatexBench::Missing,
+            Err(e) => return PdflatexBench::Failed(e.to_string()),
+            Ok(r) if !r.ok() => {
+                return PdflatexBench::Failed(r.error.unwrap_or_else(|| "no PDF written".into()))
+            }
+            Ok(r) => {
+                totals.push(r.total_ms());
+                first_pass.push(r.pass_ms[0]);
+                last = Some(r);
+            }
+        }
+    }
+    let last = last.expect("runs >= 1");
+    PdflatexBench::Ok {
+        totals,
+        first_pass,
+        passes: last.pass_ms.len(),
+        pdf: last.pdf_path,
+        log_pages: last.log_pages,
     }
 }
 
