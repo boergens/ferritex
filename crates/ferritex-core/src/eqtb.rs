@@ -588,6 +588,12 @@ impl Eqtb {
         counts.set(CountReg::LINE_PENALTY, 10);
         counts.set(CountReg::HYPHEN_PENALTY, 50);
         counts.set(CountReg::EXHYPHEN_PENALTY, 50);
+        // latex.ltx / plain.tex values (IniTeX would start them at 0)
+        counts.set(CountReg::DOUBLE_HYPHEN_DEMERITS, 10_000);
+        counts.set(CountReg::FINAL_HYPHEN_DEMERITS, 5_000);
+        counts.set(CountReg::ADJ_DEMERITS, 10_000);
+        counts.set(CountReg::HBADNESS, 1_000);
+        counts.set(CountReg::VBADNESS, 1_000);
         counts.set(CountReg::CLUB_PENALTY, 150);
         counts.set(CountReg::WIDOW_PENALTY, 150);
         counts.set(CountReg::LEFT_HYPHEN_MIN, 2);
@@ -627,7 +633,6 @@ impl Eqtb {
         dimens.set(DimenReg::VOFFSET, Scaled::from_pt_f64(92.0));
         dimens.set(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0));
         dimens.set(DimenReg::LINESKIP_LIMIT, Scaled::ZERO);
-        dimens.set(DimenReg::EMERGENCY_STRETCH, Scaled::from_pt_f64(12.0));
         dimens.set(DimenReg::HFUZZ, Scaled::from_pt_f64(0.1));
         dimens.set(DimenReg::VFUZZ, Scaled::from_pt_f64(0.1));
         dimens.set(DimenReg::MAX_DEPTH, Scaled::from_pt_f64(4.0));

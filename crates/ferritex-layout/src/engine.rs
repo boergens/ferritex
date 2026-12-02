@@ -1221,7 +1221,9 @@ impl StomachBuilder {
                     expand_stretch_milli: eqtb.count(CountReg::FONT_EXPAND_STRETCH).max(0),
                     expand_shrink_milli: eqtb.count(CountReg::FONT_EXPAND_SHRINK).max(0),
                     expand_step_milli: eqtb.count(CountReg::FONT_EXPAND_STEP).max(1),
-                };
+                    ..ParagraphParams::default()
+                }
+                .with_eqtb_extras(eqtb);
                 let fn_lines =
                     break_paragraph_with_eqtb(&fn_items, &fn_params, Some(hyphen), Some(fonts), Some(eqtb));
                 if self.carryover.pending_footnotes.is_empty() && !fn_lines.is_empty() {
@@ -2601,14 +2603,11 @@ impl StomachBuilder {
             self.push_vertical_glue(parskip, true, SourceSpan::default());
         }
 
-        let left_skip = eqtb.skip(SkipReg::LEFT_SKIP).width;
-        let right_skip = eqtb.skip(SkipReg::RIGHT_SKIP).width;
-        let hang_ind = eqtb.dimen(DimenReg::HANG_INDENT).max(Scaled::ZERO);
-
         let params = ParagraphParams {
             hsize: eqtb.dimen(DimenReg::HSIZE),
-            left_margin: self.carryover.left_margin_extra + left_skip + hang_ind,
-            right_margin: self.carryover.right_margin_extra + right_skip,
+            // \leftskip, \rightskip and \hangindent are applied by the line breaker itself.
+            left_margin: self.carryover.left_margin_extra,
+            right_margin: self.carryover.right_margin_extra,
             first_line_indent: indent,
             pretolerance: eqtb.count(CountReg::PRETOLERANCE),
             tolerance: eqtb.count(CountReg::TOLERANCE),
@@ -2623,10 +2622,15 @@ impl StomachBuilder {
             expand_stretch_milli: eqtb.count(CountReg::FONT_EXPAND_STRETCH).max(0),
             expand_shrink_milli: eqtb.count(CountReg::FONT_EXPAND_SHRINK).max(0),
             expand_step_milli: eqtb.count(CountReg::FONT_EXPAND_STEP).max(1),
-        };
-        // TeX resets `\hangindent` after each paragraph!
-        if hang_ind.sp() != 0 {
+            ..ParagraphParams::default()
+        }
+        .with_eqtb_extras(eqtb);
+        // TeX resets \hangindent and \hangafter after each paragraph (§1070).
+        if params.hang_indent.sp() != 0 {
             eqtb.set_dimen(DimenReg::HANG_INDENT, Scaled::ZERO, false);
+        }
+        if params.hang_after != 1 {
+            eqtb.set_count(CountReg::HANG_AFTER, 1, false);
         }
 
         let items = core::mem::take(&mut self.hlist);
