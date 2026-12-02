@@ -294,26 +294,6 @@ impl Scaled {
         attach_fraction(v, f).map(Self)
     }
 
-    /// Parse a floating/decimal value in a TeX unit (`pt`, `mm`, `cm`, `in`, `bp`, `pc`, `dd`, `cc`, `sp`, `em`, `ex`).
-    pub fn from_unit(value_f64: f64, unit: &str, em_sp: Self, ex_sp: Self) -> Option<Self> {
-        let sp_f64 = match unit {
-            "sp" => value_f64,
-            "pt" => value_f64 * 65_536.0,
-            "pc" => value_f64 * 12.0 * 65_536.0,
-            "in" => value_f64 * 72.27 * 65_536.0,
-            "bp" => value_f64 * (72.27 / 72.0) * 65_536.0,
-            "cm" => value_f64 * (72.27 / 2.54) * 65_536.0,
-            "mm" => value_f64 * (72.27 / 25.4) * 65_536.0,
-            "dd" => value_f64 * (1238.0 / 1157.0) * 65_536.0,
-            "cc" => value_f64 * 12.0 * (1238.0 / 1157.0) * 65_536.0,
-            "em" => value_f64 * (em_sp.0 as f64),
-            "ex" => value_f64 * (ex_sp.0 as f64),
-            "fil" | "fill" | "filll" => value_f64 * 65_536.0,
-            _ => return None,
-        };
-        Some(Self(sp_f64.round().clamp(-1_073_741_823.0, 1_073_741_823.0) as i32))
-    }
-
     /// Convert TeX `Scaled` (`sp`) to TeX points (`72.27 pt/in`).
     #[inline]
     pub fn to_pt_f64(self) -> f64 {
