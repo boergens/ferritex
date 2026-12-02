@@ -11,6 +11,7 @@ use ferritex_vfs::VirtualFileSystem;
 
 pub use synctex::{
     synctex_forward, synctex_forward_json, synctex_inverse, synctex_inverse_json, write_synctex,
+    write_synctex_files,
     SyncTexLocation, SyncTexRect,
 };
 

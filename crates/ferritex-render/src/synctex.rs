@@ -332,9 +332,21 @@ pub fn synctex_inverse_json(
 /// Emit a standard Jerome Laurens `SyncTeX Version:1` `.synctex` file for external PDF viewers
 /// (Zathura, Skim, SumatraPDF, Evince, VS Code LaTeX Workshop).
 pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
+    write_synctex_files(&[input_filename.to_string()], pages)
+}
+
+/// SyncTeX for a document made of several files: `files[0]` is the main file and
+/// `files[i]` the file with `FileId(i)`; each gets an `Input:` line with tag `i + 1`.
+pub fn write_synctex_files(files: &[String], pages: &[ShippedPage]) -> Vec<u8> {
+    let tag_of = |span: &SourceSpan| -> usize {
+        let i = span.file.0 as usize;
+        if i < files.len() { i + 1 } else { 1 }
+    };
     let mut out = String::with_capacity(pages.len() * 2048 + 256);
     let _ = writeln!(out, "SyncTeX Version:1");
-    let _ = writeln!(out, "Input:1:{input_filename}");
+    for (i, f) in files.iter().enumerate() {
+        let _ = writeln!(out, "Input:{}:{f}", i + 1);
+    }
     let _ = writeln!(out, "Output:pdf");
     let _ = writeln!(out, "Magnification:1000");
     let _ = writeln!(out, "Unit:1");
@@ -386,7 +398,10 @@ pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
                             ..
                         } = &page.elements[next]
                         {
-                            if nspan.line == line && (nby.0 - base_sp).abs() <= Scaled::ONE_PT.0 {
+                            if nspan.line == line
+                                && nspan.file == span.file
+                                && (nby.0 - base_sp).abs() <= Scaled::ONE_PT.0
+                            {
                                 min_x = min_x.min(nx.0);
                                 max_x = max_x.max(nx.0.saturating_add(nw.0));
                                 max_h = max_h.max((nf.size_sp.0 as i64 * 4 / 5) as i32);
@@ -399,8 +414,9 @@ pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
                     }
 
                     let w_sp = (max_x - min_x).max(Scaled::ONE_PT.0);
-                    let _ = writeln!(out, "(1,{line}:{min_x},{base_sp}:{w_sp},{max_h},{max_d}");
-                    let _ = writeln!(out, "x1,{line}:{max_x},{base_sp}");
+                    let tag = tag_of(span);
+                    let _ = writeln!(out, "({tag},{line}:{min_x},{base_sp}:{w_sp},{max_h},{max_d}");
+                    let _ = writeln!(out, "x{tag},{line}:{max_x},{base_sp}");
                     let _ = writeln!(out, ")");
                     record_count += 2;
                     idx = next;
@@ -429,10 +445,13 @@ pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
                     span,
                     ..
                 } if span.line > 0 => {
+                    // A rule record (SyncTeX `r<tag>,<line>:<x>,<y>:<W>,<H>,<D>`) for rules,
+                    // images and drawings: their box on the page, baseline at the bottom.
                     let bot_sp = top_y.0.saturating_add(height.0);
                     let _ = writeln!(
                         out,
-                        "g1,{}:{},{}:{},{}",
+                        "r{},{}:{},{}:{},{},0",
+                        tag_of(span),
                         span.line,
                         x.0,
                         bot_sp,

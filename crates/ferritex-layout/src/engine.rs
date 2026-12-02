@@ -124,6 +124,9 @@ pub struct IncrementalEngine {
     /// Files read through `\input`, `\include` or `\bibliography`, with a hash of their
     /// contents, so an incremental compile notices when one of them changes.
     input_deps: Vec<(String, u64)>,
+    /// Names of the files read besides the main file; entry `i` is `FileId(i + 1)` in the
+    /// pages' source spans. Kept across incremental runs so ids stay stable.
+    file_table: Vec<String>,
 }
 
 /// Apply the job's name and date to a fresh VM (TeX's `fix_date_and_time` at job start).
@@ -182,6 +185,7 @@ impl IncrementalEngine {
             job_date: JobDate::now(),
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
             input_deps: Vec::new(),
+            file_table: Vec::new(),
         }
     }
 
@@ -215,6 +219,7 @@ impl IncrementalEngine {
             job_date: JobDate::now(),
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
             input_deps: Vec::new(),
+            file_table: Vec::new(),
         }
     }
 
@@ -241,6 +246,15 @@ impl IncrementalEngine {
 
     pub fn pages(&self) -> &[ShippedPage] {
         &self.pages
+    }
+
+    /// Source files of the pages' spans: index 0 is the main file (`FileId::MAIN`), index
+    /// `i` is `FileId(i)`.
+    pub fn source_files(&self) -> Vec<String> {
+        let mut v = Vec::with_capacity(self.file_table.len() + 1);
+        v.push(self.main_file_name.clone());
+        v.extend(self.file_table.iter().cloned());
+        v
     }
 
     fn record_input_deps(&mut self, names: &[String], vfs: &dyn VirtualFileSystem) {
@@ -369,6 +383,7 @@ impl IncrementalEngine {
         let inputs = vm.input_files.clone();
         self.input_deps.clear();
         self.record_input_deps(&inputs, vfs);
+        self.file_table = inputs;
 
         for cp in new_checkpoints {
             self.timeline.push(cp);
@@ -633,6 +648,7 @@ impl IncrementalEngine {
             vfs,
         );
         start_job(&mut vm, &job.0, &job.1, job.2, job.3, false);
+        vm.input_files = self.file_table.clone();
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -759,6 +775,7 @@ impl IncrementalEngine {
             return upd;
         }
         self.record_input_deps(&new_inputs, vfs);
+        self.file_table = new_inputs;
 
         let mut dirty_page_indices = Vec::new();
         let mut updated_pages =

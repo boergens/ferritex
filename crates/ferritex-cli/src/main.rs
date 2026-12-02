@@ -9,7 +9,7 @@ use std::time::Instant;
 use ferritex_core::FormatSnapshot;
 use ferritex_layout::IncrementalEngine;
 use ferritex_pdf::write_pdf_report;
-use ferritex_render::write_synctex;
+use ferritex_render::write_synctex_files;
 use ferritex_vfs::{native::NativeVfs, AssetBundle, VirtualFileSystem};
 use ferritex_vm::Severity;
 
@@ -271,11 +271,27 @@ fn cmd_build(args: &[String]) {
         ));
         if emit_synctex {
             let synctex_path = out_path.with_extension("synctex");
-            let input_name = in_path
+            // pdfTeX's convention `<absolute directory>/./<name>`: viewers and the `synctex`
+            // tool match a relative file name against the part after `/./`.
+            let dir_abs = std::fs::canonicalize(if root_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root_dir
+            })
+            .unwrap_or_else(|_| root_dir.to_path_buf());
+            let mut files = engine.source_files();
+            let main_name = in_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("input.tex");
-            let synctex_bytes = write_synctex(input_name, engine.pages());
+                .unwrap_or("texput.tex")
+                .to_string();
+            files[0] = main_name;
+            for f in files.iter_mut() {
+                if !Path::new(f.as_str()).is_absolute() {
+                    *f = format!("{}/./{}", dir_abs.display(), f);
+                }
+            }
+            let synctex_bytes = write_synctex_files(&files, engine.pages());
             std::fs::write(&synctex_path, &synctex_bytes).unwrap_or_else(|e| {
                 eprintln!("error writing {}: {e}", synctex_path.display());
                 std::process::exit(1);
