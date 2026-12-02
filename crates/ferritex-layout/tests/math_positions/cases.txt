@@ -1,0 +1,102 @@
+=== scripts_and_spacing
+\noindent $x^2_i + y_{j,k}^{n+1} = z$, $a+b=c$, $-x$, $a\cdot b\times c$, $x'$, $f''(x)$, $x'_i$\par
+\noindent $e^{-x^2/2}$, $x^{2^{k}}$, $a_{b_{c}}$, ${}^{14}\mathrm{C}$, $\{x \mid x>0\}$, $|x|$, $\|v\|$\par
+=== fractions_and_radicals
+\noindent $\frac{x^2+1}{x-1}$, $\tfrac{1}{2}$, $\dfrac{a}{b}$, $\binom{n}{k}$, $\frac{1}{1+\frac{1}{x}}$, $2^{\frac{a}{b}}$\par
+\noindent $\sqrt{x^2+y^2}$, $\sqrt[3]{x}$, $\sqrt{\frac{a}{b}}$, ${a \over b}$, ${a \atop b}$, ${n \choose k}$\par
+=== accents_and_bars
+\noindent $\hat{x}\tilde{y}\bar{z}\vec{v}\dot{a}\ddot{b}\check{c}\breve{d}$, $\widehat{xyz}$, $\widetilde{ab}$\par
+\noindent $\overline{AB}$, $\underline{x}$, $\overline{x+y}^2$, $\bar{x}^2$, $\hat{\imath}$, $\vec{\mathbf{v}}$\par
+=== operators_and_limits
+\noindent $\sum_{i=1}^n x_i$, $\sum\limits_{i=1}^n$, $\int_0^1 f(x)\,dx$, $\oint$, $\iint$, $\prod_k$\par
+\noindent $\lim_{n\to\infty} a_n$, $\max_i x_i$, $\sin x + \cos y$, $\log_2 n$, $\operatorname{Tr}(A)$, $\det A$\par
+\[ \sum_{i=1}^{n} i = \frac{n(n+1)}{2}, \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx, \quad \lim_{x\to 0} \frac{\sin x}{x} \]
+=== delimiters
+\noindent $\left( \frac{a}{b} \right)^2$, $\left[ \sum_k x_k \right]$, $\left\{ y \right\}$, $\left.\frac{df}{dx}\right|_{0}$\par
+\noindent $\bigl( \Bigl( \biggl( \Biggl( x \Biggr) \biggr) \Bigr) \bigr)$, $\langle u,v\rangle$, $\lfloor x\rfloor$\par
+\[ \left| \frac{\partial f}{\partial x} \right| \left\langle \psi \middle| \phi \right\rangle \left( \sum_{k=1}^{n} \frac{1}{k^2} \right) \]
+=== symbols_and_fonts
+\noindent $\alpha\beta\gamma\Gamma\Delta\phi\varphi\epsilon\varepsilon$, $\mathcal{O}(n)$, $\mathbb{R}^n$, $\mathfrak{g}$\par
+\noindent $\mathbf{x}\cdot\boldsymbol{\alpha}$, $a\neq b$, $A\iff B$, $x\notin S$, $A\cong B$, $p\to q$, $\forall\epsilon$\par
+\noindent $a\equiv b \pmod{n}$, $a\bmod b$, $x_1,\dots,x_n$, $x_1+\dots+x_n$, $\text{if } x$\par
+=== arrays
+\[ f(x) = \begin{cases} 1 & x > 0 \\ 0 & \text{otherwise} \end{cases} \qquad
+A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} \qquad
+\prod_{\substack{p \le n \\ p \text{ prime}}} p \]
+\[ \begin{bmatrix} a & b \\ c & d \end{bmatrix} \begin{vmatrix} a & b \\ c & d \end{vmatrix}
+\underbrace{a+b}_{c} \quad \overbrace{x+y}^{z} \]
+=== numbered_displays
+Text before
+\begin{equation}
+\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}
+\end{equation}
+and
+\begin{align}
+a &= b + c \\
+d &= e + f + g \nonumber \\
+h &\le i
+\end{align}
+and
+\begin{gather}
+a = b \\
+c + d = e
+\end{gather}
+after.
+=== eleven_point
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\begin{document}
+\noindent $x^2_i + \frac{a}{b} + \sqrt{x}$, $\sum_{i=1}^n$, $\left( \frac{1}{2} \right)$, $\mathbb{E}[X]$\par
+\begin{equation}
+\begin{aligned}
+f(x) &= x^2 + 2x + 1 \\
+     &= (x+1)^2
+\end{aligned}
+\end{equation}
+and
+\begin{multline}
+a + b + c \\
+= l + m + n
+\end{multline}
+\end{document}
+=== display_contexts
+Alpha text
+\[ \begin{pmatrix} a \\ b \end{pmatrix} \]
+\[ y = \frac{a}{b} \]
+\begin{equation}
+z = 1
+\end{equation}
+\begin{equation}
+w = \sum_k k
+\end{equation}
+
+Beta starts a new paragraph after a blank line.
+\section{Head}
+\[ h = \frac{1}{2} \]
+Gamma text.
+
+\noindent\[ q = r \]
+Delta.
+=== scripts_styles_and_numbers
+\noindent 2$_{\textstyle\varepsilon}$, $_{\varepsilon}$, ${}^2$, $^2x$, $_a^b$, $\S 3$, $\P$, $a\dagger b\ddagger c$, $a\dag b\ddag$\par
+\noindent $\textstyle\frac{a}{b}$, $\scriptstyle x$, $\displaystyle\sum_{i=1}^n$, $\sum\displaylimits_{i}^{n}$\par
+\noindent $a\nonscript\mskip 18mu b$, $x^{a\nonscript\mskip 18mu b}$, ${a \abovewithdelims() 1pt b}$, ${a \atopwithdelims[] b}$, ${a\overwithdelims\{\} b}$\par
+\[ x = y \eqno(1) \]
+\[ x = y \leqno(2) \]
+=== physics_and_siunitx
+\documentclass{article}
+\usepackage{amsmath,amssymb,physics,siunitx}
+\begin{document}
+\noindent $\ket{\mathcal{C}_\alpha^\pm} \propto \ket{\alpha} \pm \ket{-\alpha}$, $\braket{\alpha}{-\alpha} = e^{-2|\alpha|^2}$\par
+\noindent $\abs{x} + \norm{y} + \bra{\phi}$, $\dv{f}{x} + \pdv{g}{y} + \dd{x}$, $\qty(\frac{a}{b})$\par
+\noindent $\exp(i\pi a^\dagger a)$, $\sin(x)$, $\expval{H}$\par
+\noindent At \SI{4.82}{\giga\hertz} and \SI{15}{\milli\kelvin}, $\num{9.994e-1}$, $\Delta = \SI{2.1}{\milli\electronvolt}$, $\SI{240}{\nano\second}$\par
+\end{document}
+=== siunitx_text_mode
+\documentclass{article}
+\usepackage{amsmath,amssymb,siunitx}
+\begin{document}
+\noindent At \SI{4.82}{\giga\hertz} and \qty{15}{\milli\kelvin}, fidelity \num{9.994e-1} or \SI{5}{\percent}.
+
+\noindent Units \si{\metre\per\second} and \unit{\kilo\gram\per\metre\squared}, $\SI{3}{\joule\per\mole\per\kelvin}$, \SI{90}{\degree}.
+\end{document}
