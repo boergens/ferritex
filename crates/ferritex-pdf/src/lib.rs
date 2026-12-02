@@ -498,8 +498,14 @@ fn embed_xobject_asset(
                 4 => "/DeviceCMYK",
                 _ => "/DeviceRGB",
             };
+            // Adobe (Photoshop) CMYK JPEGs store inverted samples.
+            let decode = if meta.jpeg_adobe_inverted_cmyk {
+                " /Decode [1 0 1 0 1 0 1 0]"
+            } else {
+                ""
+            };
             let hdr = format!(
-                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent {} /Filter /DCTDecode /Length {} >>\nstream\n",
+                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs}{decode} /BitsPerComponent {} /Filter /DCTDecode /Length {} >>\nstream\n",
                 meta.pixel_width,
                 meta.pixel_height,
                 meta.bits_per_component.max(8),
@@ -515,77 +521,38 @@ fn embed_xobject_asset(
             })
         }
         GraphicFormat::Png => {
-            let png = decode_png_for_pdf(bytes)?;
-            if let Some((color_zlib, alpha_zlib, color_ch)) = png.split_color_and_alpha_zlib {
+            // A PNG that fails to decode (corrupt, truncated, decompression bomb) is not
+            // embedded at all rather than embedded as garbage.
+            let png = decode_png_for_pdf(bytes).ok()?;
+            let smask_ref = png.smask.as_ref().map(|m| {
                 let smask_id = offsets.len();
                 offsets.push(pdf.len());
-                let smask_hdr = format!(
-                    "{smask_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-                    png.width,
-                    png.height,
-                    alpha_zlib.len()
-                );
-                pdf.extend_from_slice(smask_hdr.as_bytes());
-                pdf.extend_from_slice(&alpha_zlib);
-                pdf.extend_from_slice(b"\nendstream\nendobj\n");
-
-                let obj_id = offsets.len();
-                offsets.push(pdf.len());
-                let cs = if color_ch == 1 {
-                    "/DeviceGray"
-                } else {
-                    "/DeviceRGB"
-                };
-                let hdr = format!(
-                    "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 /SMask {smask_id} 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
-                    png.width,
-                    png.height,
-                    color_zlib.len()
-                );
-                pdf.extend_from_slice(hdr.as_bytes());
-                pdf.extend_from_slice(&color_zlib);
-                pdf.extend_from_slice(b"\nendstream\nendobj\n");
-                Some(EmbeddedXObjectInfo {
-                    alias,
-                    obj_id,
-                    form_bbox_bp: None,
-                })
-            } else {
-                let obj_id = offsets.len();
-                offsets.push(pdf.len());
-                let (cs_spec, colors_n) = match png.color_type {
-                    0 => (String::from("/DeviceGray"), 1u8),
-                    3 => {
-                        let pal = png.palette.as_deref().unwrap_or(&[]);
-                        let max_idx = (pal.len() / 3).saturating_sub(1);
-                        let mut hex = String::with_capacity(pal.len() * 2 + 2);
-                        hex.push('<');
-                        for &b in pal {
-                            let _ = write!(hex, "{b:02X}");
-                        }
-                        hex.push('>');
-                        (format!("[ /Indexed /DeviceRGB {max_idx} {hex} ]"), 1u8)
+                write_png_image_object(pdf, smask_id, png.width, png.height, "/DeviceGray", "", m);
+                format!(" /SMask {smask_id} 0 R")
+            });
+            let cs_spec = match (&png.palette, png.color.colors) {
+                (Some(pal), 1) => {
+                    let max_idx = (pal.len() / 3).saturating_sub(1);
+                    let mut hex = String::with_capacity(pal.len() * 2 + 2);
+                    hex.push('<');
+                    for &b in pal {
+                        let _ = write!(hex, "{b:02X}");
                     }
-                    _ => (String::from("/DeviceRGB"), 3u8),
-                };
-                let hdr = format!(
-                    "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs_spec} /BitsPerComponent {} /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors {colors_n} /BitsPerComponent {} /Columns {} >> /Length {} >>\nstream\n",
-                    png.width,
-                    png.height,
-                    png.bit_depth,
-                    png.bit_depth,
-                    png.width,
-                    png.raw_idat_zlib.len()
-                );
-                pdf.extend_from_slice(hdr.as_bytes());
-                pdf.extend_from_slice(&png.raw_idat_zlib);
-                pdf.extend_from_slice(b"\nendstream\nendobj\n");
-                Some(EmbeddedXObjectInfo {
-                    alias,
-                    obj_id,
-                    form_bbox_bp: None,
-                })
-            }
+                    hex.push('>');
+                    format!("[ /Indexed /DeviceRGB {max_idx} {hex} ]")
+                }
+                (_, 1) => String::from("/DeviceGray"),
+                _ => String::from("/DeviceRGB"),
+            };
+            let extra = smask_ref.unwrap_or_default();
+            let obj_id = offsets.len();
+            offsets.push(pdf.len());
+            write_png_image_object(pdf, obj_id, png.width, png.height, &cs_spec, &extra, &png.color);
+            Some(EmbeddedXObjectInfo {
+                alias,
+                obj_id,
+                form_bbox_bp: None,
+            })
         }
         GraphicFormat::Pdf => {
             let form = extract_pdf_page_form(bytes)?;
@@ -606,6 +573,34 @@ fn embed_xobject_asset(
             })
         }
     }
+}
+
+/// Write one `/FlateDecode` image XObject for decoded PNG samples.
+fn write_png_image_object(
+    pdf: &mut Vec<u8>,
+    obj_id: usize,
+    width: u32,
+    height: u32,
+    color_space: &str,
+    extra: &str,
+    img: &ferritex_core::graphics::PdfImageData,
+) {
+    let bpc = img.bits_per_component;
+    let parms = if img.png_predictor {
+        format!(
+            " /DecodeParms << /Predictor 15 /Colors {} /BitsPerComponent {bpc} /Columns {width} >>",
+            img.colors
+        )
+    } else {
+        String::new()
+    };
+    let hdr = format!(
+        "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {color_space} /BitsPerComponent {bpc}{extra} /Filter /FlateDecode{parms} /Length {} >>\nstream\n",
+        img.zlib.len()
+    );
+    pdf.extend_from_slice(hdr.as_bytes());
+    pdf.extend_from_slice(&img.zlib);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
 }
 
 fn sanitize_pdf_bookmark_title(s: &str) -> String {
