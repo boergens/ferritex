@@ -131,7 +131,9 @@ impl FormatSnapshot {
         for idx in 0..1280 {
             write_i32(&mut out, *self.eqtb.char_codes.get(idx));
         }
-        let nz_counts: Vec<(u16, i32)> = (0..CountReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.counts.capacity().max(CountReg::TOTAL_SLOTS);
+        let nz_counts: Vec<(u16, i32)> = (0..slots)
             .filter_map(|idx| {
                 let v = self.eqtb.count(idx);
                 (v != 0).then_some((idx as u16, v))
@@ -143,7 +145,9 @@ impl FormatSnapshot {
             write_i32(&mut out, v);
         }
 
-        let nz_dimens: Vec<(u16, i32)> = (0..DimenReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.dimens.capacity().max(DimenReg::TOTAL_SLOTS);
+        let nz_dimens: Vec<(u16, i32)> = (0..slots)
             .filter_map(|idx| {
                 let v = self.eqtb.dimen(idx).sp();
                 (v != 0).then_some((idx as u16, v))
@@ -155,7 +159,9 @@ impl FormatSnapshot {
             write_i32(&mut out, v);
         }
 
-        let nz_skips: Vec<(u16, GlueSpec)> = (0..SkipReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.skips.capacity().max(SkipReg::TOTAL_SLOTS);
+        let nz_skips: Vec<(u16, GlueSpec)> = (0..slots)
             .filter_map(|idx| {
                 let g = self.eqtb.skip(idx);
                 (g != GlueSpec::ZERO).then_some((idx as u16, g))
@@ -167,7 +173,9 @@ impl FormatSnapshot {
             encode_glue(&mut out, g);
         }
 
-        let nz_muskips: Vec<(u16, GlueSpec)> = (0..MuskipReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.muskips.capacity().max(MuskipReg::TOTAL_SLOTS);
+        let nz_muskips: Vec<(u16, GlueSpec)> = (0..slots)
             .filter_map(|idx| {
                 let g = self.eqtb.muskip(idx);
                 (g != GlueSpec::ZERO).then_some((idx as u16, g))
@@ -179,7 +187,9 @@ impl FormatSnapshot {
             encode_glue(&mut out, g);
         }
 
-        let nz_toks: Vec<(u16, &Arc<Vec<Token>>)> = (0..ToksReg::TOTAL_SLOTS)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.toks.capacity().max(ToksReg::TOTAL_SLOTS);
+        let nz_toks: Vec<(u16, &Arc<Vec<Token>>)> = (0..slots)
             .filter_map(|idx| self.eqtb.toks(idx).map(|t| (idx as u16, t)))
             .collect();
         write_u32(&mut out, nz_toks.len() as u32);
@@ -188,7 +198,9 @@ impl FormatSnapshot {
             encode_tokens(&mut out, t);
         }
 
-        let nz_boxes: Vec<(u16, &Arc<BoxRegData>)> = (0..4096)
+        // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
+        let slots = self.eqtb.boxes.capacity().max(4096);
+        let nz_boxes: Vec<(u16, &Arc<BoxRegData>)> = (0..slots)
             .filter_map(|idx| self.eqtb.box_reg(idx).map(|b| (idx as u16, b)))
             .collect();
         write_u32(&mut out, nz_boxes.len() as u32);

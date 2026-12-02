@@ -96,6 +96,12 @@ impl<T: Clone + Hash + PartialEq, const PAGE: usize> CowPageTable<T, PAGE> {
         self.blocks.len()
     }
 
+    /// Number of entries covered by the allocated blocks (entries beyond read as the default).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.blocks.len() * PAGE
+    }
+
     /// Count how many blocks share the exact same `Arc` allocation between two snapshots.
     pub fn shared_blocks(&self, other: &Self) -> usize {
         self.blocks
