@@ -21,7 +21,10 @@ use crate::boxes::{
 };
 use crate::ligkern;
 use crate::linebreak::{break_paragraph_with_eqtb, ParagraphParams};
-use crate::math_layout::{blit_box, layout_math_list, MathStyle};
+use crate::math_layout::{
+    blit_box, inline_math_items, layout_display, layout_formula, DisplayContext, DisplayPiece,
+    DisplaySpacing,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PerfClock(std::time::Instant);
@@ -1641,95 +1644,23 @@ impl StomachBuilder {
                 self.hlist.push(HItem::Kern { width: Scaled::from_pt_f64(5.0), explicit: true });
             }
             StomachCommand::InlineMath {
-                nodes,
-                font_size,
+                formula,
                 color_rgba,
                 span,
             } => {
-                let mbox = layout_math_list(
-                    &nodes,
-                    MathStyle::Text,
-                    font_size,
-                    color_rgba,
-                    fonts,
-                    span,
-                );
-                self.hlist.push(HItem::Box(mbox));
+                let items = inline_math_items(&formula, color_rgba, fonts, span);
+                self.hlist.extend(items);
             }
             StomachCommand::DisplayMath {
                 rows,
-                equation_number,
-                font_size,
+                kind,
+                from_bracket,
+                env,
                 color_rgba,
                 span,
                 ..
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                let above = eqtb.skip(SkipReg::ABOVE_DISPLAY_SKIP);
-                let below = eqtb.skip(SkipReg::BELOW_DISPLAY_SKIP);
-                self.push_vertical_glue(above, true, span);
-
-                let hsize = eqtb.dimen(DimenReg::HSIZE);
-                let avail_w =
-                    hsize - self.carryover.left_margin_extra - self.carryover.right_margin_extra;
-                let row_count = rows.len();
-
-                for (r_idx, row) in rows.iter().enumerate() {
-                    let mbox = layout_math_list(
-                        row,
-                        MathStyle::Display,
-                        font_size,
-                        color_rgba,
-                        fonts,
-                        span,
-                    );
-                    let mut cx = self.carryover.left_margin_extra
-                        + Scaled::from_sp(((avail_w - mbox.width).sp().max(0)) / 2);
-                    let mut elems = Vec::new();
-
-                    if r_idx + 1 == row_count {
-                        if let Some(ref eq_no) = equation_number {
-                            let label_str = format!("({eq_no})");
-                            let lb = self.make_marker_box(
-                                &label_str,
-                                FontKey::styled(FontStyle::Roman, font_size),
-                                color_rgba,
-                                span,
-                                fonts,
-                            );
-                            let rx = hsize - self.carryover.right_margin_extra - lb.width;
-                            // Shift wide centered equation slightly left so `(eq_no)` never overlaps!
-                            cx = cx.min(
-                                (rx - Scaled::from_pt_f64(5.0) - mbox.width)
-                                    .max(self.carryover.left_margin_extra),
-                            );
-                            blit_box(&mut elems, &lb, rx, Scaled::ZERO);
-                        }
-                    }
-                    blit_box(&mut elems, &mbox, cx, Scaled::ZERO);
-
-                    let line = BrokenLine {
-                        width: avail_w,
-                        height: mbox.height.max(Scaled::from_pt_f64(8.5)),
-                        depth: mbox.depth.max(Scaled::from_pt_f64(2.5)),
-                        left_offset: Scaled::ZERO,
-                        elements: elems,
-                        vadjusts: Vec::new(),
-                        span,
-                    };
-                    self.append_line_to_vlist(line, eqtb);
-                    if r_idx + 1 < row_count {
-                        self.push_vertical_glue(
-                            GlueSpec::fixed(Scaled::from_pt_f64(5.0)),
-                            false,
-                            span,
-                        );
-                    }
-                }
-
-                self.push_vertical_glue(below, true, span);
-                self.carryover.suppress_next_indent = true;
-                self.try_ship_pages(eqtb, fonts, false);
+                self.display_math(&rows, kind, from_bracket, &env, color_rgba, span, eqtb, fonts, hyphen);
             }
             StomachCommand::StartCaption { prefix, span } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
@@ -2768,8 +2699,9 @@ impl StomachBuilder {
                     let fk = FontKey::styled(style, base_size);
                     self.make_marker_box(text, fk, color, span, fonts)
                 }
-                TableCellSegment::Math(math_nodes) => {
-                    layout_math_list(math_nodes, MathStyle::Text, base_size, color, fonts, span)
+                TableCellSegment::Math(formula) => {
+                    let _ = base_size;
+                    layout_formula(formula, false, color, fonts, span)
                 }
             };
             blit_box(&mut elements, &seg_box, cur_x, Scaled::ZERO);
@@ -3359,6 +3291,150 @@ impl StomachBuilder {
             self.carryover.left_margin_extra = Scaled::ZERO;
         }
 
+        self.try_ship_pages(eqtb, fonts, false);
+    }
+
+    /// A displayed formula interrupting (or starting) a paragraph: tex.web §1145–§1146 (the
+    /// paragraph so far becomes lines; `\predisplaysize` from its last line) and §1199–§1205
+    /// (placement, skips, equation numbers), or amsmath's multi-row displays.
+    #[allow(clippy::too_many_arguments)]
+    fn display_math(
+        &mut self,
+        rows: &[ferritex_vm::DisplayRow],
+        kind: ferritex_vm::DisplayKind,
+        from_bracket: bool,
+        env: &ferritex_vm::MathEnv,
+        color_rgba: u32,
+        span: SourceSpan,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+    ) {
+        let hsize = eqtb.dimen(DimenReg::HSIZE);
+        let s = self.carryover.left_margin_extra;
+        let z = hsize - s - self.carryover.right_margin_extra;
+        let quad = fonts.em_quad(eqtb.font());
+        let mut pre_display_size = Scaled::from_sp(-0x3FFF_FFFF);
+        if self.hlist.is_empty() {
+            // `$$` in vertical mode starts a paragraph that holds only the indentation
+            // (§1090, §1145); LaTeX's `\[` without amsmath adds
+            // `\nointerlineskip\makebox[.6\linewidth]{}` instead.
+            let indent = if self.carryover.suppress_next_indent || self.carryover.centering {
+                Scaled::ZERO
+            } else {
+                eqtb.dimen(DimenReg::PARINDENT)
+            };
+            self.carryover.suppress_next_indent = false;
+            let makebox = from_bracket && !env.amsmath;
+            let parskip = eqtb.skip(SkipReg::PARSKIP);
+            if self.carryover.has_boxes_on_page && parskip != GlueSpec::ZERO {
+                self.push_vertical_glue(parskip, true, span);
+            }
+            if makebox {
+                self.carryover.prev_depth = IGNORE_DEPTH;
+            }
+            let wide = if makebox {
+                Scaled::xn_over_d(z.sp(), 6, 10)
+            } else {
+                Scaled::ZERO
+            };
+            self.append_line_to_vlist(
+                BrokenLine {
+                    width: hsize,
+                    height: Scaled::ZERO,
+                    depth: Scaled::ZERO,
+                    left_offset: Scaled::ZERO,
+                    elements: Vec::new(),
+                    vadjusts: Vec::new(),
+                    span,
+                },
+                eqtb,
+            );
+            pre_display_size = s + indent + wide + quad + quad;
+        } else {
+            self.flush_paragraph(eqtb, fonts, hyphen);
+            // §1146: the end of the last visible item of the paragraph's last line, plus 2em.
+            let last = self.carryover.pending_vitems.iter().rev().find_map(|v| match v {
+                VItem::Line(l) => Some(l),
+                _ => None,
+            });
+            if let Some(l) = last {
+                let mut right = Scaled::ZERO;
+                for el in &l.elements {
+                    let r = match el {
+                        LayoutElement::GlyphRun { x, width, .. }
+                        | LayoutElement::Rule { x, width, .. }
+                        | LayoutElement::Image { x, width, .. }
+                        | LayoutElement::VectorGraphic { x, width, .. } => *x + *width,
+                        _ => Scaled::ZERO,
+                    };
+                    right = right.max(r);
+                }
+                pre_display_size = l.left_offset + right + quad + quad;
+            }
+        }
+        let dc = DisplayContext {
+            pre_display_size,
+            display_width: z,
+            display_indent: s,
+            above_skip: eqtb.skip(SkipReg::ABOVE_DISPLAY_SKIP),
+            below_skip: eqtb.skip(SkipReg::BELOW_DISPLAY_SKIP),
+            above_short_skip: eqtb.skip(SkipReg::ABOVE_DISPLAY_SHORT_SKIP),
+            below_short_skip: eqtb.skip(SkipReg::BELOW_DISPLAY_SHORT_SKIP),
+            baselineskip: eqtb.skip(SkipReg::BASELINESKIP).width,
+            pre_display_penalty: eqtb.count(CountReg::PREDISPLAY_PENALTY),
+            post_display_penalty: eqtb.count(CountReg::POSTDISPLAY_PENALTY),
+            tag_font: FontKey::styled(FontStyle::Roman, eqtb.font().size_sp),
+        };
+        for piece in layout_display(rows, kind, env, &dc, color_rgba, fonts, span) {
+            match piece {
+                DisplayPiece::Penalty(p) => self.carryover.pending_vitems.push(VItem::Penalty(p)),
+                DisplayPiece::Glue(g) => self.push_vertical_glue(g, true, span),
+                DisplayPiece::Line {
+                    elements,
+                    height,
+                    depth,
+                    spacing,
+                } => {
+                    if let DisplaySpacing::Spread { jot, first } = spacing {
+                        // amsmath's `\openup\jot` interline glue (and `\@display@init`'s
+                        // correction before the first row).
+                        if self.carryover.prev_depth != IGNORE_DEPTH && self.carryover.has_boxes_on_page {
+                            let bs = eqtb.skip(SkipReg::BASELINESKIP);
+                            let ls = eqtb.skip(SkipReg::LINESKIP);
+                            let lsl = eqtb.dimen(DimenReg::LINESKIP_LIMIT);
+                            let gap = bs.width + jot - self.carryover.prev_depth - height;
+                            let mut g = if gap >= lsl + jot {
+                                GlueSpec { width: gap, ..bs }
+                            } else {
+                                GlueSpec {
+                                    width: ls.width + jot,
+                                    ..ls
+                                }
+                            };
+                            if first {
+                                g.width -= jot;
+                            }
+                            self.push_vertical_glue(g, true, span);
+                            self.carryover.prev_depth = IGNORE_DEPTH;
+                        }
+                    }
+                    self.append_line_to_vlist(
+                        BrokenLine {
+                            width: hsize,
+                            height,
+                            depth,
+                            left_offset: Scaled::ZERO,
+                            elements,
+                            vadjusts: Vec::new(),
+                            span,
+                        },
+                        eqtb,
+                    );
+                }
+            }
+        }
+        self.carryover.suppress_next_indent = true;
         self.try_ship_pages(eqtb, fonts, false);
     }
 
