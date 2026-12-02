@@ -59,6 +59,7 @@ impl WasmCompilerSession {
 
     pub fn load_format(&mut self, fmt_bytes: &[u8]) -> Result<(), String> {
         let snap = FormatSnapshot::from_bytes(fmt_bytes)?;
+        snap.validate_primitive_ids(ferritex_vm::max_primitive_id())?;
         self.loaded_format = Some(snap);
         self.rebuild_engine();
         Ok(())

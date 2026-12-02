@@ -518,19 +518,24 @@ impl<'a> PdfFonts<'a> {
             let (data, l1, l2, l3) = crate::type1::subset(&f.pfb, &keep).unwrap_or_else(|| {
                 (f.pfb.raw_stream.clone(), f.pfb.length1, f.pfb.length2, f.pfb.length3)
             });
+            // Length1/2/3 describe the decoded font program (PDF 1.7 §9.9).
+            let packed = ferritex_core::zlib_compress(&data);
             let hdr = format!(
-                "{file_id} 0 obj\n<< /Length {} /Length1 {l1} /Length2 {l2} /Length3 {l3} >>\nstream\n",
-                data.len()
+                "{file_id} 0 obj\n<< /Length {} /Length1 {l1} /Length2 {l2} /Length3 {l3} /Filter /FlateDecode >>\nstream\n",
+                packed.len()
             );
             pdf.extend_from_slice(hdr.as_bytes());
-            pdf.extend_from_slice(&data);
+            pdf.extend_from_slice(&packed);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
-            let cmap = to_unicode_cmap(&f.unicode);
+            let cmap = ferritex_core::zlib_compress(to_unicode_cmap(&f.unicode).as_bytes());
             offsets[tou_id] = pdf.len();
-            let hdr = format!("{tou_id} 0 obj\n<< /Length {} >>\nstream\n", cmap.len());
+            let hdr = format!(
+                "{tou_id} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                cmap.len()
+            );
             pdf.extend_from_slice(hdr.as_bytes());
-            pdf.extend_from_slice(cmap.as_bytes());
+            pdf.extend_from_slice(&cmap);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
         }
         let base14 = if self.fallback_base14 {

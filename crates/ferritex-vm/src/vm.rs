@@ -417,6 +417,15 @@ pub enum PrimId {
     Today,
 }
 
+/// The largest primitive id this build knows, for validating format files.
+pub fn max_primitive_id() -> u16 {
+    let mut v = 1u16;
+    while PrimId::from_u16(v + 1).is_some() {
+        v += 1;
+    }
+    v
+}
+
 impl PrimId {
     pub fn from_u16(v: u16) -> Option<Self> {
         if v >= 1 && v <= (Self::Today as u16) {

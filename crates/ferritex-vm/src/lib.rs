@@ -13,6 +13,7 @@ pub use md5::md5_uppercase_hex;
 pub use tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzAnchor, TikzLabelSpec};
 pub use transcript::{Selector, Transcript, MAX_PRINT_LINE};
 pub use vm::{
+    max_primitive_id,
     AlgorithmicLine, ColAlign, HyperrefConfig, JobDate, PrimId, Severity, StomachCommand, TableCell,
     TableCellSegment, TableRow, TexVm, TheoremEnvSpec, VmDiagnostic, XImageRecord,
 };

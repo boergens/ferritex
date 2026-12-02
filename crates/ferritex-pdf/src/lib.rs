@@ -226,12 +226,13 @@ fn write_pdf_inner(
         pdf.extend_from_slice(page_dict.as_bytes());
 
         offsets[stream_obj_id] = pdf.len();
+        let packed = ferritex_core::zlib_compress(stream_bytes);
         let hdr = format!(
-            "{stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n",
-            stream_bytes.len()
+            "{stream_obj_id} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            packed.len()
         );
         pdf.extend_from_slice(hdr.as_bytes());
-        pdf.extend_from_slice(stream_bytes);
+        pdf.extend_from_slice(&packed);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
     }
 

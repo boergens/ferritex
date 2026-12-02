@@ -700,7 +700,9 @@ fn try_knuth_plass(
 
     // §874: the best of the nodes that end the paragraph; with \looseness, prefer the
     // line count closest to the optimum plus \looseness (§875).
-    let finals: Vec<&Active> = active.iter().filter(|a| a.start >= n).collect();
+    // TeX inserts new active nodes ahead of older ones, so among equal demerits the node
+    // created last wins (e.g. the longer first line of a centred two-line title).
+    let finals: Vec<&Active> = active.iter().rev().filter(|a| a.start >= n).collect();
     let best = finals.iter().min_by_key(|a| a.total_demerits)?;
     let chosen = if params.looseness != 0 {
         let target = best.line_num as i64 + params.looseness as i64;

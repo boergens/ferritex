@@ -197,10 +197,12 @@ fn cmd_build(args: &[String]) {
             eprintln!("error reading format {}: {e}", fp.display());
             std::process::exit(1);
         });
-        let snap = FormatSnapshot::from_bytes(&fmt_bytes).unwrap_or_else(|e| {
-            eprintln!("invalid format {}: {e}", fp.display());
-            std::process::exit(1);
-        });
+        let snap = FormatSnapshot::from_bytes(&fmt_bytes)
+            .and_then(|s| s.validate_primitive_ids(ferritex_vm::max_primitive_id()).map(|_| s))
+            .unwrap_or_else(|e| {
+                eprintln!("invalid format {}: {e}", fp.display());
+                std::process::exit(1);
+            });
         IncrementalEngine::from_format(snap, &vfs)
     } else {
         IncrementalEngine::new(&vfs)
