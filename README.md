@@ -28,7 +28,10 @@ browser while a slider changes one `\vspace`.
 - **Differential test suite:** 263 small plain-TeX cases are compared with pdfTeX's output
   (`crates/ferritex-layout/tests/texcore/`); 140 match today and the rest are tracked as known failures.
 - **Incremental recompiles:** a checkpoint is taken at every page; an edit resumes from the last
-  checkpoint before it. A one-`\vspace` change in a 20-page document takes about 2–10 ms.
+  checkpoint before it. In the 21-page document of `ferritex bench`, a one-`\vspace` change
+  recompiles in 1–14 ms, plus up to 9 ms to render the changed pages as SVG. Early cutoff (stopping
+  once the pages after the edit come out unchanged) rarely fires yet, so an edit on page 1 costs as
+  much as a cold compile (about 13 ms).
 - **Web:** the WebAssembly build has no dependencies and talks over a small C ABI (`crates/ferritex-wasm`).
 
 ## Known gaps
@@ -57,6 +60,8 @@ From a review on 2026-12-01; the most important ones:
   - A list item or theorem split by a page break loses text.
   - Forward `\ref`s go stale.
   - Edits to `\input` files are not seen.
+  - Pages reused by early cutoff keep the source positions of the old text, so SyncTeX and
+    click-to-source point to the wrong bytes after an edit that changed the length of the source.
 
 ## Roadmap
 
