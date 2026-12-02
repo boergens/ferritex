@@ -402,7 +402,10 @@ fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
         .iter()
         .map(|&(.., pw, ph)| ph * (1 + p.row_bytes(pw)))
         .sum();
-    let raw = crate::zlib::zlib_decompress_limited(&p.idat, expected as usize)
+    // libpng only warns about surplus image data ("Too much image data"), so a little is
+    // tolerated and ignored; the cap still stops decompression bombs early.
+    let cap = expected.saturating_add(expected.min(1 << 20)) as usize;
+    let raw = crate::zlib::zlib_decompress_limited(&p.idat, cap)
         .map_err(|e| format!("PNG image data: {e}"))?;
     if (raw.len() as u64) < expected {
         return Err("PNG image data is truncated".into());
@@ -1219,6 +1222,14 @@ mod tests {
         push_chunk(&mut bomb, b"IEND", &[]);
         let e = decode_png_for_pdf(&bomb).unwrap_err();
         assert!(e.contains("limit"), "{e}");
+
+        // A little surplus image data is ignored (libpng only warns), as pdflatex does.
+        let mut surplus = PNG_SIGNATURE.to_vec();
+        push_chunk(&mut surplus, b"IHDR", &ihdr(2, 1, 8, 0, 0));
+        push_chunk(&mut surplus, b"IDAT", &zlib_compress(&[0, 7, 9, 0, 1, 2]));
+        push_chunk(&mut surplus, b"IEND", &[]);
+        let parsed = parse_png(&surplus, true).unwrap();
+        assert_eq!(png_decode_pixels(&parsed).unwrap(), vec![7, 9]);
 
         let evil = include_bytes!("../tests/data/evil_chunklen.png");
         assert!(decode_png_for_pdf(evil).is_err());
