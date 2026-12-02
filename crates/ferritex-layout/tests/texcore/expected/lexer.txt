@@ -31,3 +31,17 @@
 >> macro:->a PARb
 === catcode_brackets
 >> macro:->x{y]
+=== lex_caret_eol
+>> macro:->aMb
+=== lex_trailing_tab
+>> macro:->a b
+=== lex_comment_eol
+>> macro:->ab
+=== lex_backslash_eol_noendline
+>> macro:->a\ b
+=== lex_active_eol
+>> macro:->a^^Mb
+=== lex_endlinechar_other
+>> undefined
+=== lex_catcode_ctrlJ
+>> macro:->12,10,a^^Jb

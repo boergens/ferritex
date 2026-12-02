@@ -60,7 +60,9 @@ impl CatCode {
             '}' => Self::EndGroup,
             '$' => Self::MathShift,
             '&' => Self::AlignTab,
-            '\n' | '\r' => Self::EndOfLine,
+            // Only ^^M is an end-of-line character (tex.web §232); ^^J is "other" in plain
+            // TeX and LaTeX (it is LaTeX's \newlinechar and appears in \typeout{...^^J...}).
+            '\r' => Self::EndOfLine,
             '#' => Self::Param,
             '^' => Self::Superscript,
             '_' => Self::Subscript,

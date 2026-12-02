@@ -14,10 +14,6 @@ input_braces
 input_endinput
 input_noeol
 lccode_tables
-lex_backslash_eol
-lex_ctrlM_inline
-lex_ctrl_space_eol
-lex_endlinechar_timing
 mac_meaning_long
 param_char_other
 read_file

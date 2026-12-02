@@ -1843,8 +1843,8 @@ impl<'a> TexVm<'a> {
     ) -> Self {
         let mut eqtb = Eqtb::new();
         // In pure INITEX before `plain.tex` / `latex.ltx` runs, only `\`, `%`, space, EOL, NUL, DEL, and letters
-        // have special catcodes (`{`, `}`, `$`, `&`, `#`, `^`, `_`, `~` are `Other` = 12!).
-        for ch in ['{', '}', '$', '&', '#', '^', '_', '~'] {
+        // have special catcodes (`{`, `}`, `$`, `&`, `#`, `^`, `_`, `~`, tab are `Other` = 12!).
+        for ch in ['{', '}', '$', '&', '#', '^', '_', '~', '\t'] {
             eqtb.set_catcode(ch, CatCode::Other, true);
         }
 
@@ -2032,7 +2032,7 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_catcode('$', CatCode::MathShift, global);
         self.eqtb.set_catcode('&', CatCode::AlignTab, global);
         self.eqtb.set_catcode('\r', CatCode::EndOfLine, global);
-        self.eqtb.set_catcode('\n', CatCode::EndOfLine, global);
+        self.eqtb.set_catcode('\n', CatCode::Other, global);
         self.eqtb.set_catcode('#', CatCode::Param, global);
         self.eqtb.set_catcode('^', CatCode::Superscript, global);
         self.eqtb.set_catcode('_', CatCode::Subscript, global);
@@ -2084,14 +2084,13 @@ impl<'a> TexVm<'a> {
         self.input_stack.clear();
         self.outer_main_offset = start_offset;
         self.outer_main_line = start_line.max(1);
-        self.input_stack.push(InputFrame::Source {
-            file_id: FileId::MAIN,
+        self.input_stack.push(InputFrame::resume_source(
+            FileId::MAIN,
             bytes,
-            pos: start_offset as usize,
-            line: start_line.max(1),
+            start_offset as usize,
+            start_line,
             state,
-            is_scantokens: false,
-        });
+        ));
     }
 
     #[inline]
@@ -2526,20 +2525,10 @@ impl<'a> TexVm<'a> {
                     Ok(Vec::new())
                 }
                 Some(PrimId::EndInput) => {
+                    // tex.web §1336/§362: force_eof for the innermost file; the rest of its
+                    // current line is still read.
                     for frame in self.input_stack.iter_mut().rev() {
-                        if let InputFrame::Source { bytes, pos, .. } = frame {
-                            let mut eol = *pos;
-                            while eol < bytes.len() && bytes[eol] != b'\n' && bytes[eol] != b'\r' {
-                                eol += 1;
-                            }
-                            if eol < bytes.len() {
-                                let nl = bytes[eol];
-                                eol += 1;
-                                if nl == b'\r' && eol < bytes.len() && bytes[eol] == b'\n' {
-                                    eol += 1;
-                                }
-                            }
-                            *bytes = Arc::from(&bytes[..eol]);
+                        if frame.force_eof() {
                             break;
                         }
                     }
@@ -10669,7 +10658,7 @@ impl<'a> TexVm<'a> {
 
     fn eval_tex_snippet_to_cell(&mut self, snippet: &str) -> TableCell {
         let saved_stack = core::mem::take(&mut self.input_stack);
-        self.input_stack.push(InputFrame::from_scantokens(
+        self.input_stack.push(InputFrame::from_snippet(
             Arc::from(snippet.as_bytes()),
             1,
         ));
@@ -11300,7 +11289,7 @@ impl<'a> TexVm<'a> {
 
     fn push_scantokens_str(&mut self, snippet: &str, span: SourceSpan) {
         if !snippet.is_empty() {
-            self.input_stack.push(InputFrame::from_scantokens(
+            self.input_stack.push(InputFrame::from_snippet(
                 Arc::from(snippet.as_bytes()),
                 span.line.max(1),
             ));
