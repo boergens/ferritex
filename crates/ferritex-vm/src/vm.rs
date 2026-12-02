@@ -3849,7 +3849,7 @@ impl<'a> TexVm<'a> {
 
         if is_true {
             let mag = self.eqtb.count(CountReg::MAG).max(1) as i64;
-            Scaled::xn_over_d(base_sp.sp(), 1000, mag)
+            Scaled::xn_over_d(base_sp.sp(), 1000, mag as i32)
         } else {
             base_sp
         }

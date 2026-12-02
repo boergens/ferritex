@@ -850,7 +850,7 @@ impl FontSystem {
         let at_size = if let Some(at) = at_size_opt {
             at
         } else if let Some(scale) = scaled_permille {
-            Scaled::xn_over_d(base_design.sp(), scale as i64, 1000)
+            Scaled::xn_over_d(base_design.sp(), scale as i32, 1000)
         } else {
             base_design
         };

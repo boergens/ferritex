@@ -1079,7 +1079,7 @@ impl StomachBuilder {
                     if self.last_glyph.is_some() {
                         let em = fonts.em_quad(font);
                         self.hlist.push(HItem::Kern {
-                            width: Scaled::xn_over_d(em.sp(), ls_permille as i64, 1000),
+                            width: Scaled::round_xn_over_d(em.sp(), ls_permille as i64, 1000),
                         });
                     }
                     self.last_glyph = None;

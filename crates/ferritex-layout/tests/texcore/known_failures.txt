@@ -107,9 +107,7 @@ string_special
 the_box_dims
 the_count_reg
 the_dimen
-the_dimen_v2
 the_dimexpr
-the_misc
 the_numexpr
 the_numexpr_scale
 the_params

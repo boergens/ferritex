@@ -390,7 +390,7 @@ fn glyph_protrusion_sp(
     }
     let em = fonts.map_or(font.size_sp, |fs| fs.em_quad(font));
     let max_mag = glyph_w.sp().abs().max(1);
-    let raw = Scaled::xn_over_d(em.sp(), code as i64, 1000).sp();
+    let raw = Scaled::round_xn_over_d(em.sp(), code as i64, 1000).sp();
     Scaled::from_sp(raw.clamp(-max_mag, max_mag))
 }
 
@@ -866,14 +866,14 @@ fn materialize_lines(
                     if use_expand && font.style != FontStyle::Typewriter {
                         let ef = eqtb.map_or(1000, |eq| eq.efcode_for_char(*ch)).max(0) as i64;
                         if params.expand_stretch_milli > 0 && ef > 0 {
-                            tot_exp_stretch += Scaled::xn_over_d(
+                            tot_exp_stretch += Scaled::round_xn_over_d(
                                 width.sp(),
                                 (params.expand_stretch_milli as i64) * ef,
                                 1_000_000,
                             );
                         }
                         if params.expand_shrink_milli > 0 && ef > 0 {
-                            tot_exp_shrink += Scaled::xn_over_d(
+                            tot_exp_shrink += Scaled::round_xn_over_d(
                                 width.sp(),
                                 (params.expand_shrink_milli as i64) * ef,
                                 1_000_000,
@@ -968,7 +968,7 @@ fn materialize_lines(
                 {
                     if font.style != FontStyle::Typewriter {
                         let ef = eqtb.map_or(1000, |eq| eq.efcode_for_char(*ch)).max(0) as i64;
-                        total_glyph_delta += Scaled::xn_over_d(
+                        total_glyph_delta += Scaled::round_xn_over_d(
                             width.sp(),
                             (line_expand_permille as i64) * ef,
                             1_000_000,
@@ -1065,7 +1065,7 @@ fn materialize_lines(
                             fk.expand_permille =
                                 (((line_expand_permille as i64) * ef) / 1000) as i16;
                             let w = *width
-                                + Scaled::xn_over_d(
+                                + Scaled::round_xn_over_d(
                                     width.sp(),
                                     (line_expand_permille as i64) * ef,
                                     1_000_000,
