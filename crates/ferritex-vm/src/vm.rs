@@ -5676,6 +5676,11 @@ impl<'a> TexVm<'a> {
         };
         self.scan_status.warning_index = Some(warning_cs);
         loop {
+            // A runaway body (`\def\b{x\b}\edef\a{\b}`) fills TeX's memory (§120 get_avail).
+            if out.len() > self.guard.limits.main_memory {
+                self.overflow("main memory size", self.guard.limits.main_memory);
+                break;
+            }
             let tok = if xpand {
                 match self.next_unexpandable_for_toks(&mut out) {
                     Some(t) => t,
