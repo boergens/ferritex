@@ -1069,6 +1069,7 @@ struct SavedVListContext {
     has_boxes_on_page: bool,
     centering: bool,
     suppress_next_indent: bool,
+    resumed_after_display: bool,
     width: Scaled,
 }
 
@@ -1338,6 +1339,13 @@ impl StomachBuilder {
                 self.try_ship_pages(eqtb, fonts, false);
             }
             StomachCommand::EndParagraph { .. } => {
+                self.flush_char_run(fonts);
+                if self.hlist.is_empty() && !self.in_hbox() && self.carryover.resumed_after_display {
+                    // §1096: `\par` ends the empty paragraph a display resumed; the next
+                    // paragraph is indented again.
+                    self.carryover.resumed_after_display = false;
+                    self.carryover.suppress_next_indent = false;
+                }
                 self.flush_paragraph(eqtb, fonts, hyphen);
             }
             StomachCommand::ForceLineBreak { extra_vspace, span } => {
@@ -3227,8 +3235,12 @@ impl StomachBuilder {
         };
         self.carryover.suppress_next_indent = false;
 
+        // Text after a display continues the paragraph (§1200): no new \parskip.
+        let resumed = core::mem::take(&mut self.carryover.resumed_after_display);
         let parskip = eqtb.skip(SkipReg::PARSKIP);
-        if self.carryover.has_boxes_on_page && (parskip.width.sp() != 0 || parskip.stretch.sp() != 0)
+        if !resumed
+            && self.carryover.has_boxes_on_page
+            && (parskip.width.sp() != 0 || parskip.stretch.sp() != 0)
         {
             self.push_vertical_glue(parskip, true, SourceSpan::default());
         }
@@ -3315,17 +3327,30 @@ impl StomachBuilder {
         let z = hsize - s - self.carryover.right_margin_extra;
         let quad = fonts.em_quad(eqtb.font());
         let mut pre_display_size = Scaled::from_sp(-0x3FFF_FFFF);
-        if self.hlist.is_empty() {
-            // `$$` in vertical mode starts a paragraph that holds only the indentation
-            // (§1090, §1145); LaTeX's `\[` without amsmath adds
-            // `\nointerlineskip\makebox[.6\linewidth]{}` instead.
-            let indent = if self.carryover.suppress_next_indent || self.carryover.centering {
+        let resumed = core::mem::take(&mut self.carryover.resumed_after_display);
+        let suppressed = self.carryover.suppress_next_indent;
+        let makebox = from_bracket && !env.amsmath;
+        if self.hlist.is_empty() && resumed {
+            // Right after another display TeX is in the paragraph that display resumed
+            // (§1200), still empty: `$$` adds nothing and p = -max_dimen (§1145).
+        } else if self.hlist.is_empty() && suppressed && !makebox {
+            // `$$` in vertical mode starts a paragraph (\parskip, §1091); after `\noindent`,
+            // or a heading whose \everypar removes the indentation, it is empty and adds no
+            // line (§1145).
+            self.carryover.suppress_next_indent = false;
+            let parskip = eqtb.skip(SkipReg::PARSKIP);
+            if self.carryover.has_boxes_on_page && parskip != GlueSpec::ZERO {
+                self.push_vertical_glue(parskip, true, span);
+            }
+        } else if self.hlist.is_empty() {
+            // Otherwise that paragraph holds the indentation (§1090, §1145); LaTeX's `\[`
+            // without amsmath adds `\nointerlineskip\makebox[.6\linewidth]{}` instead.
+            let indent = if suppressed || self.carryover.centering {
                 Scaled::ZERO
             } else {
                 eqtb.dimen(DimenReg::PARINDENT)
             };
             self.carryover.suppress_next_indent = false;
-            let makebox = from_bracket && !env.amsmath;
             let parskip = eqtb.skip(SkipReg::PARSKIP);
             if self.carryover.has_boxes_on_page && parskip != GlueSpec::ZERO {
                 self.push_vertical_glue(parskip, true, span);
@@ -3436,9 +3461,12 @@ impl StomachBuilder {
         }
         self.carryover.suppress_next_indent = true;
         self.try_ship_pages(eqtb, fonts, false);
+        self.carryover.resumed_after_display = true;
     }
 
     fn append_line_to_vlist(&mut self, line: BrokenLine, eqtb: &mut Eqtb) {
+        // A line on the vertical list ends the paragraph a display resumed.
+        self.carryover.resumed_after_display = false;
         if self.carryover.prev_depth == IGNORE_DEPTH {
             // tex.web §679: no interline glue after a rule (or at the start of a vbox).
         } else if self.carryover.has_boxes_on_page {
@@ -3496,8 +3524,10 @@ impl StomachBuilder {
             has_boxes_on_page: self.carryover.has_boxes_on_page,
             centering: self.carryover.centering,
             suppress_next_indent: self.carryover.suppress_next_indent,
+            resumed_after_display: self.carryover.resumed_after_display,
             width,
         };
+        self.carryover.resumed_after_display = false;
         self.carryover.natural_height = Scaled::ZERO;
         self.carryover.total_stretch = Scaled::ZERO;
         self.carryover.total_shrink = Scaled::ZERO;
@@ -3518,6 +3548,7 @@ impl StomachBuilder {
         self.carryover.has_boxes_on_page = saved.has_boxes_on_page;
         self.carryover.centering = saved.centering;
         self.carryover.suppress_next_indent = saved.suppress_next_indent;
+        self.carryover.resumed_after_display = saved.resumed_after_display;
     }
 
     fn emit_destination(&mut self, name: String) {
