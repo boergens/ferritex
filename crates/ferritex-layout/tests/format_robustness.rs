@@ -128,7 +128,12 @@ fn mutated_plain_formats_load_or_fail_cleanly() {
             3 => {
                 // Bias toward the start, where the counts and lengths live.
                 let p = HEADER + rng.below(payload_len.min(4096) - 4);
-                let pats = [[0xff; 4], [0xf0, 0xff, 0xff, 0x7f], [0, 0, 0, 0x80], [1, 0, 0, 0]];
+                let pats = [
+                    [0xff; 4],
+                    [0xf0, 0xff, 0xff, 0x7f],
+                    [0, 0, 0, 0x80],
+                    [1, 0, 0, 0],
+                ];
                 v[p..p + 4].copy_from_slice(&pats[rng.below(pats.len())]);
             }
             _ => {
@@ -137,7 +142,10 @@ fn mutated_plain_formats_load_or_fail_cleanly() {
             }
         }
         if v != good {
-            assert!(FormatSnapshot::from_bytes(&v).is_err(), "checksum missed mutant {iter}");
+            assert!(
+                FormatSnapshot::from_bytes(&v).is_err(),
+                "checksum missed mutant {iter}"
+            );
         }
         reseal_format_bytes(&mut v);
         if FormatSnapshot::from_bytes(&v).is_ok() {
@@ -153,7 +161,10 @@ fn mutated_plain_formats_load_or_fail_cleanly() {
         "{accepted} of 400 resealed mutants loaded, {compiled} compiled; largest allocation \
          {biggest} bytes"
     );
-    assert!(biggest <= MAX_ALLOCATION, "largest allocation {biggest} bytes");
+    assert!(
+        biggest <= MAX_ALLOCATION,
+        "largest allocation {biggest} bytes"
+    );
     // Value-only changes (register contents, characters) legitimately load.
     assert!(accepted > 0 && accepted < 400, "accepted {accepted}");
 }

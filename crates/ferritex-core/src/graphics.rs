@@ -238,18 +238,22 @@ fn parse_png(bytes: &[u8], collect_idat: bool) -> Result<ParsedPng, String> {
     }
     let mut png: Option<ParsedPng> = None;
     let mut saw_idat = false;
-    loop {
-        let Ok(len) = r.u32_be() else { break };
+    while let Ok(len) = r.u32_be() {
         if len > 0x7fff_ffff {
             return Err("PNG chunk length exceeds 2^31-1".into());
         }
         let Ok(kind) = r.array::<4>() else { break };
-        let Ok(data) = r.bytes(len as usize) else { break };
+        let Ok(data) = r.bytes(len as usize) else {
+            break;
+        };
         let Ok(crc) = r.u32_be() else { break };
         let critical = kind[0] & 0x20 == 0;
         if crate::zlib::crc32_update(crate::zlib::crc32(&kind), data) != crc {
             if critical {
-                return Err(format!("CRC error in PNG {} chunk", String::from_utf8_lossy(&kind)));
+                return Err(format!(
+                    "CRC error in PNG {} chunk",
+                    String::from_utf8_lossy(&kind)
+                ));
             }
             continue;
         }
@@ -265,7 +269,11 @@ fn parse_png(bytes: &[u8], collect_idat: bool) -> Result<ParsedPng, String> {
         };
         match &kind {
             b"PLTE" => {
-                let max_entries = if p.color_type == 3 { 1usize << p.bit_depth } else { 256 };
+                let max_entries = if p.color_type == 3 {
+                    1usize << p.bit_depth
+                } else {
+                    256
+                };
                 if data.is_empty() || data.len() % 3 != 0 || data.len() / 3 > max_entries {
                     return Err("invalid PNG PLTE chunk".into());
                 }
@@ -489,7 +497,11 @@ fn png_filter_rows(pixels: &[u8], row_bytes: usize, height: usize, bpp: usize) -
     let mut best = vec![0u8; row_bytes];
     for y in 0..height {
         let cur = &pixels[y * row_bytes..(y + 1) * row_bytes];
-        let prev = if y == 0 { &zero[..] } else { &pixels[(y - 1) * row_bytes..y * row_bytes] };
+        let prev = if y == 0 {
+            &zero[..]
+        } else {
+            &pixels[(y - 1) * row_bytes..y * row_bytes]
+        };
         let mut best_score = u64::MAX;
         let mut best_filter = 0u8;
         for filter in 0..5u8 {
@@ -600,8 +612,10 @@ fn trns_alpha_mask(pixels: &[u8], w: u32, h: u32, bd: u8, ct: u8, trns: &[u8]) -
     let row_bytes = (w as usize * channels * bits).div_ceil(8);
     let max = (1u32 << bits) - 1;
     let key: Vec<u32> = trns
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32 & max)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_be_bytes(c) as u32 & max)
         .collect();
     let sample = |row: &[u8], i: usize| -> u32 {
         match bits {
@@ -670,7 +684,9 @@ fn parse_jpeg_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
             break;
         }
         let Ok(seg_len) = r.u16_be() else { break };
-        let Some(body_len) = (seg_len as usize).checked_sub(2) else { break };
+        let Some(body_len) = (seg_len as usize).checked_sub(2) else {
+            break;
+        };
         let Ok(seg) = r.bytes(body_len) else { break };
 
         if marker == 0xe0 && seg.len() >= 12 && &seg[..5] == b"JFIF\0" {
@@ -916,7 +932,15 @@ mod tests {
     /// Encode packed sample rows as a PNG (filter 0 rows, optional Adam7) with extra chunks
     /// (e.g. PLTE, tRNS) placed before IDAT. The Adam7 split here is a direct transcription
     /// of the PNG specification, independent of the decoder's scatter code.
-    fn make_png(w: u32, h: u32, bd: u8, ct: u8, adam7: bool, pixels: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    fn make_png(
+        w: u32,
+        h: u32,
+        bd: u8,
+        ct: u8,
+        adam7: bool,
+        pixels: &[u8],
+        extra: &[(&[u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
         let channels = match ct {
             2 => 3,
             4 => 2,
@@ -936,7 +960,15 @@ mod tests {
         };
         let mut raw = Vec::new();
         let passes: Vec<(usize, usize, usize, usize)> = if adam7 {
-            vec![(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+            vec![
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ]
         } else {
             vec![(0, 0, 1, 1)]
         };
@@ -979,19 +1011,25 @@ mod tests {
             _ => 1,
         };
         let rb = (w as usize * channels * bd as usize).div_ceil(8);
-        let mut s = 0x2545_f491_4f6c_dd1du64 ^ ((w as u64) << 32 | h as u64) ^ ((bd as u64) << 8 | ct as u64);
+        let mut s = 0x2545_f491_4f6c_dd1du64
+            ^ ((w as u64) << 32 | h as u64)
+            ^ ((bd as u64) << 8 | ct as u64);
         let mut v = vec![0u8; rb * h as usize];
         for (i, b) in v.iter_mut().enumerate() {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;
             // Mix smooth gradients with noise so filters and matches both get used.
-            *b = if i % 3 == 0 { (s >> 24) as u8 } else { (i / 7) as u8 };
+            *b = if i % 3 == 0 {
+                (s >> 24) as u8
+            } else {
+                (i / 7) as u8
+            };
         }
         if bd < 8 {
             // Clear the padding bits at the end of every row, as an encoder would.
             let used = w as usize * channels * bd as usize;
-            if used % 8 != 0 {
+            if !used.is_multiple_of(8) {
                 let keep = 0xffu8 << (8 - used % 8);
                 for row in v.chunks_exact_mut(rb) {
                     row[rb - 1] &= keep;
@@ -1028,7 +1066,9 @@ mod tests {
         assert_eq!(unpacked, payload);
 
         // 2x2 RGBA PNG
-        let pixels = [255, 0, 0, 200, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 0, 64];
+        let pixels = [
+            255, 0, 0, 200, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 0, 64,
+        ];
         let png = make_png(2, 2, 8, 6, false, &pixels, &[]);
         let meta = inspect_graphic_bytes(&png).expect("inspect PNG");
         assert_eq!(meta.format, GraphicFormat::Png);
@@ -1089,7 +1129,10 @@ mod tests {
                             assert_eq!(unpredict(&d.color, w, h), pixels);
                         } else {
                             // Non-interlaced images keep their IDAT stream.
-                            assert_eq!(zlib_decompress(&d.color.zlib).unwrap().len(), h as usize * (1 + pixels.len() / h as usize));
+                            assert_eq!(
+                                zlib_decompress(&d.color.zlib).unwrap().len(),
+                                h as usize * (1 + pixels.len() / h as usize)
+                            );
                         }
                     }
                 }
@@ -1102,31 +1145,66 @@ mod tests {
         // Palette with tRNS -> 8-bit SMask with the per-index alpha.
         let pixels = vec![0b0001_1011, 0b1110_0100]; // 4 pixels of 2 bits per row, 2 rows
         let plte: Vec<u8> = (0..12).collect();
-        let png = make_png(4, 2, 2, 3, false, &pixels, &[(b"PLTE", plte), (b"tRNS", vec![0, 85, 170])]);
+        let png = make_png(
+            4,
+            2,
+            2,
+            3,
+            false,
+            &pixels,
+            &[(b"PLTE", plte), (b"tRNS", vec![0, 85, 170])],
+        );
         let d = decode_png_for_pdf(&png).unwrap();
         assert!(d.palette.is_some());
         let smask = d.smask.as_ref().expect("palette tRNS SMask");
-        assert_eq!(unpredict(smask, 4, 2), vec![0, 85, 170, 255, 255, 170, 85, 0]);
+        assert_eq!(
+            unpredict(smask, 4, 2),
+            vec![0, 85, 170, 255, 255, 170, 85, 0]
+        );
 
         // RGB (8 and 16 bit) with tRNS -> SMask that is 0 exactly on the key color, while
         // the color data stays the original IDAT stream.
         let mut rgb = test_pixels(5, 4, 8, 2);
         rgb[3..6].copy_from_slice(&[255, 0, 7]);
-        let png = make_png(5, 4, 8, 2, false, &rgb, &[(b"tRNS", vec![0, 255, 0, 0, 0, 7])]);
+        let png = make_png(
+            5,
+            4,
+            8,
+            2,
+            false,
+            &rgb,
+            &[(b"tRNS", vec![0, 255, 0, 0, 0, 7])],
+        );
         let d = decode_png_for_pdf(&png).unwrap();
         let alpha = unpredict(d.smask.as_ref().unwrap(), 5, 4);
         assert_eq!(alpha[..3], [255, 0, 255]);
         assert_eq!(alpha.iter().filter(|&&a| a == 0).count(), 1);
         let mut rgb16 = test_pixels(3, 2, 16, 2);
         rgb16[6..12].copy_from_slice(&[0xff, 0xff, 0, 0, 0x12, 0x34]);
-        let png = make_png(3, 2, 16, 2, true, &rgb16, &[(b"tRNS", vec![0xff, 0xff, 0, 0, 0x12, 0x34])]);
-        let alpha = unpredict(decode_png_for_pdf(&png).unwrap().smask.as_ref().unwrap(), 3, 2);
+        let png = make_png(
+            3,
+            2,
+            16,
+            2,
+            true,
+            &rgb16,
+            &[(b"tRNS", vec![0xff, 0xff, 0, 0, 0x12, 0x34])],
+        );
+        let alpha = unpredict(
+            decode_png_for_pdf(&png).unwrap().smask.as_ref().unwrap(),
+            3,
+            2,
+        );
         assert_eq!(alpha, vec![255, 0, 255, 255, 255, 255]);
 
         // 4-bit gray with tRNS: the key is compared within the 4-bit sample range.
         let g = vec![0x90, 0x09, 0x99];
         let png = make_png(6, 1, 4, 0, true, &g, &[(b"tRNS", vec![0xff, 0x09])]);
-        let alpha = unpredict(decode_png_for_pdf(&png).unwrap().smask.as_ref().unwrap(), 6, 1);
+        let alpha = unpredict(
+            decode_png_for_pdf(&png).unwrap().smask.as_ref().unwrap(),
+            6,
+            1,
+        );
         assert_eq!(alpha, vec![0, 255, 255, 0, 0, 0]);
     }
 
@@ -1171,7 +1249,9 @@ mod tests {
         let mut v = PNG_SIGNATURE.to_vec();
         push_chunk(&mut v, b"IHDR", &ihdr(1, 1, 8, 2, 0));
         push_chunk(&mut v, b"IDAT", &zlib_compress(&raw));
-        assert!(decode_png_for_pdf(&v).unwrap_err().contains("filter type 7"));
+        assert!(decode_png_for_pdf(&v)
+            .unwrap_err()
+            .contains("filter type 7"));
         let mut z = zlib_compress(&[0u8, 1, 2, 3]);
         let n = z.len();
         z[n - 1] ^= 0x55;
@@ -1192,7 +1272,8 @@ mod tests {
     fn recrc(png: &mut [u8]) {
         let mut pos = 8;
         while pos + 12 <= png.len() {
-            let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
             let Some(end) = pos.checked_add(8 + len).filter(|&e| e + 4 <= png.len()) else {
                 break;
             };
@@ -1209,8 +1290,24 @@ mod tests {
         let cases = [
             make_png(13, 7, 8, 6, false, &test_pixels(13, 7, 8, 6), &[]),
             make_png(13, 7, 16, 4, true, &test_pixels(13, 7, 16, 4), &[]),
-            make_png(9, 6, 4, 3, true, &test_pixels(9, 6, 4, 3), &[(b"PLTE", vec![9; 48]), (b"tRNS", vec![0; 5])]),
-            make_png(10, 3, 1, 0, false, &test_pixels(10, 3, 1, 0), &[(b"pHYs", vec![0, 0, 11, 19, 0, 0, 11, 19, 1])]),
+            make_png(
+                9,
+                6,
+                4,
+                3,
+                true,
+                &test_pixels(9, 6, 4, 3),
+                &[(b"PLTE", vec![9; 48]), (b"tRNS", vec![0; 5])],
+            ),
+            make_png(
+                10,
+                3,
+                1,
+                0,
+                false,
+                &test_pixels(10, 3, 1, 0),
+                &[(b"pHYs", vec![0, 0, 11, 19, 0, 0, 11, 19, 1])],
+            ),
         ];
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut rnd = |n: usize| {
@@ -1248,7 +1345,9 @@ mod tests {
     fn jpeg_with(app14: bool, comps: u8) -> Vec<u8> {
         let mut j = vec![0xff, 0xd8];
         if app14 {
-            j.extend_from_slice(&[0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 2]);
+            j.extend_from_slice(&[
+                0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 2,
+            ]);
         }
         let len = 8 + 3 * comps as u16;
         j.extend_from_slice(&[0xff, 0xc0]);
@@ -1265,9 +1364,20 @@ mod tests {
     fn jpeg_adobe_cmyk_is_detected() {
         let m = inspect_graphic_bytes(&jpeg_with(true, 4)).unwrap();
         assert!(m.jpeg_adobe_inverted_cmyk);
-        assert_eq!((m.pixel_width, m.pixel_height, m.color_components), (20, 10, 4));
-        assert!(!inspect_graphic_bytes(&jpeg_with(false, 4)).unwrap().jpeg_adobe_inverted_cmyk);
-        assert!(!inspect_graphic_bytes(&jpeg_with(true, 3)).unwrap().jpeg_adobe_inverted_cmyk);
+        assert_eq!(
+            (m.pixel_width, m.pixel_height, m.color_components),
+            (20, 10, 4)
+        );
+        assert!(
+            !inspect_graphic_bytes(&jpeg_with(false, 4))
+                .unwrap()
+                .jpeg_adobe_inverted_cmyk
+        );
+        assert!(
+            !inspect_graphic_bytes(&jpeg_with(true, 3))
+                .unwrap()
+                .jpeg_adobe_inverted_cmyk
+        );
         assert!(inspect_graphic_bytes(&jpeg_with(false, 2)).is_none());
         let good = jpeg_with(true, 4);
         for cut in 0..good.len() {

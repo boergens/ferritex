@@ -91,7 +91,10 @@ mod tests {
         // `pos + seg_len` used to wrap on wasm32 for a length near 4 GiB.
         let mut v = segment(1, b"x");
         v.extend_from_slice(&[0x80, 2, 0xf0, 0xff, 0xff, 0xff, 0]);
-        assert_eq!(ParsedPfb::parse(&v).unwrap_err(), "PFB segment exceeds file size");
+        assert_eq!(
+            ParsedPfb::parse(&v).unwrap_err(),
+            "PFB segment exceeds file size"
+        );
 
         let good = sample();
         for cut in 0..good.len() {

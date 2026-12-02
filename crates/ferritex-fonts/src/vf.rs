@@ -52,8 +52,7 @@ impl VirtualFont {
     /// Every length is bounds-checked, so a corrupt file yields `Err` rather than a panic.
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         let mut r = ByteReader::new(bytes);
-        Self::parse_from(name.into(), &mut r)
-            .map_err(|e| format!("{e} (at byte {})", r.position()))
+        Self::parse_from(name.into(), &mut r).map_err(|e| format!("{e} (at byte {})", r.position()))
     }
 
     fn parse_from(name: String, r: &mut ByteReader<'_>) -> Result<Self, String> {
@@ -334,7 +333,9 @@ mod tests {
         v.extend_from_slice(&[0, 5]);
         v.extend_from_slice(b"cmr10");
         // short packet for 'A': set_char 'A', right2 100, xxx1 "zz", set_rule
-        let dvi = [65u8, 144, 0, 100, 239, 2, b'z', b'z', 132, 0, 1, 0, 0, 0, 2, 0, 0];
+        let dvi = [
+            65u8, 144, 0, 100, 239, 2, b'z', b'z', 132, 0, 1, 0, 0, 0, 2, 0, 0,
+        ];
         v.push(dvi.len() as u8);
         v.push(b'A');
         v.extend_from_slice(&[0, 0x80, 0]);

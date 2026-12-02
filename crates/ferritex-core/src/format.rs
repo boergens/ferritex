@@ -326,7 +326,9 @@ impl FormatSnapshot {
         for idx in 0..MATH_FAM_SLOTS {
             let f = *self.eqtb.math_fams.get(idx);
             if f as usize >= n_fonts {
-                return Err(format!("math family slot {idx} selects font {f} of {n_fonts}"));
+                return Err(format!(
+                    "math family slot {idx} selects font {f} of {n_fonts}"
+                ));
             }
         }
         let cur = self.eqtb.font().tfm_id;
@@ -430,7 +432,12 @@ impl FormatSnapshot {
                 "{cs_limit} control sequence bindings for {name_count} names"
             ));
         }
-        r.count(cs_limit as u64, 1, MAX_FORMAT_ITEMS, "control sequence binding")?;
+        r.count(
+            cs_limit as u64,
+            1,
+            MAX_FORMAT_ITEMS,
+            "control sequence binding",
+        )?;
         for i in 0..name_count {
             let b = decode_cs_binding(r)?;
             eqtb.cs_bindings.set(i, b);
@@ -628,7 +635,9 @@ fn decode_font_style(r: &mut ByteReader<'_>) -> Result<FontStyle, String> {
 fn decode_reg_index(r: &mut ByteReader<'_>, slots: usize, what: &str) -> Result<usize, String> {
     let idx = r.u16_le()? as usize;
     if idx >= slots {
-        return Err(format!("{what} register index {idx} out of range (< {slots})"));
+        return Err(format!(
+            "{what} register index {idx} out of range (< {slots})"
+        ));
     }
     Ok(idx)
 }
@@ -790,7 +799,11 @@ mod tests {
         eqtb.set_count(42, 7, true);
         eqtb.set_dimen(DimenReg::HSIZE, Scaled::from_pt_int(300), true);
         eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::hfil(), true);
-        eqtb.set_muskip(MuskipReg::THIN_MUSKIP, GlueSpec::fixed(Scaled::ONE_PT), true);
+        eqtb.set_muskip(
+            MuskipReg::THIN_MUSKIP,
+            GlueSpec::fixed(Scaled::ONE_PT),
+            true,
+        );
         eqtb.set_toks(
             ToksReg::EVERY_PAR,
             Some(Arc::new(vec![tok(TokenKind::ControlSeq(relax))])),
@@ -810,7 +823,9 @@ mod tests {
         );
         eqtb.set_math_fam_font(0, 1, 8, true);
         let mut hyphenation = HyphenationDict::new();
-        for p in ["hy3ph", "2p1h", "ph2e", "hen5a", "2n1a", "1tio", "2io", "o2n"] {
+        for p in [
+            "hy3ph", "2p1h", "ph2e", "hen5a", "2n1a", "1tio", "2io", "o2n",
+        ] {
             hyphenation.insert_pattern(p);
         }
         hyphenation.insert_exception("ta-ble");
@@ -943,7 +958,10 @@ mod tests {
     #[test]
     fn dangling_indices_are_refused() {
         let foo = CsId(1);
-        let e = with_tiny(|s| s.eqtb.set_cs(foo, CsBinding::Macro(MacroId(9_999_999)), true));
+        let e = with_tiny(|s| {
+            s.eqtb
+                .set_cs(foo, CsBinding::Macro(MacroId(9_999_999)), true)
+        });
         assert!(e.contains("dangling binding Macro"), "{e}");
 
         let e = with_tiny_macro(|d| d.body.push(tok(TokenKind::ControlSeq(CsId(777)))));

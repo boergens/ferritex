@@ -246,11 +246,10 @@ impl<'a> ByteReader<'a> {
         limit: usize,
         what: &'static str,
     ) -> ReadResult<usize> {
-        let by_bytes = if min_item_size == 0 {
-            u64::MAX
-        } else {
-            (self.remaining() / min_item_size) as u64
-        };
+        let by_bytes = self
+            .remaining()
+            .checked_div(min_item_size)
+            .map_or(u64::MAX, |n| n as u64);
         let max = by_bytes.min(limit as u64);
         if count > max {
             return Err(ReadError::TooMany {

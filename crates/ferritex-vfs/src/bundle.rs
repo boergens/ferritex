@@ -267,7 +267,9 @@ mod tests {
 
         let mut v = sample().to_bytes();
         v.push(0);
-        assert!(AssetBundle::from_bytes(&v).unwrap_err().contains("trailing"));
+        assert!(AssetBundle::from_bytes(&v)
+            .unwrap_err()
+            .contains("trailing"));
         assert!(AssetBundle::from_bytes(b"FTXBND0").is_err());
         assert!(AssetBundle::from_bytes(b"FTXBND02\0\0\0\0").is_err());
     }

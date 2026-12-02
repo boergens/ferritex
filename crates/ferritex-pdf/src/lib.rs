@@ -547,7 +547,9 @@ fn embed_xobject_asset(
             let extra = smask_ref.unwrap_or_default();
             let obj_id = offsets.len();
             offsets.push(pdf.len());
-            write_png_image_object(pdf, obj_id, png.width, png.height, &cs_spec, &extra, &png.color);
+            write_png_image_object(
+                pdf, obj_id, png.width, png.height, &cs_spec, &extra, &png.color,
+            );
             Some(EmbeddedXObjectInfo {
                 alias,
                 obj_id,

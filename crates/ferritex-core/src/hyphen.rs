@@ -364,14 +364,19 @@ mod tests {
     #[test]
     fn corrupt_tries_are_refused() {
         let mut dict = HyphenationDict::new();
-        for pat in ["hy3ph", "2p1h", "ph2e", "hen5a", "2n1a", "1tio", "2io", "o2n"] {
+        for pat in [
+            "hy3ph", "2p1h", "ph2e", "hen5a", "2n1a", "1tio", "2io", "o2n",
+        ] {
             dict.insert_pattern(pat);
         }
         dict.insert_exception("ta-ble");
         let mut good = Vec::new();
         dict.encode_binary(&mut good);
         let back = decode(&good).expect("round trip");
-        assert_eq!(back.hyphenate("hyphenation", 2, 3), dict.hyphenate("hyphenation", 2, 3));
+        assert_eq!(
+            back.hyphenate("hyphenation", 2, 3),
+            dict.hyphenate("hyphenation", 2, 3)
+        );
 
         assert!(decode(&one_node(&[(b'a', 0)])).is_ok());
         let e = decode(&one_node(&[(b'a', 7)])).unwrap_err();

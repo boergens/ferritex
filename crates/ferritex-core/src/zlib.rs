@@ -71,7 +71,11 @@ const fn crc_table() -> [u32; 256] {
         let mut c = n as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         table[n] = c;
@@ -233,7 +237,7 @@ impl Huffman {
             h.firstcode[i] = code;
             h.firstsymbol[i] = k;
             code += sizes[i];
-            if sizes[i] != 0 && code - 1 >= (1 << i) {
+            if sizes[i] != 0 && code > (1 << i) {
                 return Err(InflateError::Corrupt("oversubscribed Huffman code"));
             }
             h.maxcode[i] = code << (16 - i);
@@ -444,7 +448,7 @@ pub fn zlib_decompress_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, 
     if cmf >> 4 > 7 {
         return Err(InflateError::BadHeader("window size above 32 KiB"));
     }
-    if ((cmf as u16) << 8 | flg as u16) % 31 != 0 {
+    if !((cmf as u16) << 8 | flg as u16).is_multiple_of(31) {
         return Err(InflateError::BadHeader("header check bits"));
     }
     if flg & 0x20 != 0 {
@@ -506,7 +510,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new(out: Vec<u8>) -> Self {
-        Self { out, buf: 0, cnt: 0 }
+        Self {
+            out,
+            buf: 0,
+            cnt: 0,
+        }
     }
 
     /// Append the low `n <= 32` bits of `bits`, LSB first.
@@ -870,8 +878,16 @@ impl<'a> Encoder<'a> {
         lit_freq[256] = 1;
 
         let cost = |ll: &[u8], dl: &[u8]| -> u64 {
-            let l: u64 = lit_freq.iter().zip(ll).map(|(&f, &b)| f as u64 * b as u64).sum();
-            let d: u64 = dist_freq.iter().zip(dl).map(|(&f, &b)| f as u64 * b as u64).sum();
+            let l: u64 = lit_freq
+                .iter()
+                .zip(ll)
+                .map(|(&f, &b)| f as u64 * b as u64)
+                .sum();
+            let d: u64 = dist_freq
+                .iter()
+                .zip(dl)
+                .map(|(&f, &b)| f as u64 * b as u64)
+                .sum();
             l + d + extra_bits
         };
 
@@ -888,7 +904,12 @@ impl<'a> Encoder<'a> {
             cl_freq[sym as usize] += 1;
         }
         let cl_lens = huffman_lengths(&cl_freq, 7);
-        let hclen = 4.max(CL_ORDER.iter().rposition(|&i| cl_lens[i] > 0).map_or(0, |p| p + 1));
+        let hclen = 4.max(
+            CL_ORDER
+                .iter()
+                .rposition(|&i| cl_lens[i] > 0)
+                .map_or(0, |p| p + 1),
+        );
         let rle_bits: u64 = rle
             .iter()
             .map(|&(sym, _)| cl_lens[sym as usize] as u64 + rle_extra_bits(sym) as u64)
@@ -1029,11 +1050,15 @@ mod tests {
     fn samples() -> Vec<Vec<u8>> {
         let mut rng = Rng(0x1234_5678_9abc_def1);
         let random: Vec<u8> = (0..70_000).map(|_| rng.next() as u8).collect();
-        let text = b"Ferritex deflate test: the quick brown fox jumps over the lazy dog. "
-            .repeat(2_000);
+        let text =
+            b"Ferritex deflate test: the quick brown fox jumps over the lazy dog. ".repeat(2_000);
         let mut mixed = Vec::new();
         for i in 0..200_000u32 {
-            mixed.push(if i % 7 == 0 { (rng.next() % 4) as u8 } else { (i / 300) as u8 });
+            mixed.push(if i % 7 == 0 {
+                (rng.next() % 4) as u8
+            } else {
+                (i / 300) as u8
+            });
         }
         vec![
             Vec::new(),
@@ -1058,7 +1083,11 @@ mod tests {
             assert_eq!(zlib_decompress_limited(&s, data.len()).unwrap(), data);
             // Compressible inputs must actually shrink.
             if data.len() >= 100_000 {
-                assert!(z.len() < data.len() / 2 || data.len() == 70_000, "{}", z.len());
+                assert!(
+                    z.len() < data.len() / 2 || data.len() == 70_000,
+                    "{}",
+                    z.len()
+                );
             }
         }
         assert!(zlib_compress(&[0xab; 100_000]).len() < 400);
@@ -1081,7 +1110,7 @@ mod tests {
     #[test]
     fn huffman_lengths_are_limited_and_complete() {
         // Fibonacci frequencies force deep trees.
-        let mut freq = vec![0u32; 40];
+        let mut freq = [0u32; 40];
         let (mut a, mut b) = (1u32, 1u32);
         for f in freq.iter_mut() {
             *f = a;
