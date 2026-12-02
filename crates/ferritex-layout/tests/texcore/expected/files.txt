@@ -1,8 +1,19 @@
 === input_endinput
+>> macro:->b
 === input_noeol
+>> macro:->abc
 === input_braces
+>> macro:->abc
 === read_file
+>> macro:->first line
+>> macro:->{second line} tail
+>> macro:->\par
+>> macro:->last
+>> macro:->\par
+>> macro:->NE
 === readline_file
+>> macro:->first line^^M
+>> macro:->E
 === openin_missing
 >> macro:->E
 === write_roundtrip

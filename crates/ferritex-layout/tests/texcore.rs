@@ -87,6 +87,12 @@ fn boot_plain() -> Option<FormatSnapshot> {
 fn run_case(snap: FormatSnapshot, prelude: String, code: String, n: usize) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!("ferritex-texcore-{}-{n}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
+    // Fixture files (tests/texcore/files/*) are in the working directory of every case.
+    if let Ok(entries) = std::fs::read_dir(suite_dir().join("files")) {
+        for e in entries.flatten() {
+            let _ = std::fs::copy(e.path(), dir.join(e.file_name()));
+        }
+    }
     let vfs = NativeVfs::new(&dir);
     let mut engine = IncrementalEngine::from_format(snap, &vfs);
     engine.jobname = String::from("case");

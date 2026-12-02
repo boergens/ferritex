@@ -42,6 +42,9 @@ def build_format(workdir):
 def run_case(fmt, name, code):
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
+        # Fixture files (files/*) are available in the working directory of every case.
+        for f in sorted((HERE / "files").glob("*")):
+            (d / f.name).write_bytes(f.read_bytes())
         (d / "case.tex").write_text(PRELUDE + code + "\n\\end\n")
         env = dict(os.environ, max_print_line="100000")
         try:
