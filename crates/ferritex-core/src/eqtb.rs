@@ -173,6 +173,18 @@ pub enum FontStyle {
 }
 
 impl FontStyle {
+    /// Number of styles; `FontKey::styled` uses `style as u16` as a built-in font slot id.
+    pub const COUNT: usize = 8;
+
+    /// Strict decoder for untrusted data (format files): `None` for anything but `0..=7`.
+    pub fn try_from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Roman),
+            1..=7 => Some(Self::from_u8(v)),
+            _ => None,
+        }
+    }
+
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Bold,

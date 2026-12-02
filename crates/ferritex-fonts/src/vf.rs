@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use ferritex_core::bytes::{ByteReader, ReadError};
 use ferritex_core::Scaled;
 
 #[derive(Clone, Debug)]
@@ -47,45 +48,40 @@ pub struct VirtualFont {
 }
 
 impl VirtualFont {
-    pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.len() < 12 || bytes[0] != 247 || bytes[1] != 202 {
-            return Err("invalid .vf preamble header (expected 247, 202)");
+    /// Parse a `.vf` file (preamble, font definitions, character packets, postamble).
+    /// Every length is bounds-checked, so a corrupt file yields `Err` rather than a panic.
+    pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
+        let mut r = ByteReader::new(bytes);
+        Self::parse_from(name.into(), &mut r).map_err(|e| format!("{e} (at byte {})", r.position()))
+    }
+
+    fn parse_from(name: String, r: &mut ByteReader<'_>) -> Result<Self, String> {
+        if r.u8()? != 247 || r.u8()? != 202 {
+            return Err("invalid .vf preamble (expected 247, 202)".into());
         }
-        let comment_len = bytes[2] as usize;
-        let mut pos = 3 + comment_len;
-        if pos + 8 > bytes.len() {
-            return Err("truncated .vf header");
-        }
-        let checksum = read_u32_be(bytes, &mut pos)?;
-        let design_size_fix = read_i32_be(bytes, &mut pos)?;
+        let comment_len = r.u8()? as usize;
+        r.skip(comment_len)?;
+        let checksum = r.u32_be()?;
+        let design_size_fix = r.i32_be()?;
 
         let mut subfonts = HashMap::new();
         let mut default_subfont = None;
         let mut packets = HashMap::new();
 
-        while pos < bytes.len() {
-            let cmd = bytes[pos];
-            pos += 1;
+        while !r.is_at_end() {
+            let cmd = r.u8()?;
             match cmd {
                 248 => break, // POST
                 243..=246 => {
-                    // FNT_DEF1..4
-                    let k_bytes = (cmd - 242) as usize;
-                    let font_num = read_uint_be(bytes, &mut pos, k_bytes)?;
-                    let _cs = read_u32_be(bytes, &mut pos)?;
-                    let scale_fix = read_i32_be(bytes, &mut pos)?;
-                    let design_fix = read_i32_be(bytes, &mut pos)?;
-                    if pos + 2 > bytes.len() {
-                        return Err("truncated FNT_DEF path");
-                    }
-                    let area_len = bytes[pos] as usize;
-                    let name_len = bytes[pos + 1] as usize;
-                    pos += 2;
-                    if pos + area_len + name_len > bytes.len() {
-                        return Err("truncated FNT_DEF font name");
-                    }
-                    let raw_name = &bytes[pos + area_len..pos + area_len + name_len];
-                    pos += area_len + name_len;
+                    // FNT_DEF1..4: k[1..4] c[4] s[4] d[4] a[1] l[1] n[a+l]
+                    let font_num = r.uint_be((cmd - 242) as usize)?;
+                    let _cs = r.u32_be()?;
+                    let scale_fix = r.i32_be()?;
+                    let design_fix = r.i32_be()?;
+                    let area_len = r.u8()? as usize;
+                    let name_len = r.u8()? as usize;
+                    r.skip(area_len)?;
+                    let raw_name = r.bytes(name_len)?;
                     let tfm_name = String::from_utf8_lossy(raw_name).into_owned();
                     if default_subfont.is_none() {
                         default_subfont = Some(font_num);
@@ -102,14 +98,10 @@ impl VirtualFont {
                 }
                 242 => {
                     // Long packet (`pl[4], cc[4], tfm[4], dvi[pl]`)
-                    let pl = read_u32_be(bytes, &mut pos)? as usize;
-                    let cc = read_u32_be(bytes, &mut pos)?;
-                    let tfm_w = read_i32_be(bytes, &mut pos)?;
-                    if pos + pl > bytes.len() {
-                        return Err("truncated long .vf packet");
-                    }
-                    let dvi = bytes[pos..pos + pl].to_vec();
-                    pos += pl;
+                    let pl = r.u32_be()?;
+                    let cc = r.u32_be()?;
+                    let tfm_w = r.i32_be()?;
+                    let dvi = r.bytes_u64(pl as u64)?.to_vec();
                     packets.insert(
                         cc,
                         VfCharPacket {
@@ -119,18 +111,10 @@ impl VirtualFont {
                     );
                 }
                 pl_byte if pl_byte < 242 => {
-                    let pl = pl_byte as usize;
-                    if pos + 4 + pl > bytes.len() {
-                        return Err("truncated short .vf packet");
-                    }
-                    let cc = bytes[pos] as u32;
-                    pos += 1;
-                    let tfm_w = ((bytes[pos] as i32) << 16)
-                        | ((bytes[pos + 1] as i32) << 8)
-                        | (bytes[pos + 2] as i32);
-                    pos += 3;
-                    let dvi = bytes[pos..pos + pl].to_vec();
-                    pos += pl;
+                    // Short packet (`cc[1], tfm[3], dvi[pl]`)
+                    let cc = r.u8()? as u32;
+                    let tfm_w = r.uint_be(3)? as i32;
+                    let dvi = r.bytes(pl_byte as usize)?.to_vec();
                     packets.insert(
                         cc,
                         VfCharPacket {
@@ -139,12 +123,11 @@ impl VirtualFont {
                         },
                     );
                 }
-                _ => return Err("unexpected opcode in .vf top level"),
+                other => return Err(format!("unexpected opcode {other} in .vf top level")),
             }
         }
-
         Ok(Self {
-            name: name.into(),
+            name,
             checksum,
             design_size_fix,
             default_subfont,
@@ -305,7 +288,7 @@ impl VirtualFont {
                 239..=242 => {
                     let k = (op - 238) as usize;
                     if let Ok(slen) = read_uint_be(dvi, &mut pos, k) {
-                        pos = (pos + slen as usize).min(dvi.len());
+                        pos = pos.saturating_add(slen as usize).min(dvi.len());
                     }
                 }
                 _ => break,
@@ -316,44 +299,118 @@ impl VirtualFont {
     }
 }
 
-fn read_u32_be(bytes: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
-    if *pos + 4 > bytes.len() {
-        return Err("EOF reading u32");
-    }
-    let v = u32::from_be_bytes([
-        bytes[*pos],
-        bytes[*pos + 1],
-        bytes[*pos + 2],
-        bytes[*pos + 3],
-    ]);
-    *pos += 4;
+fn read_i32_be(bytes: &[u8], pos: &mut usize) -> Result<i32, ReadError> {
+    read_sint_be(bytes, pos, 4)
+}
+
+fn read_uint_be(bytes: &[u8], pos: &mut usize, k: usize) -> Result<u32, ReadError> {
+    let mut r = ByteReader::at(bytes, *pos)?;
+    let v = r.uint_be(k)?;
+    *pos = r.position();
     Ok(v)
 }
 
-fn read_i32_be(bytes: &[u8], pos: &mut usize) -> Result<i32, &'static str> {
-    Ok(read_u32_be(bytes, pos)? as i32)
-}
-
-fn read_uint_be(bytes: &[u8], pos: &mut usize, k: usize) -> Result<u32, &'static str> {
-    if *pos + k > bytes.len() {
-        return Err("EOF reading uint");
-    }
-    let mut v = 0u32;
-    for i in 0..k {
-        v = (v << 8) | (bytes[*pos + i] as u32);
-    }
-    *pos += k;
+fn read_sint_be(bytes: &[u8], pos: &mut usize, k: usize) -> Result<i32, ReadError> {
+    let mut r = ByteReader::at(bytes, *pos)?;
+    let v = r.sint_be(k)?;
+    *pos = r.position();
     Ok(v)
 }
 
-fn read_sint_be(bytes: &[u8], pos: &mut usize, k: usize) -> Result<i32, &'static str> {
-    if *pos + k > bytes.len() || k == 0 {
-        return Err("EOF reading sint");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_vf() -> Vec<u8> {
+        let mut v = vec![247, 202, 3, b'a', b'b', b'c'];
+        v.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        v.extend_from_slice(&(10i32 << 20).to_be_bytes());
+        // fnt_def1 0: checksum, scale 1.0, design 10pt, area "", name "cmr10"
+        v.extend_from_slice(&[243, 0]);
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&(1i32 << 20).to_be_bytes());
+        v.extend_from_slice(&(10i32 << 20).to_be_bytes());
+        v.extend_from_slice(&[0, 5]);
+        v.extend_from_slice(b"cmr10");
+        // short packet for 'A': set_char 'A', right2 100, xxx1 "zz", set_rule
+        let dvi = [
+            65u8, 144, 0, 100, 239, 2, b'z', b'z', 132, 0, 1, 0, 0, 0, 2, 0, 0,
+        ];
+        v.push(dvi.len() as u8);
+        v.push(b'A');
+        v.extend_from_slice(&[0, 0x80, 0]);
+        v.extend_from_slice(&dvi);
+        // long packet for 'B': push, down1 -1, set_char 'B', pop
+        let dvi = [141u8, 157, 0xff, 66, 142];
+        v.push(242);
+        v.extend_from_slice(&(dvi.len() as u32).to_be_bytes());
+        v.extend_from_slice(&66u32.to_be_bytes());
+        v.extend_from_slice(&(1i32 << 19).to_be_bytes());
+        v.extend_from_slice(&dvi);
+        v.extend_from_slice(&[248, 248, 248]);
+        v
     }
-    let mut v = (bytes[*pos] as i8) as i32;
-    for i in 1..k {
-        v = (v << 8) | (bytes[*pos + i] as i32);
+
+    fn expand_all(vf: &VirtualFont) -> usize {
+        let at = Scaled::from_pt_int(10);
+        (0..=255u8)
+            .filter_map(|c| vf.expand_char(c, at, |_, sz, _| Scaled::from_sp(sz.sp() / 2)))
+            .map(|ops| ops.len())
+            .sum()
     }
-    *pos += k;
-    Ok(v)
+
+    #[test]
+    fn parses_and_expands_sample() {
+        let vf = VirtualFont::parse("x", &sample_vf()).expect("valid vf");
+        assert_eq!(vf.subfonts.len(), 1);
+        assert_eq!(vf.packets.len(), 2);
+        // 'A': glyph + rule, 'B': glyph.
+        assert_eq!(expand_all(&vf), 3);
+    }
+
+    // `pl + pos` of a long packet and `pos + slen` of an `xxx4` special wrapped on wasm32.
+    #[test]
+    fn huge_lengths_are_refused() {
+        let mut v = sample_vf();
+        let post = v.len() - 3;
+        v.truncate(post);
+        v.push(242);
+        v.extend_from_slice(&0xffff_fff0u32.to_be_bytes());
+        v.extend_from_slice(&[0; 8]);
+        let e = VirtualFont::parse("x", &v).unwrap_err();
+        assert!(e.contains("unexpected end of data"), "{e}");
+
+        let mut vf = VirtualFont::parse("x", &sample_vf()).unwrap();
+        let pkt = vf.packets.get_mut(&65).unwrap();
+        pkt.dvi_program = vec![65, 242, 0xff, 0xff, 0xff, 0xf0, 66, 66];
+        let ops = vf.expand_char(65, Scaled::from_pt_int(10), |_, _, _| Scaled::ONE_PT);
+        assert_eq!(ops.map(|o| o.len()), Some(1));
+    }
+
+    #[test]
+    fn mutated_vfs_never_panic() {
+        let good = sample_vf();
+        for cut in 0..good.len() {
+            if let Ok(vf) = VirtualFont::parse("x", &good[..cut]) {
+                expand_all(&vf);
+            }
+        }
+        for byte in 0..good.len() {
+            for bit in 0..8 {
+                let mut v = good.clone();
+                v[byte] ^= 1 << bit;
+                if let Ok(vf) = VirtualFont::parse("x", &v) {
+                    expand_all(&vf);
+                }
+            }
+            for pat in [0x00u8, 0xff, 0x80, 0xf0] {
+                let mut v = good.clone();
+                let end = (byte + 4).min(v.len());
+                v[byte..end].fill(pat);
+                if let Ok(vf) = VirtualFont::parse("x", &v) {
+                    expand_all(&vf);
+                }
+            }
+        }
+    }
 }

@@ -60,6 +60,9 @@ dependencies = [
 [[package]]
 name = "ferritex-vfs"
 version = "0.1.0"
+dependencies = [
+ "ferritex-core",
+]
 
 [[package]]
 name = "ferritex-vm"

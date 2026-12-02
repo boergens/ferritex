@@ -10,11 +10,104 @@ use ferritex_vfs::VirtualFileSystem;
 pub use pfb::ParsedPfb;
 pub use vf::{VfOp, VirtualFont};
 
-#[derive(Clone, Debug)]
+/// Why a `.tfm` file was rejected. The checks are those of TeX's `read_font_info`
+/// (TeX: The Program §560–575), so a file TeX would call "Bad metric (TFM) file" is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TfmError {
     TooShort,
     InvalidHeader(&'static str),
-    LengthMismatch { expected_words: usize, actual_words: usize },
+    LengthMismatch {
+        expected_words: usize,
+        actual_words: usize,
+    },
+    /// A `char_info` word of character `char_code` is inconsistent.
+    BadCharInfo {
+        char_code: u8,
+        reason: &'static str,
+    },
+    /// A dimension is not a valid `fix_word` (absolute value 16 or more).
+    BadFixWord {
+        table: &'static str,
+        index: usize,
+    },
+    /// Ligature/kern instruction `index` is inconsistent.
+    BadLigKern {
+        index: usize,
+        reason: &'static str,
+    },
+    /// Extensible recipe `index` names a character that does not exist.
+    BadExtensible {
+        index: usize,
+    },
+    /// The next-larger chain starting at `char_code` loops.
+    CharListCycle {
+        char_code: u8,
+    },
+}
+
+impl core::fmt::Display for TfmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooShort => write!(f, "file is too short for a TFM header"),
+            Self::InvalidHeader(why) => write!(f, "invalid header: {why}"),
+            Self::LengthMismatch {
+                expected_words,
+                actual_words,
+            } => write!(
+                f,
+                "length mismatch: header implies {expected_words} words, file has {actual_words}"
+            ),
+            Self::BadCharInfo { char_code, reason } => {
+                write!(f, "character {char_code}: {reason}")
+            }
+            Self::BadFixWord { table, index } => {
+                write!(f, "{table}[{index}] is not a valid fix_word")
+            }
+            Self::BadLigKern { index, reason } => {
+                write!(f, "lig/kern instruction {index}: {reason}")
+            }
+            Self::BadExtensible { index } => {
+                write!(f, "extensible recipe {index} uses a nonexistent character")
+            }
+            Self::CharListCycle { char_code } => {
+                write!(f, "next-larger chain of character {char_code} is cyclic")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TfmError {}
+
+/// Pieces of an extensible delimiter (`TFM` `exten` entry): optional top, middle and bottom
+/// pieces and the repeatable piece, as character codes of the same font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtensibleRecipe {
+    pub top: Option<u8>,
+    pub mid: Option<u8>,
+    pub bot: Option<u8>,
+    pub rep: u8,
+}
+
+/// `.tfm` / `.vf` loading problem recorded by [`FontSystem`]. The font system substitutes a
+/// fallback and carries on; whether to report or abort is the caller's decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontLoadIssue {
+    /// No `.tfm` file was found; built-in fallback metrics were used.
+    MissingTfm { font: String },
+    /// The `.tfm` file was rejected; built-in fallback metrics were used.
+    BadTfm { font: String, error: TfmError },
+    /// The `.vf` file was rejected; the font is used without its virtual-font packets.
+    BadVf { font: String, error: String },
+}
+
+impl core::fmt::Display for FontLoadIssue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MissingTfm { font } => write!(f, "font metric file {font}.tfm not found"),
+            Self::BadTfm { font, error } => write!(f, "bad metric (TFM) file {font}.tfm: {error}"),
+            Self::BadVf { font, error } => write!(f, "bad virtual font file {font}.vf: {error}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -58,67 +151,91 @@ pub struct TfmFont {
     italics: Vec<i32>,
     lig_kern_map: HashMap<(u8, u8), LigKernAction>,
     params: Vec<i32>,
+    /// Extensible recipes `[top, mid, bot, rep]`, indexed by the `remainder` of characters
+    /// with tag 3.
+    exten: Vec<[u8; 4]>,
 }
 
+/// `char_info` tags (TeX: The Program §544).
+const TAG_LIG: u8 = 1;
+const TAG_LIST: u8 = 2;
+const TAG_EXT: u8 = 3;
+
 impl TfmFont {
-    #[inline]
-    fn read_u16_be(bytes: &[u8], offset: usize) -> u16 {
-        u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
-    }
-
-    #[inline]
-    fn read_i32_be(bytes: &[u8], word_idx: usize) -> i32 {
-        let o = word_idx * 4;
-        i32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
-    }
-
-    #[inline]
-    fn read_u32_be(bytes: &[u8], word_idx: usize) -> u32 {
-        Self::read_i32_be(bytes, word_idx) as u32
-    }
-
-    /// Parse a binary `.tfm` file according to Knuth's TeX: The Program §540–547.
+    /// Parse a binary `.tfm` file, applying every consistency check of TeX's
+    /// `read_font_info` (TeX: The Program §560–575): header sizes, `char_info` indices,
+    /// `fix_word` ranges, ligature/kern program targets, extensible recipes and next-larger
+    /// cycles. A file TeX would reject as "Bad metric (TFM) file" yields `Err`.
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, TfmError> {
         if bytes.len() < 24 {
             return Err(TfmError::TooShort);
         }
-        let lf = Self::read_u16_be(bytes, 0) as usize;
-        let lh = Self::read_u16_be(bytes, 2) as usize;
-        let bc = Self::read_u16_be(bytes, 4) as usize;
-        let ec = Self::read_u16_be(bytes, 6) as usize;
-        let nw = Self::read_u16_be(bytes, 8) as usize;
-        let nh = Self::read_u16_be(bytes, 10) as usize;
-        let nd = Self::read_u16_be(bytes, 12) as usize;
-        let ni = Self::read_u16_be(bytes, 14) as usize;
-        let nl = Self::read_u16_be(bytes, 16) as usize;
-        let nk = Self::read_u16_be(bytes, 18) as usize;
-        let ne = Self::read_u16_be(bytes, 20) as usize;
-        let np = Self::read_u16_be(bytes, 22) as usize;
-
-        if lh < 2 || bc > ec + 1 || ec > 255 {
-            return Err(TfmError::InvalidHeader("invalid bc/ec/lh bounds"));
+        let mut sizes = [0usize; 12];
+        for (i, s) in sizes.iter_mut().enumerate() {
+            let hw = u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+            // TeX §565: every size is a non-negative 15-bit halfword.
+            if hw >= 0x8000 {
+                return Err(TfmError::InvalidHeader("size field of 32768 or more"));
+            }
+            *s = hw as usize;
         }
-        let char_count = if bc <= ec { ec - bc + 1 } else { 0 };
+        let [lf, lh, mut bc, mut ec, nw, nh, nd, ni, nl, nk, ne, np] = sizes;
+
+        if bc > ec + 1 || ec > 255 {
+            return Err(TfmError::InvalidHeader("invalid bc/ec bounds"));
+        }
+        if bc > 255 {
+            // TeX §566: bc = 256, ec = 255 describes a font without characters.
+            bc = 1;
+            ec = 0;
+        }
+        if lh < 2 {
+            return Err(TfmError::InvalidHeader("header shorter than two words"));
+        }
+        if nw == 0 || nh == 0 || nd == 0 || ni == 0 {
+            return Err(TfmError::InvalidHeader(
+                "empty width/height/depth/italic table",
+            ));
+        }
+        let char_count = ec + 1 - bc;
         let expected_lf = 6 + lh + char_count + nw + nh + nd + ni + nl + nk + ne + np;
-        if lf != expected_lf || bytes.len() < lf * 4 {
+        if lf != expected_lf || bytes.len() / 4 < lf {
             return Err(TfmError::LengthMismatch {
                 expected_words: expected_lf,
                 actual_words: bytes.len() / 4,
             });
         }
+        // All word reads below stay inside the first `lf` words, which exist.
+        let word = |idx: usize| -> [u8; 4] {
+            let o = idx * 4;
+            [bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]
+        };
+        let fix_words = |start: usize, count: usize, table: &'static str| {
+            (0..count)
+                .map(|i| {
+                    let w = word(start + i);
+                    // TeX §571 `store_scaled`: the first byte must be 0 or 255.
+                    if w[0] == 0 || w[0] == 255 {
+                        Ok(i32::from_be_bytes(w))
+                    } else {
+                        Err(TfmError::BadFixWord { table, index: i })
+                    }
+                })
+                .collect::<Result<Vec<i32>, TfmError>>()
+        };
 
         let mut cursor = 6;
-        let checksum = Self::read_u32_be(bytes, cursor);
-        let design_size_fix = Self::read_i32_be(bytes, cursor + 1);
+        let checksum = u32::from_be_bytes(word(cursor));
+        let design_size_fix = i32::from_be_bytes(word(cursor + 1));
+        // TeX §568: the design size is at least 1pt and less than 2048pt.
+        if design_size_fix < (1 << 20) {
+            return Err(TfmError::InvalidHeader("design size below 1pt"));
+        }
         cursor += lh;
 
         let mut char_info = Vec::with_capacity(char_count);
         for i in 0..char_count {
-            let w = Self::read_u32_be(bytes, cursor + i);
-            let b0 = ((w >> 24) & 0xff) as u8;
-            let b1 = ((w >> 16) & 0xff) as u8;
-            let b2 = ((w >> 8) & 0xff) as u8;
-            let b3 = (w & 0xff) as u8;
+            let [b0, b1, b2, b3] = word(cursor + i);
             char_info.push(RawCharInfo {
                 width_idx: b0,
                 height_idx: b1 >> 4,
@@ -129,25 +246,128 @@ impl TfmFont {
             });
         }
         cursor += char_count;
-
-        let read_vec = |start: usize, count: usize| -> Vec<i32> {
-            (0..count).map(|i| Self::read_i32_be(bytes, start + i)).collect()
+        let exists = |c: usize| -> bool {
+            c >= bc && c <= ec && char_info[c - bc].width_idx != 0
         };
 
-        let widths = read_vec(cursor, nw);
+        // TeX §570: indices in range, tag targets valid, next-larger chains acyclic.
+        for (i, ci) in char_info.iter().enumerate() {
+            let code = (bc + i) as u8;
+            let bad = |reason| TfmError::BadCharInfo {
+                char_code: code,
+                reason,
+            };
+            if ci.width_idx as usize >= nw
+                || ci.height_idx as usize >= nh
+                || ci.depth_idx as usize >= nd
+                || ci.italic_idx as usize >= ni
+            {
+                return Err(bad("dimension index out of range"));
+            }
+            let d = ci.remainder as usize;
+            match ci.tag {
+                TAG_LIG if d >= nl => return Err(bad("ligature program index out of range")),
+                TAG_EXT if d >= ne => return Err(bad("extensible recipe index out of range")),
+                TAG_LIST => {
+                    if d < bc || d > ec {
+                        return Err(bad("next-larger character out of range"));
+                    }
+                    // Follow the chain while it moves to smaller codes; meeting this
+                    // character again means a cycle (chains through larger codes are
+                    // checked when those characters are visited).
+                    let mut next = d;
+                    while next < bc + i {
+                        let nci = &char_info[next - bc];
+                        if nci.tag != TAG_LIST {
+                            break;
+                        }
+                        next = nci.remainder as usize;
+                    }
+                    if next == bc + i {
+                        return Err(TfmError::CharListCycle { char_code: code });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let widths = fix_words(cursor, nw, "width")?;
         cursor += nw;
-        let heights = read_vec(cursor, nh);
+        let heights = fix_words(cursor, nh, "height")?;
         cursor += nh;
-        let depths = read_vec(cursor, nd);
+        let depths = fix_words(cursor, nd, "depth")?;
         cursor += nd;
-        let italics = read_vec(cursor, ni);
+        let italics = fix_words(cursor, ni, "italic")?;
         cursor += ni;
-        let lig_kern_raw: Vec<u32> = (0..nl).map(|i| Self::read_u32_be(bytes, cursor + i)).collect();
+        if widths[0] != 0 || heights[0] != 0 || depths[0] != 0 || italics[0] != 0 {
+            return Err(TfmError::InvalidHeader(
+                "first width/height/depth/italic is not zero",
+            ));
+        }
+
+        // TeX §573: ligature/kern program.
+        let lig_kern_raw: Vec<u32> = (0..nl)
+            .map(|i| u32::from_be_bytes(word(cursor + i)))
+            .collect();
+        let mut bchar = 256usize;
+        for (k, &instr) in lig_kern_raw.iter().enumerate() {
+            let [a, b, c, d] = instr.to_be_bytes().map(|x| x as usize);
+            let bad = |reason| TfmError::BadLigKern { index: k, reason };
+            if a > 128 {
+                if 256 * c + d >= nl {
+                    return Err(bad("indirect program start out of range"));
+                }
+                if a == 255 && k == 0 {
+                    bchar = b;
+                }
+            } else {
+                if b != bchar && !exists(b) {
+                    return Err(bad("next character does not exist"));
+                }
+                if c < 128 {
+                    if !exists(d) {
+                        return Err(bad("ligature character does not exist"));
+                    }
+                } else if 256 * (c - 128) + d >= nk {
+                    return Err(bad("kern index out of range"));
+                }
+                if a < 128 && k + a + 1 >= nl {
+                    return Err(bad("skip runs past the end of the program"));
+                }
+            }
+        }
         cursor += nl;
-        let kerns = read_vec(cursor, nk);
+        let kerns = fix_words(cursor, nk, "kern")?;
         cursor += nk;
-        cursor += ne; // extensible recipes
-        let params = read_vec(cursor, np);
+
+        // TeX §574: extensible recipes.
+        let mut exten = Vec::with_capacity(ne);
+        for k in 0..ne {
+            let piece = word(cursor + k);
+            let [top, mid, bot, rep] = piece.map(|x| x as usize);
+            let ok = (top == 0 || exists(top))
+                && (mid == 0 || exists(mid))
+                && (bot == 0 || exists(bot))
+                && exists(rep);
+            if !ok {
+                return Err(TfmError::BadExtensible { index: k });
+            }
+            exten.push(piece);
+        }
+        cursor += ne;
+
+        // TeX §575: parameters; all but the slant are fix_words.
+        let mut params = Vec::with_capacity(np);
+        for k in 0..np {
+            let w = word(cursor + k);
+            if k > 0 && w[0] != 0 && w[0] != 255 {
+                return Err(TfmError::BadFixWord {
+                    table: "param",
+                    index: k,
+                });
+            }
+            params.push(i32::from_be_bytes(w));
+        }
 
         // Pre-compile ligature/kerning programs into O(1) lookup pairs
         let mut lig_kern_map = HashMap::new();
@@ -217,6 +437,54 @@ impl TfmFont {
             italics,
             lig_kern_map,
             params,
+            exten,
+        })
+    }
+
+    #[inline]
+    fn info(&self, code: u8) -> Option<&RawCharInfo> {
+        if code < self.bc || code > self.ec {
+            return None;
+        }
+        self.char_info.get((code - self.bc) as usize)
+    }
+
+    /// Whether the font has a glyph for `code` (TeX's `char_exists`: in `bc..=ec` with a
+    /// non-zero width index).
+    #[inline]
+    pub fn char_exists(&self, code: u8) -> bool {
+        self.info(code).is_some_and(|ci| ci.width_idx != 0)
+    }
+
+    /// Metrics of `code`, or `None` if the font has no such character. Unlike
+    /// [`TfmFont::glyph_metrics`] this never invents a substitute width.
+    pub fn glyph_metrics_checked(&self, code: u8, at_size: Scaled) -> Option<GlyphMetrics> {
+        self.char_exists(code)
+            .then(|| self.glyph_metrics(code, at_size))
+    }
+
+    /// Next larger variant of `code` (TFM `list_tag` / "charlist"), used for growing math
+    /// delimiters and radicals. The link is in `bc..=ec` and chains are acyclic; check
+    /// [`TfmFont::char_exists`] on the result, as TeX does.
+    pub fn next_larger(&self, code: u8) -> Option<u8> {
+        let ci = self.info(code)?;
+        (ci.tag == TAG_LIST).then_some(ci.remainder)
+    }
+
+    /// Extensible recipe of `code` (TFM `ext_tag` / "varchar"): pieces for building a
+    /// delimiter of arbitrary size. Every named piece exists in the font.
+    pub fn extensible_recipe(&self, code: u8) -> Option<ExtensibleRecipe> {
+        let ci = self.info(code)?;
+        if ci.tag != TAG_EXT {
+            return None;
+        }
+        let [top, mid, bot, rep] = *self.exten.get(ci.remainder as usize)?;
+        let piece = |c: u8| (c != 0).then_some(c);
+        Some(ExtensibleRecipe {
+            top: piece(top),
+            mid: piece(mid),
+            bot: piece(bot),
+            rep,
         })
     }
 
@@ -319,20 +587,22 @@ impl TfmFont {
             italics,
             lig_kern_map: HashMap::new(),
             params,
+            exten: Vec::new(),
         }
     }
 
     #[inline]
+    /// Metrics of `code`. Codes outside `bc..=ec` get a made-up half-em box (use
+    /// [`TfmFont::glyph_metrics_checked`] to tell missing characters apart).
     pub fn glyph_metrics(&self, code: u8, at_size: Scaled) -> GlyphMetrics {
-        if code < self.bc || code > self.ec {
+        let Some(&ci) = self.info(code) else {
             return GlyphMetrics {
                 width: Scaled::from_tfm_fix_word(1 << 19, at_size),
                 height: Scaled::from_tfm_fix_word((0.68 * (1 << 20) as f64) as i32, at_size),
                 depth: Scaled::ZERO,
                 italic: Scaled::ZERO,
             };
-        }
-        let ci = self.char_info[(code - self.bc) as usize];
+        };
         let w = *self.widths.get(ci.width_idx as usize).unwrap_or(&0);
         let h = *self.heights.get(ci.height_idx as usize).unwrap_or(&0);
         let d = *self.depths.get(ci.depth_idx as usize).unwrap_or(&0);
@@ -428,9 +698,68 @@ pub struct FontSystem {
     slots: Vec<FontSlotDescriptor>,
     pub loaded_real_tfms: usize,
     pub loaded_virtual_fonts: usize,
+    /// Missing or rejected font files, in load order. See [`FontSystem::load_issues`].
+    issues: Vec<FontLoadIssue>,
+}
+
+/// Read and parse `name.tfm`; a missing (if `report_missing`) or rejected file is recorded.
+fn load_tfm_file(
+    issues: &mut Vec<FontLoadIssue>,
+    vfs: &dyn VirtualFileSystem,
+    name: &str,
+    report_missing: bool,
+) -> Option<TfmFont> {
+    let Some(bytes) = vfs.read_tfm(name) else {
+        if report_missing {
+            issues.push(FontLoadIssue::MissingTfm {
+                font: name.to_string(),
+            });
+        }
+        return None;
+    };
+    match TfmFont::parse(name, &bytes) {
+        Ok(tfm) => Some(tfm),
+        Err(error) => {
+            issues.push(FontLoadIssue::BadTfm {
+                font: name.to_string(),
+                error,
+            });
+            None
+        }
+    }
+}
+
+/// Read and parse `name.vf` if it exists; a rejected file is recorded.
+fn load_vf_file(
+    issues: &mut Vec<FontLoadIssue>,
+    vfs: &dyn VirtualFileSystem,
+    name: &str,
+) -> Option<VirtualFont> {
+    let bytes = vfs.read_vf(name)?;
+    match VirtualFont::parse(name, &bytes) {
+        Ok(vf) => Some(vf),
+        Err(error) => {
+            issues.push(FontLoadIssue::BadVf {
+                font: name.to_string(),
+                error,
+            });
+            None
+        }
+    }
 }
 
 impl FontSystem {
+    /// Font files that were missing or rejected so far (fallback metrics were substituted).
+    /// The font system never fails a load itself; the caller decides whether to report these.
+    pub fn load_issues(&self) -> &[FontLoadIssue] {
+        &self.issues
+    }
+
+    /// Drain the recorded [`FontLoadIssue`]s.
+    pub fn take_load_issues(&mut self) -> Vec<FontLoadIssue> {
+        std::mem::take(&mut self.issues)
+    }
+
     pub fn load_from_vfs(vfs: &dyn VirtualFileSystem) -> Self {
         let mapping = [
             (FontStyle::Roman, "cmr10"),
@@ -446,15 +775,12 @@ impl FontSystem {
         let mut loaded_real_tfms = 0usize;
         let mut slots = Vec::with_capacity(16);
         let mut dynamic_tfms = Vec::with_capacity(16);
+        let mut issues = Vec::new();
 
         let fonts = mapping.map(|(style, tfm_name)| {
-            let arc = if let Some(bytes) = vfs.read_tfm(tfm_name) {
-                if let Ok(parsed) = TfmFont::parse(tfm_name, &bytes) {
-                    loaded_real_tfms += 1;
-                    Arc::new(parsed)
-                } else {
-                    Arc::new(TfmFont::builtin_fallback(style))
-                }
+            let arc = if let Some(parsed) = load_tfm_file(&mut issues, vfs, tfm_name, true) {
+                loaded_real_tfms += 1;
+                Arc::new(parsed)
             } else {
                 Arc::new(TfmFont::builtin_fallback(style))
             };
@@ -476,6 +802,7 @@ impl FontSystem {
             slots,
             loaded_real_tfms,
             loaded_virtual_fonts: 0,
+            issues,
         }
     }
 
@@ -485,18 +812,13 @@ impl FontSystem {
         self.virtual_fonts.clear();
         self.loaded_virtual_fonts = 0;
         for (idx, desc) in saved_slots.into_iter().enumerate() {
-            let tfm_arc = if let Some(bytes) = vfs.read_tfm(&desc.tfm_name) {
-                TfmFont::parse(&desc.tfm_name, &bytes)
-                    .map(Arc::new)
-                    .unwrap_or_else(|_| Arc::clone(&self.fonts[desc.style as usize]))
-            } else {
-                Arc::clone(&self.fonts[desc.style as usize])
+            let tfm_arc = match load_tfm_file(&mut self.issues, vfs, &desc.tfm_name, true) {
+                Some(parsed) => Arc::new(parsed),
+                None => Arc::clone(&self.fonts[desc.style as usize]),
             };
-            if let Some(vf_bytes) = vfs.read_vf(&desc.tfm_name) {
-                if let Ok(vf) = VirtualFont::parse(&desc.tfm_name, &vf_bytes) {
-                    self.virtual_fonts.insert(idx as u16, Arc::new(vf));
-                    self.loaded_virtual_fonts += 1;
-                }
+            if let Some(vf) = load_vf_file(&mut self.issues, vfs, &desc.tfm_name) {
+                self.virtual_fonts.insert(idx as u16, Arc::new(vf));
+                self.loaded_virtual_fonts += 1;
             }
             self.dynamic_tfms.push(tfm_arc);
             self.slots.push(desc);
@@ -517,13 +839,9 @@ impl FontSystem {
     ) -> (u16, FontKey) {
         let clean = tfm_name.trim().trim_end_matches(".tfm");
         let style = infer_style_from_tfm_name(clean);
-        let tfm_arc = if let Some(bytes) = vfs.read_tfm(clean) {
-            if let Ok(parsed) = TfmFont::parse(clean, &bytes) {
-                self.loaded_real_tfms += 1;
-                Arc::new(parsed)
-            } else {
-                Arc::clone(&self.fonts[style as usize])
-            }
+        let tfm_arc = if let Some(parsed) = load_tfm_file(&mut self.issues, vfs, clean, true) {
+            self.loaded_real_tfms += 1;
+            Arc::new(parsed)
         } else {
             Arc::clone(&self.fonts[style as usize])
         };
@@ -538,11 +856,9 @@ impl FontSystem {
         };
 
         let id = self.slots.len() as u16;
-        if let Some(vf_bytes) = vfs.read_vf(clean) {
-            if let Ok(vf) = VirtualFont::parse(clean, &vf_bytes) {
-                self.virtual_fonts.insert(id, Arc::new(vf));
-                self.loaded_virtual_fonts += 1;
-            }
+        if let Some(vf) = load_vf_file(&mut self.issues, vfs, clean) {
+            self.virtual_fonts.insert(id, Arc::new(vf));
+            self.loaded_virtual_fonts += 1;
         }
         self.slots.push(FontSlotDescriptor {
             tfm_name: clean.to_string(),
@@ -610,22 +926,19 @@ impl FontSystem {
         ];
         for (style, vf_name) in targets {
             let idx = style as usize;
-            if let Some(tfm_bytes) = vfs.read_tfm(vf_name) {
-                if let Ok(parsed) = TfmFont::parse(vf_name, &tfm_bytes) {
-                    let arc = Arc::new(parsed);
-                    self.fonts[idx] = Arc::clone(&arc);
-                    if idx < self.dynamic_tfms.len() {
-                        self.dynamic_tfms[idx] = Arc::clone(&arc);
-                    }
-                    if idx < self.slots.len() {
-                        self.slots[idx].tfm_name = vf_name.to_string();
-                    }
-                    if let Some(vf_bytes) = vfs.read_vf(vf_name) {
-                        if let Ok(vf) = VirtualFont::parse(vf_name, &vf_bytes) {
-                            self.virtual_fonts.insert(idx as u16, Arc::new(vf));
-                            self.loaded_virtual_fonts += 1;
-                        }
-                    }
+            // The Times fonts are optional: only a present-but-bad file is an issue.
+            if let Some(parsed) = load_tfm_file(&mut self.issues, vfs, vf_name, false) {
+                let arc = Arc::new(parsed);
+                self.fonts[idx] = Arc::clone(&arc);
+                if idx < self.dynamic_tfms.len() {
+                    self.dynamic_tfms[idx] = Arc::clone(&arc);
+                }
+                if idx < self.slots.len() {
+                    self.slots[idx].tfm_name = vf_name.to_string();
+                }
+                if let Some(vf) = load_vf_file(&mut self.issues, vfs, vf_name) {
+                    self.virtual_fonts.insert(idx as u16, Arc::new(vf));
+                    self.loaded_virtual_fonts += 1;
                 }
             }
         }
@@ -756,5 +1069,261 @@ mod tests {
         assert_eq!(ps_name, "CMR10");
         let parsed_pfb = ParsedPfb::parse(&pfb_bytes).expect("parse cmr10.pfb");
         assert!(parsed_pfb.length1 > 1000 && parsed_pfb.length2 > 10_000);
+    }
+
+    fn real_tfm(name: &str) -> Vec<u8> {
+        let vfs = NativeVfs::new(".");
+        vfs.read_tfm(name)
+            .unwrap_or_else(|| panic!("{name}.tfm from TeX Live"))
+            .to_vec()
+    }
+
+    /// Call every accessor of a parsed font for every code.
+    fn exercise(t: &TfmFont) -> i64 {
+        let at = Scaled::from_pt_int(10);
+        let mut acc = 0i64;
+        for c in 0..=255u8 {
+            let g = t.glyph_metrics(c, at);
+            acc += (g.width.sp() as i64) + (g.height.sp() as i64) + (g.italic.sp() as i64);
+            acc += t.glyph_metrics_checked(c, at).is_some() as i64;
+            acc += t.next_larger(c).map_or(0, |n| n as i64);
+            acc += t.extensible_recipe(c).map_or(0, |r| r.rep as i64);
+            for d in 0..=255u8 {
+                acc += t.lig_kern(c, d, at).is_some() as i64;
+            }
+        }
+        for i in 0..40 {
+            acc += t.font_dimen(i, at).sp() as i64;
+        }
+        acc + t.space_glue(at).width.sp() as i64 + t.design_size().sp() as i64
+    }
+
+    #[test]
+    fn cmex10_exposes_next_larger_chains_and_extensible_recipes() {
+        let t = TfmFont::parse("cmex10", &real_tfm("cmex10")).expect("cmex10");
+        // tftopl: (CHARACTER O 0 ... (NEXTLARGER O 20)), O 20 -> O 22.
+        assert_eq!(t.next_larger(0o0), Some(0o20));
+        assert_eq!(t.next_larger(0o20), Some(0o22));
+        assert_eq!(t.extensible_recipe(0o20), None);
+        // (CHARACTER O 60 (VARCHAR (TOP O 60) (BOT O 100) (REP O 102)))
+        assert_eq!(
+            t.extensible_recipe(0o60),
+            Some(ExtensibleRecipe {
+                top: Some(0o60),
+                mid: None,
+                bot: Some(0o100),
+                rep: 0o102,
+            })
+        );
+        assert_eq!(t.next_larger(0o60), None);
+        // (CHARACTER O 70 (VARCHAR (TOP O 70) (MID O 74) (BOT O 72) (REP O 76)))
+        assert_eq!(
+            t.extensible_recipe(0o70),
+            Some(ExtensibleRecipe {
+                top: Some(0o70),
+                mid: Some(0o74),
+                bot: Some(0o72),
+                rep: 0o76,
+            })
+        );
+        // Every chain ends, and every link names an existing character.
+        for c in 0..=255u8 {
+            let mut cur = c;
+            let mut steps = 0;
+            while let Some(n) = t.next_larger(cur) {
+                assert!(t.char_exists(n));
+                cur = n;
+                steps += 1;
+                assert!(steps < 256);
+            }
+        }
+        let cmr = TfmFont::parse("cmr10", &real_tfm("cmr10")).expect("cmr10");
+        assert_eq!(cmr.next_larger(b'('), None);
+        assert!(cmr.char_exists(b'A') && !cmr.char_exists(200));
+        assert!(cmr
+            .glyph_metrics_checked(200, Scaled::from_pt_int(10))
+            .is_none());
+    }
+
+    /// Minimal valid TFM: characters `bc..=ec` all present with width index 1.
+    fn tiny_tfm(bc: u16, ec: u16) -> Vec<u8> {
+        let n = if bc <= ec { (ec - bc + 1) as usize } else { 0 };
+        let (lh, nw, nh, nd, ni) = (2usize, 2usize, 1usize, 1usize, 1usize);
+        let lf = 6 + lh + n + nw + nh + nd + ni;
+        let mut v = Vec::new();
+        for x in [lf, lh, bc as usize, ec as usize, nw, nh, nd, ni, 0, 0, 0, 0] {
+            v.extend_from_slice(&(x as u16).to_be_bytes());
+        }
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&(10i32 << 20).to_be_bytes());
+        for _ in 0..n {
+            v.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        v.extend_from_slice(&0i32.to_be_bytes());
+        v.extend_from_slice(&(1i32 << 19).to_be_bytes());
+        v.extend_from_slice(&[0; 12]);
+        v
+    }
+
+    #[test]
+    fn malformed_tfms_are_refused_with_reasons() {
+        let ok = TfmFont::parse("t", &tiny_tfm(65, 66)).expect("tiny tfm");
+        assert!(ok.char_exists(b'A') && !ok.char_exists(b'C'));
+
+        // bc = 256, ec = 255 is TeX's spelling of "no characters" (it used to index
+        // `char_info` out of bounds in `glyph_metrics`).
+        let empty = TfmFont::parse("t", &tiny_tfm(256, 255)).expect("empty tfm");
+        exercise(&empty);
+        assert!(!empty.char_exists(0));
+
+        let mut v = tiny_tfm(65, 66);
+        v[24 + 8 + 4] = 9; // width index of 'B' beyond nw
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::BadCharInfo { char_code: 66, .. })
+        ));
+
+        let mut v = tiny_tfm(65, 66);
+        v[24 + 8 + 4 + 2] = TAG_LIST;
+        v[24 + 8 + 4 + 3] = 66; // 'B' is its own next-larger
+        assert_eq!(
+            TfmFont::parse("t", &v).unwrap_err(),
+            TfmError::CharListCycle { char_code: 66 }
+        );
+
+        let mut v = tiny_tfm(65, 66);
+        v[24 + 8 + 8 + 4] = 0x20; // width[1] = 32.0, not a fix_word
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::BadFixWord {
+                table: "width",
+                index: 1
+            })
+        ));
+
+        let mut v = tiny_tfm(65, 66);
+        v[24 + 5] = 0; // design size 10pt -> 0pt
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::InvalidHeader(_))
+        ));
+
+        let mut v = tiny_tfm(65, 66);
+        v[0] = 0x80; // lf >= 2^15
+        assert!(matches!(
+            TfmFont::parse("t", &v),
+            Err(TfmError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            TfmFont::parse("t", &tiny_tfm(65, 66)[..40]),
+            Err(TfmError::LengthMismatch { .. })
+        ));
+        let e = TfmFont::parse("t", &v).unwrap_err();
+        assert!(!e.to_string().is_empty());
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Deterministic truncations, bit flips and overwrites of real TFMs: every mutant parses
+    /// or fails cleanly, and every accepted mutant can be used without panicking.
+    #[test]
+    fn mutated_tfms_never_panic() {
+        let mut rng = Rng(0x7f3d_1234_abcd_0042);
+        for name in ["cmr10", "cmex10", "cmmi10"] {
+            let good = real_tfm(name);
+            exercise(&TfmFont::parse(name, &good).expect("real tfm"));
+            for iter in 0..300 {
+                let mut v = good.clone();
+                match iter % 4 {
+                    0 => v.truncate(rng.below(v.len())),
+                    1 | 2 => {
+                        for _ in 0..1 + rng.below(4) {
+                            let p = rng.below(v.len());
+                            v[p] ^= 1 << rng.below(8);
+                        }
+                    }
+                    _ => {
+                        let p = rng.below(v.len() - 4);
+                        v[p..p + 4].fill([0x00, 0xff, 0x7f, 0x80][rng.below(4)]);
+                    }
+                }
+                if let Ok(t) = TfmFont::parse(name, &v) {
+                    exercise(&t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn font_system_reports_missing_and_bad_files() {
+        let vfs = ferritex_vfs::MemoryVfs::new();
+        let mut bad = real_tfm("cmr10");
+        bad.truncate(100);
+        vfs.insert_tfm("cmr10", bad);
+        vfs.insert_vf("cmbx10", vec![247, 202, 0]);
+        let mut fs = FontSystem::load_from_vfs(&vfs);
+        let issues = fs.take_load_issues();
+        assert!(
+            matches!(&issues[0], FontLoadIssue::BadTfm { font, error: TfmError::LengthMismatch { .. } } if font == "cmr10")
+        );
+        assert!(issues.iter().any(|i| *i
+            == FontLoadIssue::MissingTfm {
+                font: "cmmi10".into()
+            }));
+        assert!(fs.load_issues().is_empty());
+        let _ = fs.declare_font("cmbx10", None, None, &vfs);
+        let issues = fs.take_load_issues();
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, FontLoadIssue::BadVf { font, .. } if font == "cmbx10")));
+        assert!(issues[0].to_string().contains("cmbx10"));
+    }
+
+    /// Opt-in sweep: `FERRITEX_TFM_SWEEP=/usr/share/texlive cargo test --release -p
+    /// ferritex-fonts -- --ignored tfm_sweep --nocapture` parses every `.tfm` below the
+    /// directory and lists the rejected ones (compare with `tftopl`).
+    #[test]
+    #[ignore]
+    fn tfm_sweep() {
+        let root = std::env::var("FERRITEX_TFM_SWEEP").expect("set FERRITEX_TFM_SWEEP");
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        let (mut ok, mut bad) = (0usize, 0usize);
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                // `file_type` does not follow symlinks, so symlink cycles cannot trap the walk.
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "tfm") {
+                    let bytes = std::fs::read(&p).unwrap_or_default();
+                    match TfmFont::parse("x", &bytes) {
+                        Ok(t) => {
+                            ok += 1;
+                            let _ = t.next_larger(0);
+                        }
+                        Err(err) => {
+                            bad += 1;
+                            println!("REJECTED {} : {err}", p.display());
+                        }
+                    }
+                }
+            }
+        }
+        println!("tfm sweep: {ok} accepted, {bad} rejected");
     }
 }

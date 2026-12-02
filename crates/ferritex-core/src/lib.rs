@@ -1,3 +1,4 @@
+pub mod bytes;
 pub mod checkpoint;
 pub mod cow_table;
 pub mod eqtb;
@@ -8,7 +9,9 @@ pub mod hyphen;
 pub mod interner;
 pub mod scaled;
 pub mod span;
+pub mod zlib;
 
+pub use bytes::{ByteReader, ReadError};
 pub use checkpoint::{Checkpoint, CheckpointTimeline};
 pub use cow_table::CowPageTable;
 pub use eqtb::{
@@ -19,8 +22,9 @@ pub use format::{FontSlotDescriptor, FormatSnapshot};
 pub use graphics::{
     base64_encode, decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes,
     zlib_decompress, zlib_wrap_stored, ArrowKind, DashStyle, DecodedPngData, ExtractedPdfForm,
-    GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, VectorOp,
+    GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, PdfImageData, VectorOp,
 };
+pub use zlib::{zlib_compress, zlib_decompress_limited, InflateError};
 pub use hash::{det_hash128, det_hash64, DetHasher};
 pub use hyphen::HyphenationDict;
 pub use interner::{CsId, SymbolInterner};
