@@ -5,84 +5,76 @@ engine that is both **complete**, running real `latex.ltx`, classes and packages
 matches pdfTeX, and **fast**, recompiling a document after an edit in milliseconds by resuming
 from per-page checkpoints instead of starting over.
 
-It is not there yet. Today Ferritex is a fast prototype. It typesets plain TeX documents and a
-subset of LaTeX that it emulates natively in Rust, and it has some correctness gaps that this
-README lists openly. The plan below closes them one at a time, each change checked against pdfTeX.
+It is not there yet, but the core is close. Plain TeX runs on a TeX engine that matches pdfTeX
+on a differential test suite; LaTeX documents run on a LaTeX layer emulated natively in Rust whose
+layout follows the standard classes closely enough that, on the reference pages below, every word
+lands where pdflatex puts it. The gaps that remain are listed openly below; each change is checked
+against pdfTeX.
 
 Live demo: <https://ferritex-live.pages.dev>. The WebAssembly build compiles a LaTeX document in your
 browser while a slider changes one `\vspace`.
 
 ## What works today
 
-- **Plain TeX:** the macro processor boots TeX Live's unmodified `plain.tex` and `hyphen.tex` into a
-  binary format file (`.rtexfmt`). About 78% of plain's macros have a byte-identical `\meaning` with
-  pdfTeX; the rest differ in how `\meaning` prints.
-- **Fonts:** TFM, VF and Type 1 (`.pfb`) parsers, checked against `tftopl` and `vftovp` on 44 and 21 fonts.
-  Knuth–Liang hyphenation matches pdfTeX's `\showhyphens`.
-- **Output:** PDF with one embedded Type 1 font per TeX font (found through `pdftex.map`), glyphs
-  chosen by name, ToUnicode maps for copy and search, and composed accents. Links and outlines.
-  The PDFs pass `qpdf --check`, mutool and Ghostscript. Also SVG pages for live preview, and SyncTeX
-  for single-file documents.
-- **Errors and logs:** `ferritex build` prints the terminal output (`\message`, `\show`, errors) like
-  TeX, writes `<jobname>.log`, reports `file:line: error:` on stderr and exits 1 on errors.
-- **Differential test suite:** 263 small plain-TeX cases are compared with pdfTeX's output
-  (`crates/ferritex-layout/tests/texcore/`); 140 match today and the rest are tracked as known failures.
-- **Incremental recompiles:** a checkpoint is taken at every page; an edit resumes from the last
-  checkpoint before it. In the 21-page document of `ferritex bench`, a one-`\vspace` change
-  recompiles in about 1–16 ms, plus up to about 14 ms to render the changed pages as SVG. Early
-  cutoff (stopping once the pages after the edit come out unchanged) rarely fires yet, so an edit on
-  page 1 costs as much as a cold compile (about 14 ms) or more.
+Numbers measured on 2026-12-02 on the repository's test documents (Linux, release build).
+
+- **TeX engine:** TeX's expansion (conditionals, `\csname`, `\edef`, `\meaning`), the save stack, boxes
+  built from their contents, TeX's integer and dimension arithmetic, e-TeX expressions, and TeX's
+  capacity limits with TeX's error messages. Every primitive of pdfTeX is defined.
+  **363 of 365** small plain-TeX cases give the same output as pdfTeX
+  (`crates/ferritex-layout/tests/texcore/`; the 2 known failures are listed there).
+- **Paragraphs and pages:** Knuth–Plass line breaking after tex.web, with TFM ligatures and kerns,
+  hyphenation inside ligatures (TeX's reconstitution), discretionaries and the space factor. On 54
+  real paragraphs set at four widths, **every paragraph breaks into the same lines as pdflatex's**.
+  The page builder uses TeX's page cost (`\maxdepth`, `\topskip`, `\flushbottom`).
+- **LaTeX layout:** fonts at LaTeX's design sizes (cmr7, cmr12, cmr17, ...), the size commands of
+  size10/11/12.clo, article.cls's `\maketitle`, abstract (one and two columns), sectioning, automatic
+  italic correction, and LaTeX's text symbols (OT1, OMS, TS1). On reference pages with a title,
+  authors, abstract, sections and text at 10, 11 and 12pt, in one and two columns, every word is at
+  pdflatex's position to 0.05bp. Across a 30-paper test corpus (`ferritex corpus`), the page count
+  equals pdflatex's in 27 papers.
+- **Real LaTeX:** `latex.ltx` with expl3 boots into a format (`ferritex initex pdflatex.ini`) in 11 s
+  (pdfTeX: 4.2 s), using 0.5 GB of memory and giving a 3.3 MB format. Only the Greek hyphenation
+  loaders report errors (see gaps). Documents still run on the native layer (see gaps).
+- **Output:** PDF with subset, compressed Type 1 fonts (found through `pdftex.map`), font descriptors
+  and ToUnicode maps as pdfTeX writes them, links and outlines; checked with qpdf, mutool and
+  Ghostscript. SVG pages for live preview. SyncTeX for documents made of several files.
+- **Speed:** `ferritex build` of the 27-page benchmark document takes 65 ms (pdflatex: 505 ms for
+  the two runs it needs). Font programs are parsed and packed on all cores. After an edit, Ferritex
+  retypesets from the page before it and stops as soon as the following pages come out as before:
+  inserting a word in the middle of that document takes 1.3 ms, against 20 ms for a cold compile.
+  Every incremental result is checked against a cold compile in the test suite (random edits) and
+  in `ferritex bench` and `ferritex corpus`.
+- **Errors and logs:** `ferritex build` prints TeX's terminal output, writes `<jobname>.log`, reports
+  `file:line: error:` on stderr and exits 1 on errors.
 - **Web:** the WebAssembly build has no dependencies and talks over a small C ABI (`crates/ferritex-wasm`).
 
 ## Known gaps
 
-From a review on 2026-12-01; the most important ones:
-
-- **LaTeX is emulated, not run.** About 215 LaTeX commands are reimplemented in Rust. `latex.ltx` does
-  not load yet: it derails at the first `\cs_end:` in expl3, because `\csname` scanning matches the name
-  `\endcsname` rather than its meaning. Unknown classes, packages and commands are silently ignored.
-- **TeX-core bugs that swallow input or compute wrong values:**
-  - `\ifnum\count1=1\else` and `\ifcase#1\or` swallow the rest of the document.
-  - `\global` assignments are undone when a group ends.
-  - `\edef\r{\the\count1}` runs into the following text.
-  - `\numexpr` truncates instead of rounding.
-  - `\dimexpr` ignores operator precedence.
-  - Dimensions are converted with floating point instead of TeX's integer arithmetic.
-- **No resource limits.** `\def\a{\a}\a` allocates memory without bound, and deeply nested input
-  overflows the stack.
-- **Typesetting gaps:**
-  - PDF fonts are embedded whole and streams are not compressed, so files are large.
-  - TFM ligatures are not applied.
-  - Math layout is approximate: delimiters don't grow, and there are no cramped styles.
-  - The page builder ignores penalty values.
-- **Incremental edge cases:** the incremental result can differ from a cold compile.
-  - Two edits in one update: the second is dropped.
-  - A list item or theorem split by a page break loses text.
-  - Forward `\ref`s go stale.
-  - Edits to `\input` files are not seen.
-  - Pages reused by early cutoff keep the source positions of the old text, so SyncTeX and
-    click-to-source point to the wrong bytes after an edit that changed the length of the source.
+- **Math layout** is approximate: TeXbook Appendix G (font parameters for scripts, fractions,
+  radicals, delimiters, operator limits, inter-atom spacing) is being implemented now. Most remaining
+  differences from pdflatex in the test corpus are in math.
+- **Documents do not run on real LaTeX yet.** They run on the native layer: about 260 LaTeX
+  commands and environments reimplemented in Rust, plus emulations of common packages (amsmath,
+  graphicx, hyperref, natbib, TikZ subset, ...). Other packages are ignored with a warning. Classes
+  other than article, report and book (IEEEtran, acmart, revtex) are approximated.
+- **Input is read as Unicode,** not as bytes like pdfTeX. That is why the Greek hyphenation loaders
+  take their Unicode-engine branch while booting `latex.ltx`, and it will matter for `inputenc`.
+- **Page builder:** no general `\insert` and `\output` routines; float placement approximates
+  LaTeX's algorithm.
+- **Smaller ones:** `\pdfmatch` (regular expressions) is not implemented; `\discretionary` sets only
+  its no-break text; table cells, list labels and equation numbers get no ligatures or kerns; PDFs can
+  be larger than pdflatex's when glyphs come from fallback fonts.
 
 ## Roadmap
 
-1. **Visible failures and safety:**
-   - diagnostics, a log file and exit codes;
-   - TeX's capacity limits (input stack, expansion depth, memory) instead of unbounded growth;
-   - validated format and bundle loading;
-   - a locked-down `serve` (done: confined to the document directory and TeX Live, same-origin
-     only, bounded HTTP requests).
-2. **TeX core against pdfTeX:** a differential test suite that runs small documents through both engines.
-   Fix the core bugs above until the suite passes.
-3. **Real LaTeX:** `latex.ltx` loads, then article and the common packages run as macros. The native
-   emulation layer is retired command by command.
-4. **Typesetting fidelity:**
-   - real fonts in the PDF, with ToUnicode and subsetting;
-   - ligatures;
-   - math layout by TeXbook Appendix G;
-   - the page builder with penalties, inserts and `\output`.
-5. **Fast and correct incremental compiles:** complete checkpoints, cutoff only past the end of the
-   edit, and dependency tracking for labels and input files. Every incremental result is verifiable
-   against a cold compile.
+1. **Math by Appendix G** (in progress), checked glyph by glyph against pdflatex.
+2. **Real LaTeX:** run documents on `latex.ltx` and the class and package files, reading input as
+   bytes like pdfTeX, and retire the native layer command by command. Make the format boot as fast
+   as pdfTeX's.
+3. **Page builder:** `\insert`, `\output`, and LaTeX's float placement.
+4. **Speed:** keep every edit in the low milliseconds as documents grow (early cutoff, cached font
+   work in `ferritex serve`), and measure every change against cold compiles.
 
 ## Building
 
