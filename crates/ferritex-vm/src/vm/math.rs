@@ -296,6 +296,143 @@ fn log_like(name: &str) -> Option<(bool, &'static str)> {
 
 /// TeX source for math commands LaTeX and amsmath define as combinations of other commands
 /// (fontmath.ltx, amsmath.sty), scanned in their place.
+/// siunitx (3.4.6) symbols of the units and prefixes `si_unit_source` handles.
+fn si_unit_symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ampere" => "A",
+        "candela" => "cd",
+        "kelvin" => "K",
+        "kilogram" => "kg",
+        "gram" => "g",
+        "metre" | "meter" => "m",
+        "mole" => "mol",
+        "second" => "s",
+        "becquerel" => "Bq",
+        "coulomb" => "C",
+        "farad" => "F",
+        "gray" => "Gy",
+        "hertz" => "Hz",
+        "henry" => "H",
+        "joule" => "J",
+        "katal" => "kat",
+        "lumen" => "lm",
+        "lux" => "lx",
+        "newton" => "N",
+        "ohm" => "\\Omega",
+        "pascal" => "Pa",
+        "radian" => "rad",
+        "siemens" => "S",
+        "sievert" => "Sv",
+        "steradian" => "sr",
+        "tesla" => "T",
+        "volt" => "V",
+        "watt" => "W",
+        "weber" => "Wb",
+        "day" => "d",
+        "hectare" => "ha",
+        "hour" => "h",
+        "litre" | "liter" => "L",
+        "minute" => "min",
+        "tonne" => "t",
+        "dalton" => "Da",
+        "electronvolt" => "eV",
+        "bel" => "B",
+        "decibel" => "dB",
+        "neper" => "Np",
+        "percent" => "\\%",
+        "bit" => "bit",
+        "byte" => "B",
+        "bar" => "bar",
+        "degree" => "{}^{\\circ}",
+        "arcminute" => "{}'",
+        "arcsecond" => "{}''",
+        _ => return None,
+    })
+}
+
+fn si_prefix_symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "yocto" => "y",
+        "zepto" => "z",
+        "atto" => "a",
+        "femto" => "f",
+        "pico" => "p",
+        "nano" => "n",
+        "milli" => "m",
+        "centi" => "c",
+        "deci" => "d",
+        "deca" | "deka" => "da",
+        "hecto" => "h",
+        "kilo" => "k",
+        "mega" => "M",
+        "giga" => "G",
+        "tera" => "T",
+        "peta" => "P",
+        "exa" => "E",
+        "zetta" => "Z",
+        "yotta" => "Y",
+        _ => return None,
+    })
+}
+
+/// A siunitx unit macro list as siunitx prints it in math, and whether the number-unit
+/// `quantity-product` applies: each unit in `\mathrm` (a powered one as `\mathrm{mol}^{-1}`:
+/// `\__siunitx_unit_format_power:` applies the font before the superscript), separated by
+/// `inter-unit-product = \,`, with `per-mode = power`. `None` for input this does not cover
+/// (literal units, µ, Å, °C, ...), which keeps the plain-text rendering.
+fn si_unit_source(vm: &TexVm<'_>, toks: &[Token]) -> Option<(String, bool)> {
+    let mut units: Vec<(String, i32)> = Vec::new();
+    let mut prefix = String::new();
+    let mut per = false;
+    let mut pre_power = 1;
+    let mut angle_only = true;
+    for t in toks {
+        match t.kind {
+            TokenKind::Char { cat: CatCode::Space, .. } | TokenKind::Char { ch: '.' | '~', .. } => {}
+            TokenKind::ControlSeq(id) => {
+                let name = vm.interner.resolve(id);
+                if let Some(p) = si_prefix_symbol(name) {
+                    prefix.push_str(p);
+                } else if let Some(sym) = si_unit_symbol(name) {
+                    angle_only &= matches!(name, "degree" | "arcminute" | "arcsecond") && prefix.is_empty();
+                    let sign = if std::mem::take(&mut per) { -1 } else { 1 };
+                    units.push((format!("{}{sym}", std::mem::take(&mut prefix)), sign * pre_power));
+                    pre_power = 1;
+                } else {
+                    match name {
+                        "per" => per = true,
+                        "square" => pre_power = 2,
+                        "cubic" => pre_power = 3,
+                        "squared" | "cubed" => {
+                            let p = if name == "squared" { 2 } else { 3 };
+                            let last = units.last_mut()?;
+                            last.1 *= p;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    if units.is_empty() || !prefix.is_empty() {
+        return None;
+    }
+    let mut src = String::new();
+    for (k, (sym, power)) in units.iter().enumerate() {
+        if k > 0 {
+            src.push_str("\\,");
+        }
+        src.push_str("\\mathrm{");
+        src.push_str(sym);
+        src.push('}');
+        if *power != 1 {
+            src.push_str(&format!("^{{{power}}}"));
+        }
+    }
+    Some((src, !angle_only))
+}
+
 fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
     Some(match name {
         // latex.ltx: the math branches of `\S`, `\P`, `\dag`, `\ddag`.
@@ -2090,6 +2227,38 @@ impl<'a> TexVm<'a> {
             "}" | "rbrace" => l.noad(NoadKind::Close, char_field(fam::SY, 0x67), span),
             "|" => l.noad(NoadKind::Ord, char_field(fam::SY, 0x6B), span),
             "_" => l.noad(NoadKind::Ord, char_field(fam::RM, b'_'), span),
+            // latex.ltx: `\chardef\%="25` and so on, `\$` is `\mathdollar` ("0024).
+            "%" | "&" | "#" | "$" => {
+                let c = name.as_bytes()[0];
+                let (kind, mc) = resolve_mathchar(self.math_code_of(c as char), st);
+                l.noad(kind, MathField::Char(mc), span);
+            }
+            // siunitx's `\qty` unless physics (which has its own) is loaded.
+            "SI" | "qty" if name == "SI" || self.math_packages() & MATH_PKG_PHYSICS == 0 => {
+                let _ = self.try_read_bracket_tokens();
+                let v = self.read_macro_arg();
+                let u = self.read_macro_arg();
+                let s = self.tokens_to_plain_text(&v);
+                self.push_si_number(&s, l, span);
+                if let Some((src, product)) = si_unit_source(self, &u) {
+                    // `quantity-product = \,`, empty for `\degree`, `\arcminute`, `\arcsecond`.
+                    if product {
+                        l.push(mu_glue(MathEnv::default().thin_mu_skip));
+                    }
+                    self.push_scantokens_str(&format!("{src}}}"), span);
+                    let items = self.scan_math_group(st);
+                    l.items.extend(items);
+                } else {
+                    let unit = self.format_si_unit_tokens(&u);
+                    if !unit.is_empty() {
+                        if unit != "\u{00b0}" {
+                            l.push(mu_glue(MathEnv::default().thin_mu_skip));
+                        }
+                        let item = self.si_unit_item(unit, span);
+                        l.push(item);
+                    }
+                }
+            }
             // ---- physics ----
             "abs" | "absolutevalue" | "norm" | "ev" | "expval" | "expectationvalue" | "bra" | "ket"
             | "braket" | "ip" | "innerproduct" | "ketbra" | "dyad" | "outerproduct" | "mel"
@@ -2107,22 +2276,13 @@ impl<'a> TexVm<'a> {
             "si" | "unit" => {
                 let _ = self.try_read_bracket_tokens();
                 let u = self.read_macro_arg();
-                let text = self.format_si_unit_tokens(&u);
-                let item = self.si_unit_item(text, span);
-                l.push(item);
-            }
-            "SI" => {
-                let _ = self.try_read_bracket_tokens();
-                let v = self.read_macro_arg();
-                let u = self.read_macro_arg();
-                let s = self.tokens_to_plain_text(&v);
-                let unit = self.format_si_unit_tokens(&u);
-                self.push_si_number(&s, l, span);
-                if !unit.is_empty() {
-                    if unit != "%" && unit != "\u{00b0}" {
-                        l.push(mu_glue(MathEnv::default().thin_mu_skip));
-                    }
-                    let item = self.si_unit_item(unit, span);
+                if let Some((src, _)) = si_unit_source(self, &u) {
+                    self.push_scantokens_str(&format!("{src}}}"), span);
+                    let items = self.scan_math_group(st);
+                    l.items.extend(items);
+                } else {
+                    let text = self.format_si_unit_tokens(&u);
+                    let item = self.si_unit_item(text, span);
                     l.push(item);
                 }
             }

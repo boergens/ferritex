@@ -9820,6 +9820,19 @@ impl<'a> TexVm<'a> {
                 self.push_tokens(Self::str_to_tokens(&formatted, span));
                 None
             }
+            PrimId::SiNum | PrimId::SiUnit | PrimId::SiQty
+                if !self.in_math && !self.interner.resolve(cs_id).ends_with("range") =>
+            {
+                // siunitx sets numbers and units in math (`number-mode = math`,
+                // `unit-mode = math`), also in text.
+                self.in_hmode_hint = true;
+                let formula = self.math_command_as_formula(cs_id, span);
+                Some(StomachCommand::InlineMath {
+                    formula,
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
             PrimId::SiNum => {
                 let _ = self.try_read_bracket_tokens();
                 let v_toks = self.read_macro_arg();
