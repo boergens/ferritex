@@ -60,3 +60,37 @@
 \def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\def\u{pt }\afterassignment\d\dimen0=1\u x\S\r
 === ifdim_units
 \edef\r{\ifdim 1in=72.27pt T\else F\fi\ifdim 1pt<2pt T\else F\fi\ifdim 1cm>28.45pt T\else F\fi\ifdim 7227pt=100in T\else F\fi}\S\r
+=== dimexpr_misc
+\edef\r{\the\dimexpr 1pt*2/3\relax,\the\dimexpr -1pt/3\relax,\the\dimexpr (1pt+1pt)/2*3\relax,\the\dimexpr 16000pt+16000pt\relax,\the\dimexpr 1sp*3/2\relax,\the\dimexpr-\dimexpr 2pt\relax\relax,}\S\r
+=== glueexpr
+\edef\r{\the\glueexpr 1pt plus 2fil*2\relax,\the\glueexpr 1pt plus 1fil + 2pt plus 3pt minus 1fill\relax,\the\glueexpr 0pt - 0pt plus 1fil\relax,\the\glueexpr (1pt plus 2pt)/2\relax,\the\glueexpr 3pt plus 1fil - 1pt plus 1fil\relax,}\S\r
+=== glue_parts_v2
+\skip0=1pt plus -2fil minus 3fill \edef\r{\the\gluestretch\skip0,\the\glueshrink\skip0,\the\gluestretchorder\skip0,\the\glueshrinkorder\skip0,\the\gluestretch\glueexpr 1pt plus 3pt\relax,}\S\r
+=== mu_glue
+\muskip0=3mu plus 2fill minus 1mu \edef\r{\the\muskip0,\the\muexpr\muskip0*2\relax,\the\mutoglue\muskip0,\the\gluetomu\skip0,\the\thickmuskip,}\S\r \muskip2=-\muskip0 \edef\r{\the\muskip2,}\S\r
+=== keyword_case
+\skip0=1pT PlUs 2fIlL MINUS 3Pt \edef\r{\the\skip0,}\S\r \skip0=1pt plus 1 fil \edef\r{\the\skip0,}\S\r \skip0=1pt plus 1fillll \edef\r{\the\skip0,}\S\r
+=== dim_limits
+\dimen0=16383.99999pt \edef\r{\the\dimen0,}\S\r \dimen0=16383.99999999pt \edef\r{\the\dimen0,}\S\r \dimen0=16384pt \edef\r{\the\dimen0,}\S\r \dimen0=-16384pt \edef\r{\the\dimen0,}\S\r \dimen0=1.99999999999999999999pt \edef\r{\the\dimen0,}\S\r \dimen0=1073741823sp \edef\r{\the\dimen0,}\S\r \dimen0=1073741824sp \edef\r{\the\dimen0,}\S\r
+=== dim_mag
+\mag=2000 \dimen0=1truein \edef\r{\the\dimen0,}\S\r \dimen0=1.5truecm \edef\r{\the\dimen0,}\S\r \dimen0=3 true pt \edef\r{\the\dimen0,}\S\r
+=== dim_em_fonts
+\tenbf \dimen0=1em \edef\r{\the\dimen0,}\S\r \dimen0=1.5ex \edef\r{\the\dimen0,}\S\r \sevenrm \dimen0=2em \edef\r{\the\dimen0,}\S\r
+=== the_fontdimen_v2
+\edef\r{\the\fontdimen1\tenit,\the\fontdimen2\tenrm,\the\fontdimen5\tenbf,\the\fontdimen6\sevenrm,\the\fontcharwd\tenrm`A,\the\fontcharht\tenrm`g,\the\fontchardp\tenrm`g,\the\fontcharic\tenit`f,}\S\r
+=== coerce_mu
+\muskip0=3mu \count1=\muskip0 \edef\r{\the\count1,}\S\r \skip0=\muskip0 \edef\r{\the\skip0,}\S\r \muskip0=\skip0 \edef\r{\the\muskip0,}\S\r
+=== glue_neg
+\skip1=1pt plus 2fil minus 3pt \skip0=-\skip1 \edef\r{\the\skip0,}\S\r \advance\skip0 by -\skip1 \edef\r{\the\skip0,}\S\r \skip2=1pt plus 1pt \advance\skip2 by 0pt plus 2fil \edef\r{\the\skip2,}\S\r \advance\skip2 by 0pt plus -2fil \edef\r{\the\skip2,}\S\r
+=== arith_divide_glue
+\skip0=10pt plus 7pt minus 5fil \divide\skip0 by 3 \edef\r{\the\skip0,}\S\r \multiply\skip0 by -2 \edef\r{\the\skip0,}\S\r \skip0=-10pt plus -7pt \divide\skip0 by 3 \edef\r{\the\skip0,}\S\r
+=== print_scaled
+\dimen0=0.00002pt \edef\r{\the\dimen0,}\S\r \dimen0=1sp \edef\r{\the\dimen0,}\S\r \dimen0=-1sp \edef\r{\the\dimen0,}\S\r \dimen0=0.99999pt \edef\r{\the\dimen0,}\S\r \dimen0=12.34567pt \edef\r{\the\dimen0,}\S\r \dimen0=-0.5pt \edef\r{\the\dimen0,}\S\r \dimen0=32767sp \edef\r{\the\dimen0,}\S\r
+=== dimen_from_int
+\count1=3 \dimen0=\count1 sp \edef\r{\the\dimen0,}\S\r \dimen0=2\count1 \edef\r{\the\dimen0,}\S\r \dimen0=-\count1 pt \edef\r{\the\dimen0,}\S\r \dimen0=\catcode`a pt \edef\r{\the\dimen0,}\S\r \dimen0=1.5\skip0 \edef\r{\the\dimen0,}\S\r
+=== optspace_units
+\def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\afterassignment\d\dimen0=1em x\S\r \afterassignment\d\dimen0=1sp x\S\r \afterassignment\d\dimen0=1\dimen1 x\S\r \afterassignment\d\count1=`a x\S\r \afterassignment\d\count1="A x\S\r \afterassignment\d\dimen0=1.5 x\S\r
+=== illegal_unit
+\dimen0=3 xy \edef\r{\the\dimen0,}\S\r \dimen0=3 \relax \edef\r{\the\dimen0,}\S\r \muskip0=3pt \edef\r{\the\muskip0,}\S\r \muskip0=3 xy \edef\r{\the\muskip0,}\S\r
+=== dimen_px
+\dimen0=2px x\edef\r{\the\dimen0,}\S\r \pdfpxdimen=2pt \dimen0=1.5px \edef\r{\the\dimen0,}\S\r
