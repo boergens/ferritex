@@ -16,3 +16,31 @@
 \setbox0\hbox{abc}\setbox2\box0 \edef\r{\ifvoid0 V\else N\fi\ifvoid2 V\else N\fi\ifhbox2 H\else N\fi}\S\r
 === box_group_local
 \setbox0\hbox{abc}{\setbox0\hbox{}}\edef\r{\ifvoid0 V\else N\fi}\dimendef\dd=0 \dd=\wd0 \count1=\dd \edef\r{\r\the\count1,}\S\r
+=== box_to_spread
+\dimendef\dd=0 \setbox0\hbox to 20pt{\hfil x}\dd=\wd0 \count1=\dd \setbox0\hbox spread 3pt{xx}\dd=\wd0 \count2=\dd \setbox0\hbox to 2pt{xxxx}\dd=\wd0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
+=== box_nested_dims
+\dimendef\dd=0 \setbox0\hbox{a\hbox{bc}\kern1pt\relax d}\dd=\wd0 \count1=\dd \setbox0\hbox{\raise2pt\hbox{x}\lower3pt\hbox{y}}\dd=\ht0 \count2=\dd \dd=\dp0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
+=== box_rule_dims
+\dimendef\dd=0 \setbox0\hbox{\vrule width 1pt height 2pt depth 3pt}\dd=\wd0 \count1=\dd \dd=\ht0 \count2=\dd \dd=\dp0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
+=== box_vtop
+\dimendef\dd=0 \setbox0\vtop{\hbox{a}\hbox{b}}\dd=\ht0 \count1=\dd \dd=\dp0 \count2=\dd \setbox0\vbox{\hbox{a}\vskip 3pt}\dd=\ht0 \count3=\dd \dd=\dp0 \count4=\dd \edef\r{\the\count1,\the\count2,\the\count3,\the\count4,}\S\r
+=== box_vbox_par
+\dimendef\dd=0 \setbox0\vbox{\hsize=100pt abc}\dd=\wd0 \count1=\dd \dd=\ht0 \count2=\dd \dd=\dp0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
+=== box_copy_use
+\dimendef\dd=0 \setbox0\hbox{ab}\setbox2\hbox{\copy0\box0}\dd=\wd2 \count1=\dd \edef\r{\ifvoid0 V\else N\fi\the\count1,}\S\r
+=== box_use_voids_in_place
+\setbox1\hbox{x}{\setbox0\box1}\edef\r{\ifvoid1 V\else N\fi}\S\r
+=== box_dim_in_place
+\dimendef\dd=0 \setbox0\hbox{x}{\wd0=5pt}\dd=\wd0 \count1=\dd \wd3=7pt \edef\r{\ifvoid3 V\else N\fi\the\count1,}\S\r
+=== box_global_setbox
+\dimendef\dd=0 {\global\setbox1\hbox{xx}\setbox3\hbox{x}}\dd=\wd1 \count1=\dd \edef\r{\ifvoid3 V\else N\fi\the\count1,}\S\r
+=== box_afterassignment
+\def\r{out}\def\x{\def\r{in}}\afterassignment\x\setbox0\hbox{\xdef\q{\r}}\S\q \S\r
+=== box_everyhbox
+\everyhbox{\xdef\q{E}}\def\q{-}\setbox0\hbox{}\everyhbox{}\S\q \everyvbox{\xdef\q{V}}\setbox0\vbox{}\S\q
+=== box_aftergroup_order
+\def\q{}\setbox0\hbox{\aftergroup\x}\def\x{\dimendef\dd=0 \dd=\wd0 \count1=\dd \xdef\q{\the\count1,}}\setbox0\hbox{\kern3pt\aftergroup\x}\S\q
+=== box_space_in_hbox
+\dimendef\dd=0 \setbox0\hbox{ a}\dd=\wd0 \count1=\dd \setbox0\hbox{a\ \ b}\dd=\wd0 \count2=\dd \edef\r{\the\count1,\the\count2,}\S\r
+=== box_ligatures
+\dimendef\dd=0 \setbox0\hbox{ffi}\dd=\wd0 \count1=\dd \setbox0\hbox{office}\dd=\wd0 \count2=\dd \setbox0\hbox{--}\dd=\wd0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r

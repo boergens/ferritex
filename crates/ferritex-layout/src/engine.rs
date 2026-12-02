@@ -2,15 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferritex_core::{
-    det_hash128, det_hash64, Checkpoint, CheckpointTimeline, CountReg, DimenReg, Eqtb, FontKey, FontStyle,
+    det_hash128, det_hash64, BoxMaterial, BoxRegData, Checkpoint, CheckpointTimeline, CountReg,
+    DimenReg, Eqtb, FontKey, FontStyle,
     FormatSnapshot, GlueOrder, GlueSpec, HyphenationDict, LinkTarget, MacroArena, OutlineEntry,
     FileId, Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
 };
 use ferritex_fonts::{FontSystem, ResolvedLigKern};
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
-    ColAlign, ColorPalette, HyperrefConfig, JobDate, ResourceLimits, ScannerState, StomachCommand, TableCell,
-    TableCellSegment, TableRow, TexVm, TheoremEnvSpec, TikzAnchor, Transcript, VmDiagnostic,
+    BoxContext, BoxKind, BoxSpec, ColAlign, ColorPalette, HyperrefConfig, JobDate, ResourceLimits,
+    ScannerState, StomachCommand, TableCell, TableCellSegment, TableRow, TexVm, TheoremEnvSpec,
+    TikzAnchor, Transcript, VmDiagnostic,
 };
 
 use crate::boxes::{
@@ -1003,9 +1005,34 @@ struct StomachBuilder {
     in_spanning_header: bool,
     pending_outlines: Vec<OutlineEntry>,
     active_link: Option<(LinkTarget, Option<u32>, SourceSpan, Vec<HItem>)>,
+    /// Index in `hlist` of the glyph that carries the ligature being formed.
+    lig_head: Option<usize>,
     subfig_stack: Vec<SavedVListContext>,
     float_stack: Vec<(String, bool, SavedVListContext)>,
+    /// Boxes being built (`\hbox{...}` etc.), innermost last.
+    box_stack: Vec<OpenLayoutBox>,
 }
+
+/// A box whose contents are being collected (TeX's semantic nest entry for a box).
+struct OpenLayoutBox {
+    kind: BoxKind,
+    spec: BoxSpec,
+    /// The enclosing horizontal list (for an `\hbox`).
+    saved_hlist: Vec<HItem>,
+    saved_last_glyph: Option<(u8, FontKey)>,
+    /// The enclosing lists (for a `\vbox`/`\vtop`).
+    saved_vlist: Option<SavedVListContext>,
+}
+
+/// A packed box.
+struct BuiltBox {
+    layout: LayoutBox,
+    is_vbox: bool,
+    text: String,
+}
+
+/// TeX's `ignore_depth` (tex.web §212): no interline glue before the next box.
+const IGNORE_DEPTH: Scaled = Scaled::from_sp(-65_536_000);
 
 impl StomachBuilder {
     /// No paragraph, float, sub-figure, link, spanning header or outline in progress: the
@@ -1035,8 +1062,10 @@ impl StomachBuilder {
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
+            lig_head: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            box_stack: Vec::new(),
         }
     }
 
@@ -1053,8 +1082,10 @@ impl StomachBuilder {
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
+            lig_head: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            box_stack: Vec::new(),
         }
     }
 
@@ -1103,7 +1134,8 @@ impl StomachBuilder {
                 span,
             } => {
                 self.last_glyph = None;
-                if self.hlist.is_empty() && !non_breaking {
+                let in_hbox = self.in_hbox();
+                if self.hlist.is_empty() && !non_breaking && !in_hbox {
                     return;
                 }
                 let glue = fonts.space_glue(font);
@@ -1115,7 +1147,8 @@ impl StomachBuilder {
                         hyphen_font: None,
                     });
                     self.hlist.push(HItem::Glue { spec: glue, span });
-                } else if !matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                } else if in_hbox || !matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                    // Every space token is glue in a box (tex.web §1041).
                     self.hlist.push(HItem::Glue { spec: glue, span });
                 }
             }
@@ -1219,6 +1252,10 @@ impl StomachBuilder {
                     });
                     self.carryover.natural_height += height;
                     self.carryover.has_boxes_on_page = true;
+                    if !self.box_stack.is_empty() {
+                        // tex.web §1056: `prev_depth := ignore_depth` after a rule.
+                        self.carryover.prev_depth = IGNORE_DEPTH;
+                    }
                     self.push_vertical_glue(GlueSpec::fixed(vspace_after), false, span);
                     self.try_ship_pages(eqtb, fonts, false);
                 }
@@ -2356,6 +2393,176 @@ impl StomachBuilder {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 self.carryover.centering = c;
             }
+            StomachCommand::BeginBox { kind, spec, .. } => {
+                // tex.web §1083 `begin_box`: `push_nest` with an empty list.
+                let saved_last_glyph = self.last_glyph.take();
+                let frame = if kind == BoxKind::H {
+                    OpenLayoutBox {
+                        kind,
+                        spec,
+                        saved_hlist: core::mem::take(&mut self.hlist),
+                        saved_last_glyph,
+                        saved_vlist: None,
+                    }
+                } else {
+                    let saved = self.save_vlist_context(eqtb.dimen(DimenReg::HSIZE));
+                    // Paragraphs inside a vbox are indented as usual.
+                    self.carryover.suppress_next_indent = false;
+                    OpenLayoutBox {
+                        kind,
+                        spec,
+                        saved_hlist: Vec::new(),
+                        saved_last_glyph,
+                        saved_vlist: Some(saved),
+                    }
+                };
+                self.box_stack.push(frame);
+            }
+            StomachCommand::EndBox {
+                context,
+                outer_hmode,
+                span,
+            } => {
+                if let Some(b) = self.finish_open_box(eqtb, fonts, hyphen, span) {
+                    self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
+                }
+            }
+            StomachCommand::PlaceBox {
+                data,
+                context,
+                outer_hmode,
+                span,
+                ..
+            } => {
+                // The register's dimensions win (`\wd0=0pt` before `\box0` is common).
+                let elements = data
+                    .material
+                    .as_ref()
+                    .and_then(|m| m.list.downcast_ref::<LayoutBox>())
+                    .map(|lb| lb.elements.clone())
+                    .unwrap_or_default();
+                let b = BuiltBox {
+                    layout: LayoutBox {
+                        width: data.width,
+                        height: data.height,
+                        depth: data.depth,
+                        elements,
+                        span,
+                    },
+                    is_vbox: data.is_vbox,
+                    text: data.plain_text.clone(),
+                };
+                self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
+            }
+        }
+    }
+
+    #[inline]
+    fn in_hbox(&self) -> bool {
+        self.box_stack.last().is_some_and(|b| b.kind == BoxKind::H)
+    }
+
+    /// Close the innermost open box and pack its list (tex.web §1086 `package`).
+    fn finish_open_box(
+        &mut self,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) -> Option<BuiltBox> {
+        if self.box_stack.last()?.kind != BoxKind::H {
+            // §1085: the `}` of a vbox ends its paragraph (`end_graf`).
+            self.flush_paragraph(eqtb, fonts, hyphen);
+        }
+        let frame = self.box_stack.pop()?;
+        self.last_glyph = None;
+        Some(match frame.saved_vlist {
+            None => {
+                let items = core::mem::replace(&mut self.hlist, frame.saved_hlist);
+                hpack(items, frame.spec, span)
+            }
+            Some(saved) => {
+                let vitems = core::mem::take(&mut self.carryover.pending_vitems);
+                self.restore_vlist_context(saved);
+                vpack(vitems, frame.spec, frame.kind == BoxKind::Vtop, span)
+            }
+        })
+    }
+
+    /// Drop every open box (end of input inside a box, or a run stopped by a fatal error).
+    fn abandon_open_boxes(&mut self) {
+        while let Some(frame) = self.box_stack.pop() {
+            match frame.saved_vlist {
+                None => self.hlist = frame.saved_hlist,
+                Some(saved) => {
+                    self.carryover.pending_vitems.clear();
+                    self.restore_vlist_context(saved);
+                }
+            }
+            self.last_glyph = frame.saved_last_glyph;
+        }
+    }
+
+    /// tex.web §1075 `box_end`: store the box in a register or append it to the current list.
+    fn dispose_box(
+        &mut self,
+        b: BuiltBox,
+        context: BoxContext,
+        outer_hmode: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        span: SourceSpan,
+    ) {
+        let (down, right) = match context {
+            BoxContext::SetBox { reg, global } => {
+                let fingerprint = det_hash128(&b.layout);
+                let data = BoxRegData {
+                    is_vbox: b.is_vbox,
+                    width: b.layout.width,
+                    height: b.layout.height,
+                    depth: b.layout.depth,
+                    tokens: Vec::new(),
+                    plain_text: b.text,
+                    material: Some(BoxMaterial {
+                        fingerprint,
+                        list: Arc::new(b.layout),
+                    }),
+                };
+                eqtb.set_box_reg(reg as usize, Some(Arc::new(data)), global);
+                return;
+            }
+            BoxContext::Discard => return,
+            BoxContext::Append => (Scaled::ZERO, Scaled::ZERO),
+            BoxContext::Shift(s) => (s, Scaled::ZERO),
+            BoxContext::MoveRight(s) => (Scaled::ZERO, s),
+        };
+        self.last_glyph = None;
+        let lb = b.layout;
+        if outer_hmode || self.in_hbox() || !self.hlist.is_empty() {
+            // §1076: in horizontal mode the box goes into the list, shifted down by `down`;
+            // the list sees height `h - down` and depth `d + down` (§653).
+            let mut elements = Vec::with_capacity(lb.elements.len());
+            blit_box(&mut elements, &lb, Scaled::ZERO, down);
+            self.hlist.push(HItem::Box(LayoutBox {
+                width: lb.width,
+                height: lb.height - down,
+                depth: lb.depth + down,
+                elements,
+                span,
+            }));
+        } else {
+            // §1076: in vertical mode the box is appended with interline glue (§679).
+            let line = BrokenLine {
+                width: lb.width,
+                height: lb.height,
+                depth: lb.depth,
+                left_offset: right,
+                elements: lb.elements,
+                vadjusts: Vec::new(),
+                span,
+            };
+            self.append_line_to_vlist(line, eqtb);
+            self.try_ship_pages(eqtb, fonts, false);
         }
     }
 
@@ -2552,24 +2759,49 @@ impl StomachBuilder {
         fonts: &FontSystem,
     ) {
         let code = if (ch as u32) <= 127 { ch as u8 } else { b'?' };
+        // Head glyph of a ligature being formed by the previous characters (hboxes only).
+        let lig_head = self.lig_head.take();
 
         if let Some((prev_code, prev_font)) = self.last_glyph {
             if prev_font == font && (ch as u32) <= 127 {
                 if ch == '-' {
-                    if let Some(HItem::Glyph {
-                        ch: prev_ch,
-                        width,
-                        ..
-                    }) = self.hlist.last_mut()
+                    // `--`/`---` ligatures, shown as Unicode dashes; the widths are the TFM
+                    // ligature characters' (cmr: en dash 0x7b, em dash 0x7c), or half and one
+                    // quad for fonts without that ligature.
+                    let lig_width = |left: u8, approx: Scaled| match fonts
+                        .tfm_for_key(font)
+                        .lig_kern(left, b'-', font.size_sp)
+                    {
+                        Some(ResolvedLigKern::Ligature { result_char, .. }) => {
+                            Some((result_char, fonts.glyph(font, result_char).width))
+                        }
+                        _ => Some((0x7b, approx)),
+                    };
+                    let half = Scaled::from_sp(((font.size_sp.sp() as f64) * 0.50) as i32);
+                    let prev = match self.hlist.last() {
+                        Some(HItem::Glyph { ch: '-', .. }) => lig_width(b'-', half),
+                        Some(HItem::Glyph { ch: '\u{2013}', .. }) => {
+                            lig_width(prev_code, font.size_sp)
+                        }
+                        _ => None,
+                    };
+                    if let (
+                        Some((result_char, lig_w)),
+                        Some(HItem::Glyph {
+                            ch: prev_ch,
+                            width,
+                            ..
+                        }),
+                    ) = (prev, self.hlist.last_mut())
                     {
                         if *prev_ch == '-' {
                             *prev_ch = '\u{2013}';
-                            *width = Scaled::from_sp(((font.size_sp.sp() as f64) * 0.50) as i32);
-                            self.last_glyph = Some((0x7b, font));
+                            *width = lig_w;
+                            self.last_glyph = Some((result_char, font));
                             return;
                         } else if *prev_ch == '\u{2013}' {
                             *prev_ch = '\u{2014}';
-                            *width = font.size_sp;
+                            *width = lig_w;
                             self.last_glyph = None;
                             return;
                         }
@@ -2579,10 +2811,52 @@ impl StomachBuilder {
                 if let Some(action) =
                     fonts.tfm_for_key(font).lig_kern(prev_code, code, font.size_sp)
                 {
-                    if let ResolvedLigKern::Kern(k) = action {
-                        if k.sp() != 0 {
-                            self.hlist.push(HItem::Kern { width: k });
+                    match action {
+                        ResolvedLigKern::Kern(k) => {
+                            if k.sp() != 0 {
+                                self.hlist.push(HItem::Kern { width: k });
+                            }
                         }
+                        ResolvedLigKern::Ligature {
+                            result_char,
+                            keep_left: false,
+                            keep_right: false,
+                        } if self.in_hbox() => {
+                            // tex.web §1040 `=:`: the pair becomes the ligature character, which
+                            // may combine further (`ffi`). The glyphs keep their characters for
+                            // rendering; the first one carries the ligature's metrics.
+                            let head = lig_head.or_else(|| {
+                                self.hlist
+                                    .iter()
+                                    .rposition(|it| matches!(it, HItem::Glyph { .. }))
+                            });
+                            if let Some(HItem::Glyph {
+                                width,
+                                height,
+                                depth,
+                                ..
+                            }) = head.and_then(|i| self.hlist.get_mut(i))
+                            {
+                                let gm = fonts.glyph(font, result_char);
+                                *width = gm.width;
+                                *height = gm.height;
+                                *depth = gm.depth;
+                                self.hlist.push(HItem::Glyph {
+                                    ch,
+                                    tfm_code: code,
+                                    font,
+                                    width: Scaled::ZERO,
+                                    height: Scaled::ZERO,
+                                    depth: Scaled::ZERO,
+                                    color_rgba,
+                                    span,
+                                });
+                                self.last_glyph = Some((result_char, font));
+                                self.lig_head = head;
+                                return;
+                            }
+                        }
+                        ResolvedLigKern::Ligature { .. } => {}
                     }
                 }
             }
@@ -2706,6 +2980,10 @@ impl StomachBuilder {
         fonts: &FontSystem,
         hyphen: &HyphenationDict,
     ) {
+        if self.in_hbox() {
+            // TeX's `\par` does nothing in restricted horizontal mode (tex.web §1094).
+            return;
+        }
         self.last_glyph = None;
         if self.hlist.is_empty() {
             return;
@@ -2758,6 +3036,9 @@ impl StomachBuilder {
         let num_lines = lines.len();
 
         for (idx, mut line) in lines.into_iter().enumerate() {
+            // tex.web §889: every line is an \hbox to the line width; seen from the vertical
+            // list it spans \hsize together with its shift.
+            line.width = params.hsize - line.left_offset;
             let vadjusts = core::mem::take(&mut line.vadjusts);
             self.append_line_to_vlist(line, eqtb);
             for (g, star, sp) in vadjusts {
@@ -2782,7 +3063,9 @@ impl StomachBuilder {
     }
 
     fn append_line_to_vlist(&mut self, line: BrokenLine, eqtb: &mut Eqtb) {
-        if self.carryover.has_boxes_on_page {
+        if self.carryover.prev_depth == IGNORE_DEPTH {
+            // tex.web §679: no interline glue after a rule (or at the start of a vbox).
+        } else if self.carryover.has_boxes_on_page {
             let bs = eqtb.skip(SkipReg::BASELINESKIP);
             let lineskip_limit = eqtb.dimen(DimenReg::LINESKIP_LIMIT);
             let gap = bs.width - self.carryover.prev_depth - line.height;
@@ -2792,7 +3075,7 @@ impl StomachBuilder {
                 eqtb.skip(SkipReg::LINESKIP)
             };
             self.push_vertical_glue(interline_glue, true, line.span);
-        } else {
+        } else if self.box_stack.is_empty() {
             let topskip = eqtb.skip(SkipReg::TOPSKIP).width;
             let top_adj = (topskip - line.height).max(Scaled::ZERO);
             if top_adj.sp() > 0 {
@@ -3086,7 +3369,10 @@ impl StomachBuilder {
     }
 
     fn try_ship_pages(&mut self, eqtb: &mut Eqtb, fonts: &FontSystem, force_break: bool) {
-        if !self.subfig_stack.is_empty() || !self.float_stack.is_empty() || self.in_spanning_header
+        if !self.subfig_stack.is_empty()
+            || !self.float_stack.is_empty()
+            || self.in_spanning_header
+            || !self.box_stack.is_empty()
         {
             return;
         }
@@ -3196,6 +3482,7 @@ impl StomachBuilder {
         fonts: &FontSystem,
         hyphen: &HyphenationDict,
     ) {
+        self.abandon_open_boxes();
         self.flush_paragraph(eqtb, fonts, hyphen);
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
 
@@ -3622,6 +3909,266 @@ fn render_column_footnotes(
         let baseline_y = fn_y + fl.height;
         blit_line_elements(elements, fl.elements, base_hoffset + fl.left_offset, baseline_y);
         fn_y += (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+    }
+}
+
+/// Glue setting of a packed list (tex.web §658/§664 `glue_sign`, `glue_order`, `glue_set`).
+#[derive(Clone, Copy)]
+struct GlueSet {
+    stretching: bool,
+    order: GlueOrder,
+    ratio: f64,
+}
+
+impl GlueSet {
+    /// Set the glue so the natural size `natural` becomes `target` (§658-§667, §676-§678).
+    fn new(natural: Scaled, target: Scaled, stretch: &[Scaled; 4], shrink: &[Scaled; 4]) -> Self {
+        let x = target.sp() as i64 - natural.sp() as i64;
+        let pick = |totals: &[Scaled; 4]| -> GlueOrder {
+            if totals[3].sp() != 0 {
+                GlueOrder::Filll
+            } else if totals[2].sp() != 0 {
+                GlueOrder::Fill
+            } else if totals[1].sp() != 0 {
+                GlueOrder::Fil
+            } else {
+                GlueOrder::Normal
+            }
+        };
+        if x > 0 {
+            let order = pick(stretch);
+            let total = stretch[order as usize].sp();
+            let ratio = if total != 0 { x as f64 / total as f64 } else { 0.0 };
+            Self { stretching: true, order, ratio }
+        } else if x < 0 {
+            let order = pick(shrink);
+            let total = shrink[order as usize].sp();
+            let mut ratio = if total != 0 { -x as f64 / total as f64 } else { 0.0 };
+            // §664: finite shrinkability is never exceeded (the box is overfull instead).
+            if order == GlueOrder::Normal && ratio > 1.0 {
+                ratio = 1.0;
+            }
+            Self { stretching: false, order, ratio }
+        } else {
+            Self { stretching: true, order: GlueOrder::Normal, ratio: 0.0 }
+        }
+    }
+
+    /// Width of one glue item in the set list (§625 `hlist_out` rounding).
+    fn glue_width(&self, spec: &GlueSpec) -> Scaled {
+        let extra = if self.stretching && spec.stretch_order == self.order {
+            (spec.stretch.sp() as f64 * self.ratio).round()
+        } else if !self.stretching && spec.shrink_order == self.order {
+            -(spec.shrink.sp() as f64 * self.ratio).round()
+        } else {
+            0.0
+        };
+        spec.width + Scaled::from_sp(extra as i32)
+    }
+}
+
+/// tex.web §649 `hpack`: natural size of an hlist, glue set to the spec, and the list placed
+/// into positioned elements (baseline at `y = 0`).
+fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
+    let (mut w, mut h, mut d) = (Scaled::ZERO, Scaled::ZERO, Scaled::ZERO);
+    let mut stretch = [Scaled::ZERO; 4];
+    let mut shrink = [Scaled::ZERO; 4];
+    let mut text = String::new();
+    for item in &items {
+        match item {
+            HItem::Glyph {
+                ch,
+                width,
+                height,
+                depth,
+                ..
+            } => {
+                w += *width;
+                h = h.max(*height);
+                d = d.max(*depth);
+                text.push(*ch);
+            }
+            HItem::Box(b) => {
+                w += b.width;
+                h = h.max(b.height);
+                d = d.max(b.depth);
+            }
+            HItem::Kern { width } => w += *width,
+            HItem::Glue { spec, .. } => {
+                w += spec.width;
+                stretch[spec.stretch_order as usize] += spec.stretch;
+                shrink[spec.shrink_order as usize] += spec.shrink;
+                text.push(' ');
+            }
+            HItem::Penalty { .. } | HItem::VAdjust { .. } => {}
+        }
+    }
+    let target = match spec {
+        BoxSpec::Natural => w,
+        BoxSpec::To(t) => t,
+        BoxSpec::Spread(s) => w + s,
+    };
+    let set = GlueSet::new(w, target, &stretch, &shrink);
+
+    let mut elements: Vec<LayoutElement> = Vec::new();
+    let mut run: Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)> = None;
+    let flush = |run: &mut Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)>,
+                 elements: &mut Vec<LayoutElement>| {
+        if let Some((x, text, font, width, color_rgba, span)) = run.take() {
+            elements.push(LayoutElement::GlyphRun {
+                x,
+                baseline_y: Scaled::ZERO,
+                text,
+                font,
+                width,
+                color_rgba,
+                span,
+            });
+        }
+    };
+    let mut x = Scaled::ZERO;
+    for item in items {
+        match item {
+            HItem::Glyph {
+                ch,
+                font,
+                width,
+                color_rgba,
+                span: gspan,
+                ..
+            } => {
+                if let Some((_, rtext, rfont, rwidth, rcolor, _)) = run.as_mut() {
+                    if *rfont == font && *rcolor == color_rgba {
+                        rtext.push(ch);
+                        *rwidth += width;
+                        x += width;
+                        continue;
+                    }
+                }
+                flush(&mut run, &mut elements);
+                run = Some((x, ch.to_string(), font, width, color_rgba, gspan));
+                x += width;
+            }
+            HItem::Box(b) => {
+                flush(&mut run, &mut elements);
+                blit_box(&mut elements, &b, x, Scaled::ZERO);
+                x += b.width;
+            }
+            HItem::Kern { width } => {
+                flush(&mut run, &mut elements);
+                x += width;
+            }
+            HItem::Glue { spec, .. } => {
+                flush(&mut run, &mut elements);
+                x += set.glue_width(&spec);
+            }
+            HItem::Penalty { .. } | HItem::VAdjust { .. } => {}
+        }
+    }
+    flush(&mut run, &mut elements);
+    BuiltBox {
+        layout: LayoutBox {
+            width: target,
+            height: h,
+            depth: d,
+            elements,
+            span,
+        },
+        is_vbox: false,
+        text,
+    }
+}
+
+/// tex.web §668 `vpack` (and §1087 for `\vtop`): size of a vlist, glue set to the spec, and the
+/// list placed into positioned elements (baseline at `y = 0`).
+fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool, span: SourceSpan) -> BuiltBox {
+    // A finished vertical list keeps no trailing penalties (they only matter to page breaking).
+    while matches!(vitems.last(), Some(VItem::Penalty(_))) {
+        vitems.pop();
+    }
+    let (mut w, mut x, mut d) = (Scaled::ZERO, Scaled::ZERO, Scaled::ZERO);
+    let mut first_height: Option<Scaled> = None;
+    let mut text = String::new();
+    for item in &vitems {
+        match item {
+            VItem::Line(l) => {
+                // §669: `x := x + d + height(p); d := depth(p)`.
+                x += d + l.height;
+                d = l.depth;
+                w = w.max(l.width + l.left_offset);
+                first_height.get_or_insert(l.height);
+                for el in &l.elements {
+                    if let LayoutElement::GlyphRun { text: t, .. } = el {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(t);
+                    }
+                }
+            }
+            VItem::Rule {
+                width,
+                height,
+                left_offset,
+                ..
+            } => {
+                x += d + *height;
+                d = Scaled::ZERO;
+                w = w.max(*width + *left_offset);
+                first_height.get_or_insert(*height);
+            }
+            VItem::Glue { spec, .. } => {
+                x += d + spec.width;
+                d = Scaled::ZERO;
+                first_height.get_or_insert(Scaled::ZERO);
+            }
+            VItem::Penalty(_) => {}
+        }
+    }
+    let natural = x;
+    let height = match spec {
+        BoxSpec::Natural => natural,
+        BoxSpec::To(t) => t,
+        BoxSpec::Spread(s) => natural + s,
+    };
+    let mut elements = Vec::new();
+    // Lay the list out from its top edge, with the glue set to the box height (§676: finite
+    // glue stretches too, hence `flush_bottom`).
+    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -height, height + d, true);
+    let (height, depth) = if vtop {
+        // §1087: a `\vtop` has the height of its first item (if a box or rule) and the rest
+        // as depth.
+        let h = first_height.unwrap_or(Scaled::ZERO);
+        let shift = height - h;
+        for el in &mut elements {
+            shift_element_y(el, shift);
+        }
+        (h, height + d - h)
+    } else {
+        (height, d)
+    };
+    BuiltBox {
+        layout: LayoutBox {
+            width: w,
+            height,
+            depth,
+            elements,
+            span,
+        },
+        is_vbox: true,
+        text,
+    }
+}
+
+/// Move a positioned element down by `dy`.
+fn shift_element_y(el: &mut LayoutElement, dy: Scaled) {
+    match el {
+        LayoutElement::GlyphRun { baseline_y, .. } => *baseline_y += dy,
+        LayoutElement::Rule { top_y, .. }
+        | LayoutElement::Image { top_y, .. }
+        | LayoutElement::VectorGraphic { top_y, .. }
+        | LayoutElement::LinkAnnotation { top_y, .. }
+        | LayoutElement::Destination { top_y, .. } => *top_y += dy,
     }
 }
 

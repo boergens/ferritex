@@ -769,6 +769,72 @@ pub enum StomachCommand {
         key: String,
         value: String,
     },
+    /// `\hbox`, `\vbox` or `\vtop` opened its group (tex.web §1083 `begin_box`): the commands
+    /// up to the matching `EndBox` are the box's contents.
+    BeginBox {
+        kind: BoxKind,
+        spec: BoxSpec,
+        span: SourceSpan,
+    },
+    /// The box group ended (§1086 `package`): pack the contents and dispose of the box
+    /// (§1075 `box_end`). `outer_hmode` tells whether the enclosing list is horizontal.
+    EndBox {
+        context: BoxContext,
+        outer_hmode: bool,
+        span: SourceSpan,
+    },
+    /// Use a box register (`\box`, `\copy`, `\unhbox`, ...; `\raise\box`...). `unwrap` is
+    /// set for `\unhbox`-type commands.
+    PlaceBox {
+        data: Arc<BoxRegData>,
+        context: BoxContext,
+        unwrap: bool,
+        outer_hmode: bool,
+        span: SourceSpan,
+    },
+}
+
+/// Which kind of box is being built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxKind {
+    H,
+    V,
+    Vtop,
+}
+
+/// Box size specification (tex.web §645 `scan_spec`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxSpec {
+    Natural,
+    To(Scaled),
+    Spread(Scaled),
+}
+
+/// What happens to a finished box (tex.web §1075 `box_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxContext {
+    /// `\setbox<n>` (`\global\setbox` when `global`).
+    SetBox { reg: u16, global: bool },
+    /// Appended to the current list.
+    Append,
+    /// `\raise`/`\lower`: appended to a horizontal list, moved down by the amount.
+    Shift(Scaled),
+    /// `\moveleft`/`\moveright`: appended to a vertical list, moved right by the amount.
+    MoveRight(Scaled),
+    /// Built and dropped (`\shipout`, which the page builder handles itself).
+    Discard,
+}
+
+/// A box under construction in the VM (its group is open).
+#[derive(Clone, Copy, Debug)]
+struct OpenBox {
+    /// Group level inside the box; the box ends when the level drops below it.
+    level: u32,
+    kind: BoxKind,
+    context: BoxContext,
+    /// `in_hmode_hint` of the enclosing list.
+    outer_hmode: bool,
+    span: SourceSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -829,6 +895,10 @@ pub struct TexVm<'a> {
     input_stack: Vec<InputFrame>,
     /// Capacity limits, budgets and input-stack bookkeeping (`limits.rs`).
     guard: RunGuard,
+    /// Boxes whose group is open, innermost last (TeX's semantic nest for boxes).
+    box_nest: Vec<OpenBox>,
+    /// `EndBox` commands for box groups that just closed, returned before reading on.
+    pending_box_ends: Vec<StomachCommand>,
     par_cs: CsId,
     endcsname_cs: CsId,
     or_cs: CsId,
@@ -911,6 +981,8 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs,
             endcsname_cs,
             or_cs,
@@ -995,6 +1067,8 @@ impl<'a> TexVm<'a> {
             vfs: &dummy_vfs,
             input_stack: Vec::new(),
             guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs: CsId(0),
             endcsname_cs: CsId(0),
             or_cs: CsId(0),
@@ -1094,6 +1168,8 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs,
             endcsname_cs,
             or_cs,
@@ -2050,6 +2126,200 @@ impl<'a> TexVm<'a> {
         let (_, after_toks) = self.eqtb.end_group_with_aftergroup();
         if !after_toks.is_empty() {
             self.push_tokens(after_toks);
+        }
+        if self
+            .box_nest
+            .last()
+            .is_some_and(|b| self.eqtb.group_level() < b.level)
+        {
+            self.finish_box();
+        }
+    }
+
+    /// tex.web §1085: the `}` of a `\vbox` ends the paragraph inside the box (`end_graf`)
+    /// before the group is left, so the line breaking sees the box's own `\hsize` etc. The
+    /// `}` is read again afterwards.
+    fn end_vbox_paragraph(&mut self, close: Token) -> Option<StomachCommand> {
+        let b = self.box_nest.last()?;
+        if b.kind == BoxKind::H || !self.in_hmode_hint || self.eqtb.group_level() != b.level {
+            return None;
+        }
+        self.in_hmode_hint = false;
+        self.push_tokens(vec![close]);
+        let (safe_offset, line) = self.current_safe_main_cursor();
+        Some(StomachCommand::EndParagraph {
+            span: close.span,
+            safe_offset,
+            line,
+        })
+    }
+
+    /// The group of the innermost box ended (tex.web §1085 `handle_right_brace` for box
+    /// groups, §1086 `package`): queue its `EndBox` for `next_stomach_command`.
+    fn finish_box(&mut self) {
+        let Some(b) = self.box_nest.pop() else {
+            return;
+        };
+        self.in_hmode_hint = b.outer_hmode;
+        if let BoxContext::SetBox { reg, global } = b.context {
+            // Provisional value until the layout engine has packed the box; it replaces this
+            // at the same level (so no extra save entry) when it processes the `EndBox`.
+            let provisional = BoxRegData {
+                is_vbox: b.kind != BoxKind::H,
+                width: Scaled::ZERO,
+                height: Scaled::ZERO,
+                depth: Scaled::ZERO,
+                tokens: Vec::new(),
+                plain_text: String::new(),
+                material: None,
+            };
+            self.eqtb
+                .set_box_reg(reg as usize, Some(Arc::new(provisional)), global);
+        }
+        self.pending_box_ends.push(StomachCommand::EndBox {
+            context: b.context,
+            outer_hmode: b.outer_hmode,
+            span: b.span,
+        });
+    }
+
+    /// tex.web §1083 `begin_box` for `\hbox`, `\vbox`, `\vtop`: scan the spec (§645) and the
+    /// left brace (§403), open the box group and start the box's list.
+    fn begin_box(
+        &mut self,
+        kind: BoxKind,
+        context: BoxContext,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let spec = if self.try_consume_keyword("to") {
+            BoxSpec::To(self.read_stream_dimen())
+        } else if self.try_consume_keyword("spread") {
+            BoxSpec::Spread(self.read_stream_dimen())
+        } else {
+            BoxSpec::Natural
+        };
+        // §403 `scan_left_brace`: skip blanks and `\relax`; anything else gets a `{` inserted.
+        while let Some(tok) = self.next_expanded_token() {
+            if self.is_begin_group_token(&tok) {
+                break;
+            }
+            let skip = match tok.kind {
+                TokenKind::Char { cat: CatCode::Space, .. } => true,
+                TokenKind::ControlSeq(id) => matches!(
+                    self.eqtb.cs(id),
+                    CsBinding::Primitive(p) if p == PrimId::Relax as u16
+                ),
+                _ => false,
+            };
+            if !skip {
+                self.report(Severity::Error, tok.span, "Missing { inserted");
+                self.push_tokens(vec![tok]);
+                break;
+            }
+        }
+        if self.guard.stop.is_some() {
+            return None;
+        }
+        self.open_group();
+        if self.guard.stop.is_some() {
+            return None;
+        }
+        let outer_hmode = self.box_nest.last().map_or(self.in_hmode_hint, |b| {
+            if b.kind == BoxKind::H {
+                true
+            } else {
+                self.in_hmode_hint
+            }
+        });
+        self.box_nest.push(OpenBox {
+            level: self.eqtb.group_level(),
+            kind,
+            context,
+            outer_hmode,
+            span,
+        });
+        self.in_hmode_hint = kind == BoxKind::H;
+        // §1083: `\everyhbox`/`\everyvbox` start the list; a `\setbox` is an assignment, so
+        // its `\afterassignment` token comes first (§1269).
+        let every = if kind == BoxKind::H { ToksReg::EVERY_HBOX } else { ToksReg::EVERY_VBOX };
+        if let Some(toks) = self.eqtb.toks(every).cloned() {
+            self.push_tokens((*toks).clone());
+        }
+        if matches!(context, BoxContext::SetBox { .. }) {
+            self.flush_after_assignment();
+        }
+        Some(StomachCommand::BeginBox { kind, spec, span })
+    }
+
+    /// tex.web §1084 `scan_box`: after `\setbox<n>=`, `\raise<dimen>`, `\shipout` ..., read a
+    /// box (`\hbox`/`\vbox`/`\vtop` start one; `\box`/`\copy` take a register).
+    fn scan_box(&mut self, context: BoxContext, span: SourceSpan) -> Option<StomachCommand> {
+        while let Some(tok) = self.next_expanded_token() {
+            let prim = match tok.kind {
+                TokenKind::Char { cat: CatCode::Space, .. } => continue,
+                TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
+                    CsBinding::Primitive(p) => PrimId::from_u16(p),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match prim {
+                Some(PrimId::Relax) => continue,
+                Some(PrimId::Hbox) => return self.begin_box(BoxKind::H, context, span),
+                Some(PrimId::Vbox | PrimId::Vcenter) => {
+                    return self.begin_box(BoxKind::V, context, span)
+                }
+                Some(PrimId::Vtop) => return self.begin_box(BoxKind::Vtop, context, span),
+                Some(PrimId::BoxUse | PrimId::CopyBox) => {
+                    let idx = self.read_integer().clamp(0, 4095) as usize;
+                    let data = self.eqtb.box_reg(idx).cloned();
+                    if prim == Some(PrimId::BoxUse) {
+                        self.eqtb.replace_box_reg_in_place(idx, None);
+                    }
+                    return self.box_end(data, context, false, span);
+                }
+                Some(PrimId::LastBox) => return self.box_end(None, context, false, span),
+                _ => {
+                    // §1084: "A <box> was supposed to be here".
+                    self.report(Severity::Error, tok.span, "A <box> was supposed to be here");
+                    self.push_tokens(vec![tok]);
+                    if matches!(context, BoxContext::SetBox { .. }) {
+                        self.flush_after_assignment();
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// tex.web §1075 `box_end` for a box that already exists (from a register).
+    fn box_end(
+        &mut self,
+        data: Option<Arc<BoxRegData>>,
+        context: BoxContext,
+        unwrap: bool,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        match context {
+            BoxContext::SetBox { reg, global } => {
+                self.eqtb.set_box_reg(reg as usize, data, global);
+                self.flush_after_assignment();
+                None
+            }
+            BoxContext::Discard => None,
+            _ => {
+                let data = data?;
+                let outer_hmode = self.in_hmode_hint
+                    || self.box_nest.last().is_some_and(|b| b.kind == BoxKind::H);
+                Some(StomachCommand::PlaceBox {
+                    data,
+                    context,
+                    unwrap,
+                    outer_hmode,
+                    span,
+                })
+            }
         }
     }
 
@@ -5599,6 +5869,9 @@ impl<'a> TexVm<'a> {
     /// Execute VM forward until the next `StomachCommand` is produced (or EOF).
     pub fn next_stomach_command(&mut self) -> Option<StomachCommand> {
         loop {
+            if !self.pending_box_ends.is_empty() {
+                return Some(self.pending_box_ends.remove(0));
+            }
             if self.eqtb.save_overflowed() {
                 // tex.web §273 `check_full_save_stack`.
                 self.overflow("save size", self.eqtb.save_size);
@@ -5613,6 +5886,9 @@ impl<'a> TexVm<'a> {
                         self.open_group();
                     }
                     CatCode::EndGroup => {
+                        if let Some(cmd) = self.end_vbox_paragraph(tok) {
+                            return Some(cmd);
+                        }
                         self.close_group();
                     }
                     CatCode::Space => {
@@ -5752,7 +6028,12 @@ impl<'a> TexVm<'a> {
                     }
                     CsBinding::LetChar(ch, cat) => match cat {
                         CatCode::BeginGroup => self.open_group(),
-                        CatCode::EndGroup => self.close_group(),
+                        CatCode::EndGroup => {
+                            if let Some(cmd) = self.end_vbox_paragraph(tok) {
+                                return Some(cmd);
+                            }
+                            self.close_group();
+                        }
                         _ => {
                             self.in_hmode_hint = true;
                             return Some(StomachCommand::Char {
@@ -6407,12 +6688,18 @@ impl<'a> TexVm<'a> {
                     })
                 } else {
                     self.in_hmode_hint = false;
+                    // Inside a `\vbox` the rule is exactly what TeX puts there.
+                    let pad = if self.box_nest.last().is_some_and(|b| b.kind != BoxKind::H) {
+                        Scaled::ZERO
+                    } else {
+                        Scaled::from_pt_f64(1.0)
+                    };
                     Some(StomachCommand::HRule {
                         height: h_opt.unwrap_or_else(|| Scaled::from_pt_f64(0.4))
                             + d_opt.unwrap_or(Scaled::ZERO),
                         width_opt: w_opt,
-                        vspace_before: Scaled::from_pt_f64(1.0),
-                        vspace_after: Scaled::from_pt_f64(1.0),
+                        vspace_before: pad,
+                        vspace_after: pad,
                         span,
                     })
                 }
@@ -6424,99 +6711,66 @@ impl<'a> TexVm<'a> {
                 Some(StomachCommand::HSkip { glue: g, span })
             }
             PrimId::SetBox => {
+                // tex.web §1241: `\setbox<n>=<box>`; the box is built by the following
+                // commands and assigned when its group ends (§1077).
                 let global = self.take_global_flag();
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.read_integer().clamp(0, 4095) as u16;
                 self.consume_optional_equals();
-                let box_data = self.read_constructed_box();
-                self.eqtb.set_box_reg(idx, box_data, global);
-                self.flush_after_assignment();
-                None
+                self.scan_box(BoxContext::SetBox { reg: idx, global }, span)
             }
             PrimId::Hbox | PrimId::Vbox | PrimId::Vtop | PrimId::Vcenter => {
-                let was_vmode = !self.in_hmode_hint && prim == PrimId::Hbox;
-                if let Some(b) = self.parse_explicit_box(prim != PrimId::Hbox) {
-                    if !b.tokens.is_empty() {
-                        if was_vmode {
-                            let noind = self.interner.intern("noindent");
-                            let lbrace = Token::new(
-                                TokenKind::Char {
-                                    ch: '{',
-                                    cat: CatCode::BeginGroup,
-                                },
-                                span,
-                            );
-                            let rbrace = Token::new(
-                                TokenKind::Char {
-                                    ch: '}',
-                                    cat: CatCode::EndGroup,
-                                },
-                                span,
-                            );
-                            let mut wrapped = Vec::with_capacity(b.tokens.len() + 4);
-                            wrapped.push(Token::new(TokenKind::ControlSeq(noind), span));
-                            wrapped.push(lbrace);
-                            wrapped.extend(b.tokens);
-                            wrapped.push(rbrace);
-                            wrapped.push(Token::new(TokenKind::ControlSeq(self.par_cs), span));
-                            self.push_tokens(wrapped);
-                        } else {
-                            self.push_tokens(b.tokens);
-                        }
-                    }
-                }
-                None
+                let kind = match prim {
+                    PrimId::Hbox => BoxKind::H,
+                    PrimId::Vtop => BoxKind::Vtop,
+                    _ => BoxKind::V,
+                };
+                self.begin_box(kind, BoxContext::Append, span)
             }
             PrimId::BoxUse | PrimId::CopyBox | PrimId::Unhbox | PrimId::Unhcopy
             | PrimId::Unvbox | PrimId::Unvcopy => {
                 let idx = self.read_integer().clamp(0, 4095) as usize;
-                let clear = matches!(prim, PrimId::BoxUse | PrimId::Unhbox | PrimId::Unvbox);
                 let data = self.eqtb.box_reg(idx).cloned();
-                if clear {
-                    self.eqtb.set_box_reg(idx, None, false);
+                // §1079, §1110: `\box` and `\unhbox` leave the register void.
+                if matches!(prim, PrimId::BoxUse | PrimId::Unhbox | PrimId::Unvbox) {
+                    self.eqtb.replace_box_reg_in_place(idx, None);
                 }
+                let unwrap = !matches!(prim, PrimId::BoxUse | PrimId::CopyBox);
                 if matches!(prim, PrimId::Unhbox | PrimId::Unhcopy) {
                     self.in_hmode_hint = true;
                 }
-                if let Some(b) = data {
-                    if !b.tokens.is_empty() {
-                        self.push_tokens(b.tokens.clone());
-                    }
-                }
-                None
+                self.box_end(data, BoxContext::Append, unwrap, span)
             }
             PrimId::LastBox => None,
             PrimId::Wd | PrimId::Ht | PrimId::Dp => {
-                let global = self.take_global_flag();
+                // §1247: the dimension is changed in the box itself (no assignment, so no
+                // save stack entry); a void register stays void.
+                let _ = self.take_global_flag();
                 let idx = self.read_integer().clamp(0, 4095) as usize;
                 self.consume_optional_equals();
                 let val = self.read_stream_dimen();
-                let mut cur = self
-                    .eqtb
-                    .box_reg(idx)
-                    .map(|a| (**a).clone())
-                    .unwrap_or(BoxRegData {
-                        is_vbox: false,
-                        width: Scaled::ZERO,
-                        height: Scaled::ZERO,
-                        depth: Scaled::ZERO,
-                        tokens: Vec::new(),
-                        plain_text: String::new(),
-                    });
-                match prim {
-                    PrimId::Wd => cur.width = val,
-                    PrimId::Ht => cur.height = val,
-                    _ => cur.depth = val,
+                if let Some(cur) = self.eqtb.box_reg(idx) {
+                    let mut cur = (**cur).clone();
+                    match prim {
+                        PrimId::Wd => cur.width = val,
+                        PrimId::Ht => cur.height = val,
+                        _ => cur.depth = val,
+                    }
+                    self.eqtb.replace_box_reg_in_place(idx, Some(Arc::new(cur)));
                 }
-                self.eqtb.set_box_reg(idx, Some(Arc::new(cur)), global);
                 self.flush_after_assignment();
                 None
             }
             PrimId::Raise | PrimId::Lower | PrimId::MoveLeft | PrimId::MoveRight => {
-                let _shift = self.read_stream_dimen();
-                if let Some(b) = self.read_constructed_box() {
-                    self.push_tokens(b.tokens.clone());
-                }
-                None
+                // tex.web §1073: the box is shifted by the amount (down for `\lower`, right
+                // for `\moveright`).
+                let amount = self.read_stream_dimen();
+                let context = match prim {
+                    PrimId::Raise => BoxContext::Shift(-amount),
+                    PrimId::Lower => BoxContext::Shift(amount),
+                    PrimId::MoveLeft => BoxContext::MoveRight(-amount),
+                    _ => BoxContext::MoveRight(amount),
+                };
+                self.scan_box(context, span)
             }
             PrimId::CharPrim => {
                 let code = self.read_integer().clamp(0, 255) as u8;
@@ -6594,10 +6848,7 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
-            PrimId::Shipout => {
-                let _ = self.read_constructed_box();
-                None
-            }
+            PrimId::Shipout => self.scan_box(BoxContext::Discard, span),
             PrimId::Patterns => {
                 let grp = self.read_general_box_group();
                 let txt = self.tokens_to_plain_text(&grp);
@@ -9194,40 +9445,6 @@ impl<'a> TexVm<'a> {
         out.trim().to_string()
     }
 
-    fn read_constructed_box(&mut self) -> Option<Arc<BoxRegData>> {
-        while let Some(tok) = self.next_expanded_token() {
-            match tok.kind {
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
-                    CsBinding::Primitive(p) => match PrimId::from_u16(p) {
-                        Some(PrimId::Hbox) => return self.parse_explicit_box(false).map(Arc::new),
-                        Some(PrimId::Vbox | PrimId::Vtop | PrimId::Vcenter) => {
-                            return self.parse_explicit_box(true).map(Arc::new);
-                        }
-                        Some(PrimId::BoxUse) => {
-                            let idx = self.read_integer().clamp(0, 4095) as usize;
-                            let b = self.eqtb.box_reg(idx).cloned();
-                            self.eqtb.set_box_reg(idx, None, false);
-                            return b;
-                        }
-                        Some(PrimId::CopyBox) => {
-                            let idx = self.read_integer().clamp(0, 4095) as usize;
-                            return self.eqtb.box_reg(idx).cloned();
-                        }
-                        Some(PrimId::LastBox) => return None,
-                        _ => return None,
-                    },
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        }
-        None
-    }
-
     fn tokens_to_write_string(&self, tokens: &[Token]) -> String {
         let raw = self.tokens_to_serialized_tex(tokens);
         let nlc = self.eqtb.count(CountReg::NEWLINE_CHAR);
@@ -9275,47 +9492,6 @@ impl<'a> TexVm<'a> {
             out.push(tok);
         }
         out
-    }
-
-    fn parse_explicit_box(&mut self, is_vbox: bool) -> Option<BoxRegData> {
-        let mut target_w: Option<Scaled> = None;
-        if self.try_consume_keyword("to") {
-            target_w = Some(self.read_stream_dimen());
-        } else if self.try_consume_keyword("spread") {
-            let _ = self.read_stream_dimen();
-        }
-
-        let raw_tokens = self.read_general_box_group();
-        let expanded = self.expand_token_vec(raw_tokens);
-        let plain_text = self.tokens_to_plain_text(&expanded);
-
-        // Estimate natural metrics from current font `.tfm`
-        let fk = self.eqtb.font();
-        let mut nat_w = Scaled::ZERO;
-        let mut max_h = Scaled::ZERO;
-        let mut max_d = Scaled::ZERO;
-        for ch in plain_text.chars() {
-            if (ch as u32) <= 127 {
-                let gm = self.fonts.glyph(fk, ch as u8);
-                nat_w += gm.width;
-                max_h = max_h.max(gm.height);
-                max_d = max_d.max(gm.depth);
-            }
-        }
-        if plain_text.is_empty() && !expanded.is_empty() {
-            // E.g. `\setbox\strutbox=\hbox{\vrule height8.5pt depth3.5pt width0pt}`
-            max_h = Scaled::from_pt_f64(8.5);
-            max_d = Scaled::from_pt_f64(3.5);
-        }
-
-        Some(BoxRegData {
-            is_vbox,
-            width: target_w.unwrap_or(nat_w),
-            height: max_h,
-            depth: max_d,
-            tokens: expanded,
-            plain_text,
-        })
     }
 
     /// Parses Plain TeX `\halign{<preamble>\cr <rows>\cr}` into `ColAlign`s and `TableRow`s!

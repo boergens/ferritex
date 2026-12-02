@@ -1,11 +1,4 @@
 # TeX-core cases that do not match pdfTeX yet (see tests/texcore.rs). Remove a line when its case is fixed.
-box_exec_order
-box_group_local
-box_ht_vbox
-box_wd_font
-box_wd_kern
-box_wd_kernlig
-box_wd_text
 csname_basic
 edef_iffalse_brace
 edef_long

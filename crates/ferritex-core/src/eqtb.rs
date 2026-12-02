@@ -240,6 +240,37 @@ pub struct BoxRegData {
     pub depth: Scaled,
     pub tokens: Vec<Token>,
     pub plain_text: String,
+    /// The typeset contents, when the box was built by the layout engine.
+    pub material: Option<BoxMaterial>,
+}
+
+/// Typeset contents of a box register. The layout crate builds and reads the list; the core
+/// only stores it. Equality and hashing go by `fingerprint`, a hash of the contents, so that
+/// `Eqtb::state_hash` stays deterministic.
+#[derive(Clone)]
+pub struct BoxMaterial {
+    pub fingerprint: u128,
+    pub list: Arc<dyn core::any::Any + Send + Sync>,
+}
+
+impl PartialEq for BoxMaterial {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for BoxMaterial {}
+
+impl Hash for BoxMaterial {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint.hash(state);
+    }
+}
+
+impl core::fmt::Debug for BoxMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "BoxMaterial({:032x})", self.fingerprint)
+    }
 }
 
 /// Character code table selector (`256` entries per table in `Eqtb::char_codes`).
@@ -1289,6 +1320,14 @@ impl Eqtb {
         {
             self.push_save(SaveEntry::BoxReg(idx, old, l));
         }
+    }
+
+    /// Change a box register in place, without an assignment: TeX voids a register used by
+    /// `\box`/`\unhbox` (tex.web §1079, §1110) and changes `\wd`/`\ht`/`\dp` in the box node
+    /// itself (§1247). Neither goes through the save stack, so neither is undone by the end of
+    /// a group the register was not saved in.
+    pub fn replace_box_reg_in_place(&mut self, idx: usize, val: Option<Arc<BoxRegData>>) {
+        self.boxes.set(idx, val);
     }
 
     #[inline]

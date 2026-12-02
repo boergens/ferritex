@@ -514,6 +514,7 @@ impl FormatSnapshot {
                     depth,
                     tokens,
                     plain_text,
+                    material: None,
                 })),
             );
         }
@@ -833,6 +834,7 @@ mod tests {
                 depth: Scaled::ZERO,
                 tokens: vec![tok(TokenKind::ControlSeq(foo))],
                 plain_text: "box".into(),
+                material: None,
             })),
             true,
         );
