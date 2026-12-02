@@ -147,6 +147,12 @@ impl MacroArena {
         &self.defs[id.0 as usize]
     }
 
+    /// A shared handle to a definition (cheap to clone, unlike the `MacroDef` itself).
+    #[inline]
+    pub fn get_arc(&self, id: MacroId) -> Arc<MacroDef> {
+        Arc::clone(&self.defs[id.0 as usize])
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.defs.len()

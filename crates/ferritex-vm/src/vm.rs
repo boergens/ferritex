@@ -2395,11 +2395,11 @@ impl<'a> TexVm<'a> {
 
         match self.eqtb.cs(cs_id) {
             CsBinding::Macro(mid) => {
-                let mdef = self.macros.get(mid).clone();
+                let mdef = self.macros.get_arc(mid);
                 if mdef.protected && self.suppress_protected {
                     return Err(tok);
                 }
-                Ok(self.instantiate_macro(&mdef, tok.span))
+                Ok(self.instantiate_macro(&mdef, cs_id, tok.span))
             }
             CsBinding::LetChar(ch, cat) => Err(Token::new(TokenKind::Char { ch, cat }, tok.span)),
             CsBinding::Primitive(p) => match PrimId::from_u16(p) {
@@ -3028,16 +3028,7 @@ impl<'a> TexVm<'a> {
                     out.push(' ');
                 }
                 out.push_str("macro:");
-                out.push_str(&self.tokens_to_serialized_tex(&mdef.prefix_tokens));
-                for p_idx in 0..(mdef.param_count as usize) {
-                    out.push('#');
-                    out.push((b'1' + (p_idx as u8)) as char);
-                    if let Some(delim) = mdef.param_delimiters.get(p_idx) {
-                        out.push_str(&self.tokens_to_serialized_tex(delim));
-                    }
-                }
-                out.push_str("->");
-                out.push_str(&self.tokens_to_serialized_tex(&mdef.body));
+                out.push_str(&self.macro_text(&mdef));
                 out
             }
         }
@@ -3169,7 +3160,79 @@ impl<'a> TexVm<'a> {
             .collect()
     }
 
-    fn instantiate_macro(&mut self, mdef: &MacroDef, call_span: SourceSpan) -> Vec<Token> {
+    /// Where diagnostic output goes (tex.web §245 begin_diagnostic): the log, and the
+    /// terminal too when `\tracingonline` is positive.
+    fn diagnostic_selector(&self) -> Selector {
+        if self.eqtb.count(CountReg::TRACING_ONLINE) > 0 {
+            Selector::TermAndLog
+        } else {
+            Selector::LogOnly
+        }
+    }
+
+    fn instantiate_macro(&mut self, mdef: &MacroDef, called: CsId, call_span: SourceSpan) -> Vec<Token> {
+        let tracing = self.eqtb.count(CountReg::TRACING_MACROS) > 0;
+        if tracing {
+            // tex.web §401 Show the text of the macro being expanded.
+            let sel = self.diagnostic_selector();
+            let mut text = self.tokens_to_serialized_tex(&[Token::new(
+                TokenKind::ControlSeq(called),
+                call_span,
+            )]);
+            text.push_str(&self.macro_text(mdef));
+            self.transcript.print_ln(sel);
+            self.transcript.print(sel, &text);
+            self.transcript.print_nl(sel, "");
+        }
+        let args = self.read_macro_args(mdef);
+        if tracing {
+            // §400: `#k<-argument`, at most 1000 characters of it.
+            let sel = self.diagnostic_selector();
+            for (k, arg) in args.iter().enumerate() {
+                let mut shown = self.tokens_to_serialized_tex(arg);
+                if shown.chars().count() > 1000 {
+                    shown = shown.chars().take(1000).collect::<String>();
+                    shown.push_str(&self.escape_prefix_str());
+                    shown.push_str("ETC.");
+                }
+                self.transcript.print_nl(sel, &format!("#{}<-{shown}", k + 1));
+                self.transcript.print_nl(sel, "");
+            }
+        }
+
+        // Substitute `#1..#9` into body
+        let mut out = Vec::with_capacity(mdef.body.len() + 8);
+        for tok in &mdef.body {
+            match tok.kind {
+                TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
+                    for arg_tok in &args[(slot - 1) as usize] {
+                        out.push(Token::new(arg_tok.kind, call_span));
+                    }
+                }
+                other => out.push(Token::new(other, call_span)),
+            }
+        }
+        out
+    }
+
+    /// A macro's parameter text and body as `\meaning` shows them after `macro:` (§294).
+    fn macro_text(&self, mdef: &MacroDef) -> String {
+        let mut out = String::new();
+        out.push_str(&self.tokens_to_serialized_tex(&mdef.prefix_tokens));
+        for p_idx in 0..(mdef.param_count as usize) {
+            out.push('#');
+            out.push((b'1' + (p_idx as u8)) as char);
+            if let Some(delim) = mdef.param_delimiters.get(p_idx) {
+                out.push_str(&self.tokens_to_serialized_tex(delim));
+            }
+        }
+        out.push_str("->");
+        out.push_str(&self.tokens_to_serialized_tex(&mdef.body));
+        out
+    }
+
+    /// Reads the arguments of a macro call (tex.web §389 macro_call).
+    fn read_macro_args(&mut self, mdef: &MacroDef) -> Vec<Vec<Token>> {
         // 1. Consume required `prefix_tokens` (e.g. `12` in `\def\if@12{}`)
         if !mdef.prefix_tokens.is_empty() {
             for expected in &mdef.prefix_tokens {
@@ -3204,20 +3267,7 @@ impl<'a> TexVm<'a> {
                 }
             }
         }
-
-        // 3. Substitute `#1..#9` into body
-        let mut out = Vec::with_capacity(mdef.body.len() + 8);
-        for tok in &mdef.body {
-            match tok.kind {
-                TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
-                    for arg_tok in &args[(slot - 1) as usize] {
-                        out.push(Token::new(arg_tok.kind, call_span));
-                    }
-                }
-                other => out.push(Token::new(other, call_span)),
-            }
-        }
-        out
+        args
     }
 
     fn read_delimited_macro_arg(&mut self, delim: &[Token]) -> Vec<Token> {
@@ -6143,8 +6193,8 @@ impl<'a> TexVm<'a> {
                         );
                     }
                     CsBinding::Macro(mid) => {
-                        let mdef = self.macros.get(mid).clone();
-                        let repl = self.instantiate_macro(&mdef, span);
+                        let mdef = self.macros.get_arc(mid);
+                        let repl = self.instantiate_macro(&mdef, cs_id, span);
                         self.push_tokens(repl);
                     }
                 },
@@ -11713,6 +11763,25 @@ Wrong
         assert_eq!(chars.trim(), "Hello arXiv!");
         let v = vspace_sp.expect("expected \\vspace command");
         assert!(v.to_pt_f64() < -7.0 && v.to_pt_f64() > -7.2);
+    }
+
+    #[test]
+    fn tracingmacros_logs_macro_text_and_arguments() {
+        let vfs = MemoryVfs::new();
+        let mut fonts = FontSystem::load_from_vfs(&vfs);
+        let mut hyphen = HyphenationDict::new();
+        let mut interner = SymbolInterner::new();
+        let mut macros = MacroArena::new();
+        let src = br"\catcode`\{=1 \catcode`\}=2 \catcode`\#=6
+\def\a#1.#2{[#1|#2]}\tracingmacros=1 \edef\b{\a x.{yy}}\tracingmacros=0 \a z.w
+";
+        let mut vm =
+            TexVm::new_initex(&mut interner, &mut macros, &mut fonts, &mut hyphen, &vfs);
+        vm.mount_main_source(Arc::from(&src[..]), 0, 1);
+        while vm.next_stomach_command().is_some() {}
+        // tex.web §400/§401: "\a #1.#2->[#1|#2]", then "#1<-x", "#2<-yy" (log only).
+        assert_eq!(vm.transcript.log(), "\n\\a #1.#2->[#1|#2]\n#1<-x\n#2<-yy\n");
+        assert_eq!(vm.transcript.terminal(), "");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
