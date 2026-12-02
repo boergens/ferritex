@@ -12,6 +12,7 @@ use ferritex_vfs::VirtualFileSystem;
 
 use crate::color::{parse_pdf_color_cmd, ColorPalette};
 use crate::lexer::{InputFrame, ScannerState};
+use crate::limits::{ResourceLimits, RunGuard, RunStop};
 use crate::math_ast::{decode_knuth_mathchar, MathAccentKind, MathAtom, MathAtomKind, MathNode};
 use crate::tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzLabelSpec};
 use crate::transcript::{Selector, Transcript};
@@ -434,6 +435,12 @@ pub enum PrimId {
 /// The largest primitive id this build knows, for validating format files.
 pub fn max_primitive_id() -> u16 {
     PrimId::LAST as u16
+}
+
+/// Whether a `CsBinding::Primitive` value from a format names a primitive of this build
+/// (the low bits a `PrimId`, the high bits which of its names).
+pub fn is_known_primitive(value: u16) -> bool {
+    PrimId::from_u16(value).is_some()
 }
 
 /// TeX82/e-TeX/pdfTeX primitives (names that share a `PrimId` still get distinct binding
@@ -1119,6 +1126,55 @@ static TOKS_PARAMS: &[(&str, usize)] = &[
     ("pdfpkmode", ToksReg::PDF_PK_MODE),
 ];
 
+/// Control sequences the native math parser handles by name. When a format booted from
+/// latex.ltx defines one of them as a macro (`\sqrt` with `\@ifnextchar`), math mode leaves
+/// it unexpanded for the native parser as long as it still has the format's definition, as
+/// the native layer takes over `\section` & co.: the math parser does not execute
+/// assignments such as `\futurelet` inside math. A user's redefinition expands as usual.
+/// Generated from the match arms of `parse_math_atom`; keep the two in step.
+const NATIVE_MATH_NAMES: &[&str] = &[
+    " ", "!", ",", ":", ";", ">", "Bigl", "Bigr",
+    "Box", "Call", "Delta", "Gamma", "Im", "Lambda", "Leftarrow", "Leftrightarrow",
+    "Longleftarrow", "Longleftrightarrow", "Longrightarrow", "Omega", "Phi", "Pi", "Pr", "Psi",
+    "Re", "Rightarrow", "SI", "Sigma", "Theta", "Upsilon", "Vert", "Xi",
+    "abs", "aleph", "alpha", "ang", "approx", "arg", "argmax", "argmin",
+    "ast", "backslash", "bar", "begin", "beta", "bf", "bigcap", "bigcup",
+    "biggl", "biggr", "bigl", "bigoplus", "bigotimes", "bigr", "bigsqcup", "bigvee",
+    "bigwedge", "binom", "blacksquare", "bm", "bmod", "boldsymbol", "bot", "bra",
+    "braket", "bullet", "cap", "cdot", "cdots", "chi", "circ", "coloneq",
+    "coloneqq", "cong", "coprod", "cos", "cup", "dbinom", "dd", "ddot",
+    "ddots", "deg", "delimiter", "delta", "det", "dfrac", "dim", "displaystyle",
+    "div", "dot", "dots", "dv", "dyad", "ell", "emptyset", "epsilon",
+    "eqqcolon", "equiv", "eta", "ev", "exists", "exp", "forall", "frac",
+    "gamma", "gcd", "ge", "geq", "geqslant", "gets", "gg", "gtrsim",
+    "hat", "hbar", "hbox", "hom", "hookrightarrow", "hskip", "iff", "iiint",
+    "iint", "impliedby", "implies", "in", "inf", "infty", "innerproduct", "int",
+    "iota", "ip", "kappa", "ker", "kern", "ket", "ketbra", "lVert",
+    "label", "lambda", "land", "langle", "lbrace", "lceil", "ldots", "le",
+    "left", "leftarrow", "leftrightarrow", "leq", "leqslant", "lesssim", "lfloor", "lim",
+    "liminf", "limits", "limsup", "ll", "ln", "lnot", "log", "longleftarrow",
+    "longleftrightarrow", "longmapsto", "longrightarrow", "lor", "lvert", "mapsto", "mathaccent", "mathbb",
+    "mathbf", "mathbin", "mathcal", "mathchar", "mathchoice", "mathclose", "mathfrak", "mathit",
+    "mathop", "mathopen", "mathpunct", "mathrel", "mathrm", "mathscr", "mathsf", "mathtt",
+    "matrixel", "max", "mbox", "medspace", "mel", "mid", "middle", "min",
+    "mkern", "models", "mp", "mskip", "mu", "nabla", "ne", "neg",
+    "negthinspace", "neq", "ni", "nmid", "nolimits", "nonumber", "norm", "not",
+    "notag", "notin", "nu", "num", "oint", "omega", "ominus", "operatorname",
+    "oplus", "otimes", "overbrace", "overline", "overset", "parallel", "partial", "pdv",
+    "perp", "phi", "pi", "pm", "pmod", "prec", "preceq", "prod",
+    "propto", "psi", "qquad", "qty", "quad", "rVert", "radical", "rangle",
+    "rbrace", "rceil", "rfloor", "rho", "right", "rightarrow", "rvert", "scriptstyle",
+    "setminus", "si", "sigma", "sim", "simeq", "sin", "smallsetminus", "sqcap",
+    "sqcup", "sqrt", "square", "star", "subset", "subseteq", "subsetneq", "substack",
+    "succ", "succeq", "sum", "sup", "supset", "supseteq", "supsetneq", "tag",
+    "tan", "tau", "tbinom", "text", "textnormal", "textrm", "textstyle", "textup",
+    "tfrac", "theta", "thickspace", "thinspace", "tilde", "times", "to", "top",
+    "triangle", "triangleq", "twoheadrightarrow", "underbrace", "underset", "unit", "upsilon", "varepsilon",
+    "varnothing", "varphi", "varpi", "varrho", "varsigma", "vartheta", "vdash", "vdots",
+    "vec", "vee", "wedge", "widehat", "widetilde", "wp", "xi", "zeta",
+    "{", "|", "}",
+];
+
 /// A `CsBinding::Primitive` value keeps the `PrimId` in its low bits and, in the high bits,
 /// which of the names sharing that `PrimId` it is (`\leaders`/`\cleaders`/`\xleaders`,
 /// `\unkern`/`\unpenalty`, ...). TeX tells such primitives apart by their chr_code, so `\ifx`
@@ -1577,6 +1633,72 @@ pub enum StomachCommand {
         key: String,
         value: String,
     },
+    /// `\hbox`, `\vbox` or `\vtop` opened its group (tex.web §1083 `begin_box`): the commands
+    /// up to the matching `EndBox` are the box's contents.
+    BeginBox {
+        kind: BoxKind,
+        spec: BoxSpec,
+        span: SourceSpan,
+    },
+    /// The box group ended (§1086 `package`): pack the contents and dispose of the box
+    /// (§1075 `box_end`). `outer_hmode` tells whether the enclosing list is horizontal.
+    EndBox {
+        context: BoxContext,
+        outer_hmode: bool,
+        span: SourceSpan,
+    },
+    /// Use a box register (`\box`, `\copy`, `\unhbox`, ...; `\raise\box`...). `unwrap` is
+    /// set for `\unhbox`-type commands.
+    PlaceBox {
+        data: Arc<BoxRegData>,
+        context: BoxContext,
+        unwrap: bool,
+        outer_hmode: bool,
+        span: SourceSpan,
+    },
+}
+
+/// Which kind of box is being built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxKind {
+    H,
+    V,
+    Vtop,
+}
+
+/// Box size specification (tex.web §645 `scan_spec`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxSpec {
+    Natural,
+    To(Scaled),
+    Spread(Scaled),
+}
+
+/// What happens to a finished box (tex.web §1075 `box_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxContext {
+    /// `\setbox<n>` (`\global\setbox` when `global`).
+    SetBox { reg: u16, global: bool },
+    /// Appended to the current list.
+    Append,
+    /// `\raise`/`\lower`: appended to a horizontal list, moved down by the amount.
+    Shift(Scaled),
+    /// `\moveleft`/`\moveright`: appended to a vertical list, moved right by the amount.
+    MoveRight(Scaled),
+    /// Built and dropped (`\shipout`, which the page builder handles itself).
+    Discard,
+}
+
+/// A box under construction in the VM (its group is open).
+#[derive(Clone, Copy, Debug)]
+struct OpenBox {
+    /// Group level inside the box; the box ends when the level drops below it.
+    level: u32,
+    kind: BoxKind,
+    context: BoxContext,
+    /// `in_hmode_hint` of the enclosing list.
+    outer_hmode: bool,
+    span: SourceSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1635,6 +1757,12 @@ pub struct TexVm<'a> {
     pub hyphenation: &'a mut HyphenationDict,
     pub vfs: &'a dyn VirtualFileSystem,
     input_stack: Vec<InputFrame>,
+    /// Capacity limits, budgets and input-stack bookkeeping (`limits.rs`).
+    guard: RunGuard,
+    /// Boxes whose group is open, innermost last (TeX's semantic nest for boxes).
+    box_nest: Vec<OpenBox>,
+    /// `EndBox` commands for box groups that just closed, returned before reading on.
+    pending_box_ends: Vec<StomachCommand>,
     par_cs: CsId,
     /// TeX's `frozen_relax` (tex.web §222): what `insert_relax` puts in front of an early
     /// `\fi`/`\else`/`\or`; means and prints as `\relax` whatever `\relax` is.
@@ -1663,6 +1791,8 @@ pub struct TexVm<'a> {
     in_csname: bool,
     if_level: i32,
     pub base_font_pt: f64,
+    /// Format macros the native math parser replaces (see `NATIVE_MATH_NAMES`), built lazily.
+    native_math_ids: Option<std::collections::HashSet<CsId>>,
     pub jobname: String,
     pub title_text: String,
     pub author_text: String,
@@ -1723,6 +1853,9 @@ impl<'a> TexVm<'a> {
             hyphenation,
             vfs,
             input_stack: Vec::with_capacity(8),
+            guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs,
             frozen_relax_cs,
             end_write_cs,
@@ -1743,6 +1876,7 @@ impl<'a> TexVm<'a> {
             in_csname: false,
             if_level: 0,
             base_font_pt: 10.0,
+            native_math_ids: None,
             jobname: String::from("texput"),
             title_text: String::new(),
             author_text: String::new(),
@@ -1808,6 +1942,9 @@ impl<'a> TexVm<'a> {
             hyphenation: &mut hyph,
             vfs: &dummy_vfs,
             input_stack: Vec::new(),
+            guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs: CsId(0),
             frozen_relax_cs: CsId(0),
             end_write_cs: CsId(0),
@@ -1828,6 +1965,7 @@ impl<'a> TexVm<'a> {
             in_csname: false,
             if_level: 0,
             base_font_pt: 10.0,
+            native_math_ids: None,
             jobname: String::new(),
             title_text: String::new(),
             author_text: String::new(),
@@ -1905,6 +2043,9 @@ impl<'a> TexVm<'a> {
             hyphenation,
             vfs,
             input_stack: Vec::with_capacity(8),
+            guard: RunGuard::new(),
+            box_nest: Vec::new(),
+            pending_box_ends: Vec::new(),
             par_cs,
             frozen_relax_cs,
             end_write_cs,
@@ -1925,6 +2066,7 @@ impl<'a> TexVm<'a> {
             in_csname: false,
             if_level: 0,
             base_font_pt: 10.0,
+            native_math_ids: None,
             jobname: String::from("texput"),
             title_text: String::new(),
             author_text: String::new(),
@@ -2018,14 +2160,17 @@ impl<'a> TexVm<'a> {
             self.register_latex_layer();
         }
 
-        FormatSnapshot {
+        let mut snap = FormatSnapshot {
             format_name: format_name.to_string(),
             interner: self.interner.clone(),
             macros: self.macros.clone(),
             eqtb: self.eqtb.clone(),
             font_slots: self.fonts.slots().to_vec(),
             hyphenation: self.hyphenation.clone(),
-        }
+        };
+        while snap.eqtb.end_group() {}
+        snap.compact_macros();
+        snap
     }
 
     pub fn register_all_primitives(&mut self, pure_initex: bool) {
@@ -2125,6 +2270,7 @@ impl<'a> TexVm<'a> {
         state: ScannerState,
     ) {
         self.input_stack.clear();
+        self.guard.input_tokens = 0;
         self.outer_main_offset = start_offset;
         self.outer_main_line = start_line.max(1);
         self.input_stack.push(InputFrame::resume_source(
@@ -2137,6 +2283,12 @@ impl<'a> TexVm<'a> {
     }
 
     #[inline]
+    /// Whether the VM is in outer vertical mode (not in a paragraph, box or formula), where
+    /// a checkpoint can capture everything: a resumed run starts in exactly this mode.
+    pub fn in_outer_vertical_mode(&self) -> bool {
+        !self.in_hmode_hint && !self.in_math && self.box_nest.is_empty()
+    }
+
     pub fn top_level_main_cursor(&self) -> Option<(u32, u32, ScannerState)> {
         // Token lists that have been read to the end do not count (they are dropped lazily).
         let live = self.input_stack.len()
@@ -2190,7 +2342,9 @@ impl<'a> TexVm<'a> {
 
     #[inline]
     fn open_group(&mut self) {
-        self.eqtb.begin_group();
+        if !self.eqtb.begin_group() {
+            self.overflow("grouping levels", ferritex_core::eqtb::MAX_GROUP_LEVEL as usize + 1);
+        }
     }
 
     #[inline]
@@ -2199,9 +2353,375 @@ impl<'a> TexVm<'a> {
         if !after_toks.is_empty() {
             self.push_tokens(after_toks);
         }
+        if self
+            .box_nest
+            .last()
+            .is_some_and(|b| self.eqtb.group_level() < b.level)
+        {
+            self.finish_box();
+        }
+    }
+
+    /// tex.web §1085: the `}` of a `\vbox` ends the paragraph inside the box (`end_graf`)
+    /// before the group is left, so the line breaking sees the box's own `\hsize` etc. The
+    /// `}` is read again afterwards.
+    fn end_vbox_paragraph(&mut self, close: Token) -> Option<StomachCommand> {
+        let b = self.box_nest.last()?;
+        if b.kind == BoxKind::H || !self.in_hmode_hint || self.eqtb.group_level() != b.level {
+            return None;
+        }
+        self.in_hmode_hint = false;
+        self.push_tokens(vec![close]);
+        let (safe_offset, line) = self.current_safe_main_cursor();
+        Some(StomachCommand::EndParagraph {
+            span: close.span,
+            safe_offset,
+            line,
+        })
+    }
+
+    /// The group of the innermost box ended (tex.web §1085 `handle_right_brace` for box
+    /// groups, §1086 `package`): queue its `EndBox` for `next_stomach_command`.
+    fn finish_box(&mut self) {
+        let Some(b) = self.box_nest.pop() else {
+            return;
+        };
+        self.in_hmode_hint = b.outer_hmode;
+        if let BoxContext::SetBox { reg, global } = b.context {
+            // Provisional value until the layout engine has packed the box; it replaces this
+            // at the same level (so no extra save entry) when it processes the `EndBox`.
+            let provisional = BoxRegData {
+                is_vbox: b.kind != BoxKind::H,
+                width: Scaled::ZERO,
+                height: Scaled::ZERO,
+                depth: Scaled::ZERO,
+                tokens: Vec::new(),
+                plain_text: String::new(),
+                material: None,
+            };
+            self.eqtb
+                .set_box_reg(reg as usize, Some(Arc::new(provisional)), global);
+        }
+        self.pending_box_ends.push(StomachCommand::EndBox {
+            context: b.context,
+            outer_hmode: b.outer_hmode,
+            span: b.span,
+        });
+    }
+
+    /// tex.web §1083 `begin_box` for `\hbox`, `\vbox`, `\vtop`: scan the spec (§645) and the
+    /// left brace (§403), open the box group and start the box's list.
+    fn begin_box(
+        &mut self,
+        kind: BoxKind,
+        context: BoxContext,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let spec = if self.try_consume_keyword("to") {
+            BoxSpec::To(self.read_stream_dimen())
+        } else if self.try_consume_keyword("spread") {
+            BoxSpec::Spread(self.read_stream_dimen())
+        } else {
+            BoxSpec::Natural
+        };
+        // §403 `scan_left_brace`: skip blanks and `\relax`; anything else gets a `{` inserted.
+        while let Some(tok) = self.next_expanded_token() {
+            if self.is_begin_group_token(&tok) {
+                break;
+            }
+            let skip = match tok.kind {
+                TokenKind::Char { cat: CatCode::Space, .. } => true,
+                TokenKind::ControlSeq(id) => matches!(
+                    self.eqtb.cs(id),
+                    CsBinding::Primitive(p) if p == PrimId::Relax as u16
+                ),
+                _ => false,
+            };
+            if !skip {
+                self.report(Severity::Error, tok.span, "Missing { inserted");
+                self.push_tokens(vec![tok]);
+                break;
+            }
+        }
+        if self.guard.stop.is_some() {
+            return None;
+        }
+        self.open_group();
+        if self.guard.stop.is_some() {
+            return None;
+        }
+        let outer_hmode = self.box_nest.last().map_or(self.in_hmode_hint, |b| {
+            if b.kind == BoxKind::H {
+                true
+            } else {
+                self.in_hmode_hint
+            }
+        });
+        self.box_nest.push(OpenBox {
+            level: self.eqtb.group_level(),
+            kind,
+            context,
+            outer_hmode,
+            span,
+        });
+        self.in_hmode_hint = kind == BoxKind::H;
+        // §1083: `\everyhbox`/`\everyvbox` start the list; a `\setbox` is an assignment, so
+        // its `\afterassignment` token comes first (§1269).
+        let every = if kind == BoxKind::H { ToksReg::EVERY_HBOX } else { ToksReg::EVERY_VBOX };
+        if let Some(toks) = self.eqtb.toks(every).cloned() {
+            self.push_tokens((*toks).clone());
+        }
+        if matches!(context, BoxContext::SetBox { .. }) {
+            self.flush_after_assignment();
+        }
+        Some(StomachCommand::BeginBox { kind, spec, span })
+    }
+
+    /// tex.web §1084 `scan_box`: after `\setbox<n>=`, `\raise<dimen>`, `\shipout` ..., read a
+    /// box (`\hbox`/`\vbox`/`\vtop` start one; `\box`/`\copy` take a register).
+    fn scan_box(&mut self, context: BoxContext, span: SourceSpan) -> Option<StomachCommand> {
+        while let Some(tok) = self.next_expanded_token() {
+            let prim = match tok.kind {
+                TokenKind::Char { cat: CatCode::Space, .. } => continue,
+                TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
+                    CsBinding::Primitive(p) => PrimId::from_u16(p),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match prim {
+                Some(PrimId::Relax) => continue,
+                Some(PrimId::Hbox) => return self.begin_box(BoxKind::H, context, span),
+                Some(PrimId::Vbox | PrimId::Vcenter) => {
+                    return self.begin_box(BoxKind::V, context, span)
+                }
+                Some(PrimId::Vtop) => return self.begin_box(BoxKind::Vtop, context, span),
+                Some(PrimId::BoxUse | PrimId::CopyBox) => {
+                    let idx = self.scan_register_num();
+                    let data = self.eqtb.box_reg(idx).cloned();
+                    if prim == Some(PrimId::BoxUse) {
+                        self.eqtb.replace_box_reg_in_place(idx, None);
+                    }
+                    return self.box_end(data, context, false, span);
+                }
+                Some(PrimId::LastBox) => return self.box_end(None, context, false, span),
+                _ => {
+                    // §1084: "A <box> was supposed to be here".
+                    self.report(Severity::Error, tok.span, "A <box> was supposed to be here");
+                    self.push_tokens(vec![tok]);
+                    if matches!(context, BoxContext::SetBox { .. }) {
+                        self.flush_after_assignment();
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// tex.web §1075 `box_end` for a box that already exists (from a register).
+    fn box_end(
+        &mut self,
+        data: Option<Arc<BoxRegData>>,
+        context: BoxContext,
+        unwrap: bool,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        match context {
+            BoxContext::SetBox { reg, global } => {
+                self.eqtb.set_box_reg(reg as usize, data, global);
+                self.flush_after_assignment();
+                None
+            }
+            BoxContext::Discard => None,
+            _ => {
+                let data = data?;
+                let outer_hmode = self.in_hmode_hint
+                    || self.box_nest.last().is_some_and(|b| b.kind == BoxKind::H);
+                Some(StomachCommand::PlaceBox {
+                    data,
+                    context,
+                    unwrap,
+                    outer_hmode,
+                    span,
+                })
+            }
+        }
+    }
+
+    /// Set the capacity limits and budgets of this run (TeX Live's defaults otherwise). Call it
+    /// on the thread that will drive the VM: the native stack guard is measured from here.
+    pub fn set_limits(&mut self, limits: ResourceLimits) {
+        self.guard.limits = limits;
+        self.guard.stack_base = crate::limits::stack_address();
+        self.eqtb.save_size = limits.save_size;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.guard.deadline = limits.max_millis.map(|ms| {
+                std::time::Instant::now() + std::time::Duration::from_millis(ms)
+            });
+        }
+    }
+
+    pub fn limits(&self) -> &ResourceLimits {
+        &self.guard.limits
+    }
+
+    /// Why the run stopped early (capacity exceeded or budget used up), if it did.
+    pub fn run_stop(&self) -> Option<&RunStop> {
+        self.guard.stop.as_ref()
+    }
+
+    /// tex.web §94 `overflow`: "TeX capacity exceeded, sorry [<what>=<size>]". This is a fatal
+    /// error: the VM reads no more input, so every caller unwinds and the engine finishes with
+    /// what it has.
+    fn overflow(&mut self, what: &'static str, size: usize) {
+        if self.guard.stop.is_some() {
+            return;
+        }
+        let span = self.current_error_span();
+        self.report(
+            Severity::Error,
+            span,
+            format!("TeX capacity exceeded, sorry [{what}={size}]"),
+        );
+        self.stop_run(RunStop::Capacity(what, size));
+    }
+
+    /// Report a capacity overflow detected by the layout engine and stop the run.
+    pub fn capacity_exceeded(&mut self, what: &'static str, size: usize) {
+        self.overflow(what, size);
+    }
+
+    /// Stop the run because a step or time budget ran out.
+    fn interrupt(&mut self, why: &'static str) {
+        if self.guard.stop.is_some() {
+            return;
+        }
+        let span = self.current_error_span();
+        self.report(Severity::Error, span, format!("interrupted: {why}"));
+        self.stop_run(RunStop::Interrupted(why));
+    }
+
+    fn stop_run(&mut self, stop: RunStop) {
+        self.guard.stop = Some(stop);
+        // Free the input (it may be what exhausted memory); `next_raw_token` returns `None`
+        // from now on.
+        self.input_stack.clear();
+        self.guard.input_tokens = 0;
+    }
+
+    /// Location for an error message: the innermost file being read.
+    fn current_error_span(&self) -> SourceSpan {
+        for frame in self.input_stack.iter().rev() {
+            if let InputFrame::Source { file_id, pos, line, .. } = frame {
+                return SourceSpan::new(*file_id, *pos as u32, *pos as u32, *line);
+            }
+        }
+        SourceSpan::new(FileId::MAIN, self.outer_main_offset, self.outer_main_offset, self.outer_main_line)
+    }
+
+    /// Count one step of the run (a token list or file pushed onto the input stack) against
+    /// the step and time budgets. Returns `false` when the run has been stopped.
+    #[inline]
+    fn count_step(&mut self) -> bool {
+        let g = &mut self.guard;
+        g.steps += 1;
+        if let Some(max) = g.limits.max_steps {
+            if g.steps > max {
+                self.interrupt("step limit reached");
+                return false;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if g.steps & 0x3fff == 0 {
+            if let Some(deadline) = g.deadline {
+                if std::time::Instant::now() >= deadline {
+                    self.interrupt("time limit reached");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Pop the top input frame (TeX's `pop_input` / `end_token_list`), keeping the token count
+    /// of the input stack up to date.
+    #[inline]
+    fn pop_frame(&mut self) -> Option<InputFrame> {
+        let frame = self.input_stack.pop();
+        if let Some(InputFrame::Tokens { tokens, .. }) = &frame {
+            self.guard.input_tokens = self.guard.input_tokens.saturating_sub(tokens.len());
+        }
+        frame
+    }
+
+    /// Pop finished token lists off the top of the input stack ("conserve stack space",
+    /// tex.web §325 `back_input`, §390 `macro_call`), so that tail calls such as
+    /// `\def\a{\a}\a` run in constant space.
+    #[inline]
+    fn pop_finished_token_frames(&mut self) {
+        while let Some(InputFrame::Tokens { tokens, cursor }) = self.input_stack.last() {
+            if *cursor < tokens.len() {
+                break;
+            }
+            self.pop_frame();
+        }
+    }
+
+    /// Push a token list or file onto the input stack (`push_input`, tex.web §321), enforcing
+    /// TeX's `stack_size`, `max_in_open` and (approximately) `main_memory`.
+    fn push_frame(&mut self, frame: InputFrame) {
+        if self.guard.stop.is_some() || !self.count_step() {
+            return;
+        }
+        self.pop_finished_token_frames();
+        if self.input_stack.len() >= self.guard.limits.stack_size {
+            self.overflow("input stack size", self.guard.limits.stack_size);
+            return;
+        }
+        match &frame {
+            InputFrame::Tokens { tokens, .. } => {
+                let n = tokens.len();
+                self.guard.input_tokens += n;
+                if self.guard.input_tokens > self.guard.limits.main_memory {
+                    // The running count may over-estimate; recount before failing.
+                    let exact: usize = self
+                        .input_stack
+                        .iter()
+                        .map(|f| match f {
+                            InputFrame::Tokens { tokens, .. } => tokens.len(),
+                            InputFrame::Source { .. } => 0,
+                        })
+                        .sum::<usize>()
+                        + n;
+                    self.guard.input_tokens = exact;
+                    if exact > self.guard.limits.main_memory {
+                        self.overflow("main memory size", self.guard.limits.main_memory);
+                        return;
+                    }
+                }
+            }
+            InputFrame::Source { .. } => {
+                // tex.web §328 `begin_file_reading`: "text input levels".
+                let open = self
+                    .input_stack
+                    .iter()
+                    .filter(|f| matches!(f, InputFrame::Source { .. }))
+                    .count();
+                if open >= self.guard.limits.max_in_open {
+                    self.overflow("text input levels", self.guard.limits.max_in_open);
+                    return;
+                }
+            }
+        }
+        self.input_stack.push(frame);
     }
 
     fn next_raw_token(&mut self) -> Option<Token> {
+        if self.guard.stop.is_some() {
+            return None;
+        }
         loop {
             if self.input_stack.len() == 1 {
                 if let InputFrame::Source {
@@ -2257,7 +2777,7 @@ impl<'a> TexVm<'a> {
                     }
                 }
             }
-            let popped = self.input_stack.pop();
+            let popped = self.pop_frame();
             if let Some(InputFrame::Source {
                 snippet: false,
                 file_id,
@@ -2367,17 +2887,12 @@ impl<'a> TexVm<'a> {
         r
     }
 
+    /// Insert a token list into the input (TeX's `back_list` / `begin_token_list`). Finished
+    /// token lists are dropped first (tex.web §325/§390), so tail-recursive macros run in
+    /// constant input-stack depth.
     fn push_tokens(&mut self, tokens: Vec<Token>) {
         if !tokens.is_empty() {
-            // tex.web §325/§390: drop finished token lists first ("conserve stack space"), so
-            // tail-recursive macros run in constant input-stack depth.
-            while matches!(
-                self.input_stack.last(),
-                Some(InputFrame::Tokens { tokens: t, cursor }) if *cursor >= t.len()
-            ) {
-                self.input_stack.pop();
-            }
-            self.input_stack.push(InputFrame::Tokens { tokens, cursor: 0 });
+            self.push_frame(InputFrame::Tokens { tokens, cursor: 0 });
         }
     }
 
@@ -2540,8 +3055,63 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    /// Single-step expansion (`\expandafter` semantics: expands `tok` at most ONE step).
+    /// `expand_token_once` with TeX Live's expansion depth limit (`expand_depth`, checked in
+    /// tex.ch's `expand`; pdfTeX §1782 shares the counter with `\numexpr`): recursive expansion
+    /// (`\expandafter`, `\number`, `\csname`, conditionals ...) stops with "TeX capacity
+    /// exceeded, sorry [expansion depth=10000]" instead of overflowing the native stack.
+    #[inline]
     fn expand_token_once(&mut self, tok: Token) -> Result<Vec<Token>, Token> {
+        // Fast path: characters other than active ones never expand.
+        if let TokenKind::Char { cat, .. } = tok.kind {
+            if cat != CatCode::Active {
+                return Err(tok);
+            }
+        }
+        if !self.enter_expansion() {
+            return Ok(Vec::new());
+        }
+        let r = self.expand_token_once_unguarded(tok);
+        self.leave_expansion();
+        r
+    }
+
+    /// TeX Live's `incr(expand_depth_count); if expand_depth_count>=expand_depth then
+    /// overflow(...)`, plus the native stack guard. Returns `false` when the run stopped.
+    #[inline]
+    pub(crate) fn enter_expansion(&mut self) -> bool {
+        let depth = self.guard.expand_depth;
+        if depth + 1 >= self.guard.limits.expand_depth {
+            self.overflow("expansion depth", self.guard.limits.expand_depth);
+            return false;
+        }
+        // Shallow nesting cannot exhaust the stack; only look at it once expansion recurses.
+        if depth >= 32 && self.guard.native_stack_exhausted() {
+            self.overflow("native stack size", self.guard.limits.native_stack_bytes);
+            return false;
+        }
+        self.guard.expand_depth += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn leave_expansion(&mut self) {
+        self.guard.expand_depth -= 1;
+    }
+
+    /// Single-step expansion (`\expandafter` semantics: expands `tok` at most ONE step).
+    /// Whether `cs` is a native math name bound to a macro the format defined (not the
+    /// document); see `NATIVE_MATH_NAMES`.
+    fn is_native_math_kernel(&mut self, cs: CsId, mid: ferritex_core::eqtb::MacroId) -> bool {
+        if !self.macros.is_from_format(mid) {
+            return false;
+        }
+        let interner = &*self.interner;
+        self.native_math_ids
+            .get_or_insert_with(|| NATIVE_MATH_NAMES.iter().filter_map(|n| interner.lookup(n)).collect())
+            .contains(&cs)
+    }
+
+    fn expand_token_once_unguarded(&mut self, tok: Token) -> Result<Vec<Token>, Token> {
         let cs_id = match tok.kind {
             TokenKind::ControlSeq(id) if id == self.noexpand_marker_cs => {
                 // Unwrap `\noexpand`ed token without expanding it
@@ -2566,6 +3136,7 @@ impl<'a> TexVm<'a> {
 
         self.scan_status.cur_cs = Some(cs_id);
         match self.eqtb.cs(cs_id) {
+            CsBinding::Macro(mid) if self.in_math && self.is_native_math_kernel(cs_id, mid) => Err(tok),
             CsBinding::Macro(mid) => {
                 let mdef = self.macros.get_arc(mid);
                 if mdef.protected && self.suppress_protected {
@@ -2691,7 +3262,7 @@ impl<'a> TexVm<'a> {
                 Some(PrimId::ScanTokens) => {
                     let raw = self.scan_general_text();
                     let txt = self.tokens_to_serialized_tex(&raw);
-                    self.input_stack.push(InputFrame::from_scantokens(
+                    self.push_frame(InputFrame::from_scantokens(
                         Arc::from(txt.as_bytes()),
                         tok.span.line.max(1),
                     ));
@@ -2894,8 +3465,7 @@ impl<'a> TexVm<'a> {
                         let has_ext = name.rsplit('/').next().map_or(false, |b| b.contains('.'));
                         let shown = if has_ext { name.clone() } else { format!("{name}.tex") };
                         let fid = self.register_input_file(&shown);
-                        self.input_stack
-                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                        self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                     } else {
                         self.report(
                             Severity::Error,
@@ -2914,20 +3484,12 @@ impl<'a> TexVm<'a> {
     /// Pull next fully expanded non-expandable token (TeX's get_x_token, §380). After a
     /// `\noexpand`ed expandable token `self.dont_expand` is set: it then means `\relax`.
     fn next_expanded_token(&mut self) -> Option<Token> {
-        let mut budget = 0usize;
+        // No cap on the number of expansions in a row: TeX has none (`\def\a{\a}\a` loops
+        // forever in constant space). Runaway input ends at TeX's capacity limits or the
+        // run's step/time budget (`ResourceLimits`).
         loop {
             let tok = self.next_raw_token()?;
             if self.dont_expand {
-                return Some(tok);
-            }
-            budget += 1;
-            // TeX itself would loop forever on `\def\a{\a}\a`; give up instead.
-            if budget > MAX_EXPANSIONS_PER_TOKEN {
-                self.report(
-                    Severity::Error,
-                    tok.span,
-                    "macro expansion depth limit exceeded",
-                );
                 return Some(tok);
             }
             match self.expand_token_once(tok) {
@@ -3011,6 +3573,11 @@ impl<'a> TexVm<'a> {
 
     /// Record an error or warning and print it to the terminal and log like TeX does.
     pub fn report(&mut self, severity: Severity, span: SourceSpan, message: impl Into<String>) {
+        if self.guard.stop.is_some() {
+            // After a fatal error TeX says nothing more (tex.web §93 `succumb`); code that
+            // is unwinding may still notice "missing" input.
+            return;
+        }
         let message = message.into();
         let file = self.file_name_of(span.file);
         match severity {
@@ -3758,7 +4325,7 @@ impl<'a> TexVm<'a> {
             self.input_stack.last(),
             Some(InputFrame::Tokens { tokens, cursor }) if *cursor >= tokens.len()
         ) {
-            self.input_stack.pop();
+            self.pop_frame();
         }
         if unbalanced {
             self.report(Severity::Error, span, "Unbalanced write command");
@@ -3885,13 +4452,23 @@ impl<'a> TexVm<'a> {
                 } => {
                     let raw = self.read_balanced_group_already_opened();
                     let exp = self.expand_token_vec(raw);
-                    return self.tokens_to_plain_text(&exp);
+                    // tex.web §516: quotes delimit parts of a name and are not part of it.
+                    return self.tokens_to_plain_text(&exp).replace('"', "");
                 }
                 TokenKind::Char { ch, .. } => {
+                    // Quotes (§516) group a name with spaces and are dropped.
+                    let mut quoted = ch == '"';
                     let mut name = String::new();
-                    name.push(ch);
+                    if ch != '"' {
+                        name.push(ch);
+                    }
                     while let Some(t2) = self.next_expanded_token() {
                         match t2.kind {
+                            TokenKind::Char { ch: '"', .. } => quoted = !quoted,
+                            TokenKind::Char {
+                                cat: CatCode::Space,
+                                ch: c2,
+                            } if quoted => name.push(c2),
                             TokenKind::Char {
                                 cat: CatCode::Space,
                                 ..
@@ -4141,15 +4718,15 @@ impl<'a> TexVm<'a> {
             PrimId::IfMmode => self.in_math,
             PrimId::IfInCsname => self.in_csname,
             PrimId::IfVoid => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).is_none()
             }
             PrimId::IfHbox => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).map_or(false, |b| !b.is_vbox)
             }
             PrimId::IfVbox => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num();
                 self.eqtb.box_reg(idx).map_or(false, |b| b.is_vbox)
             }
             PrimId::IfFontChar => {
@@ -4998,9 +5575,11 @@ impl<'a> TexVm<'a> {
         out
     }
 
+    /// LaTeX's `\@ifstar`: look at the next token without expanding it (`\futurelet`), so
+    /// that `\renewcommand\sqrt` reads `\sqrt` itself, not its expansion.
     fn consume_optional_star(&mut self) -> bool {
         let mut skipped = Vec::new();
-        while let Some(tok) = self.next_expanded_token() {
+        while let Some(tok) = self.next_raw_token() {
             match tok.kind {
                 TokenKind::Char {
                     cat: CatCode::Space,
@@ -5058,7 +5637,33 @@ impl<'a> TexVm<'a> {
 
     /// Parses math mode (`$...$`, `$$...$$`, `\[...\]`, `\begin{equation}...\end{equation}`),
     /// including Plain TeX infix `\over`, `\atop`, `\choose` (`\atopwithdelims()`), matrices, and 15-bit `\mathchardef`!
+    /// Enter a nested math list or braced math group. In TeX these are groups (`math_group`,
+    /// `math_left_group`, ...), so their nesting counts against "grouping levels" (tex.web
+    /// §274); the native stack is checked too. Returns `false` (run stopped) when too deep.
+    fn enter_math_nesting(&mut self) -> bool {
+        let depth = self.eqtb.group_level() + self.guard.math_depth;
+        if depth >= ferritex_core::eqtb::MAX_GROUP_LEVEL {
+            self.overflow("grouping levels", ferritex_core::eqtb::MAX_GROUP_LEVEL as usize + 1);
+            return false;
+        }
+        if self.guard.native_stack_exhausted() {
+            self.overflow("native stack size", self.guard.limits.native_stack_bytes);
+            return false;
+        }
+        self.guard.math_depth += 1;
+        true
+    }
+
     fn parse_math_list(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
+        if !self.enter_math_nesting() {
+            return vec![Vec::new()];
+        }
+        let rows = self.parse_math_list_inner(closing);
+        self.guard.math_depth -= 1;
+        rows
+    }
+
+    fn parse_math_list_inner(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
         let prev_math = self.in_math;
         self.in_math = true;
         let mut rows: Vec<Vec<MathNode>> = vec![Vec::new()];
@@ -5293,6 +5898,15 @@ impl<'a> TexVm<'a> {
     }
 
     fn parse_math_braced_group_already_opened(&mut self) -> Vec<MathNode> {
+        if !self.enter_math_nesting() {
+            return Vec::new();
+        }
+        let nodes = self.parse_math_braced_group_inner();
+        self.guard.math_depth -= 1;
+        nodes
+    }
+
+    fn parse_math_braced_group_inner(&mut self) -> Vec<MathNode> {
         let mut nodes: Vec<MathNode> = Vec::new();
         let mut pending_infix: Option<(bool, Option<char>, Option<char>, Vec<MathNode>, SourceSpan)> =
             None;
@@ -6233,6 +6847,14 @@ impl<'a> TexVm<'a> {
     /// Execute VM forward until the next `StomachCommand` is produced (or EOF).
     pub fn next_stomach_command(&mut self) -> Option<StomachCommand> {
         loop {
+            if !self.pending_box_ends.is_empty() {
+                return Some(self.pending_box_ends.remove(0));
+            }
+            if self.eqtb.save_overflowed() {
+                // tex.web §273 `check_full_save_stack`.
+                self.overflow("save size", self.eqtb.save_size);
+                return None;
+            }
             let tok = self.next_expanded_token()?;
             if self.dont_expand {
                 continue; // `\noexpand\cs`: \cs means \relax this once (tex.web §358)
@@ -6245,6 +6867,9 @@ impl<'a> TexVm<'a> {
                         self.open_group();
                     }
                     CatCode::EndGroup => {
+                        if let Some(cmd) = self.end_vbox_paragraph(tok) {
+                            return Some(cmd);
+                        }
                         self.close_group();
                     }
                     CatCode::Space => {
@@ -6384,7 +7009,12 @@ impl<'a> TexVm<'a> {
                     }
                     CsBinding::LetChar(ch, cat) => match cat {
                         CatCode::BeginGroup => self.open_group(),
-                        CatCode::EndGroup => self.close_group(),
+                        CatCode::EndGroup => {
+                            if let Some(cmd) = self.end_vbox_paragraph(tok) {
+                                return Some(cmd);
+                            }
+                            self.close_group();
+                        }
                         _ => {
                             self.in_hmode_hint = true;
                             return Some(StomachCommand::Char {
@@ -6502,7 +7132,11 @@ impl<'a> TexVm<'a> {
                                 cat: CatCode::Space,
                                 ..
                             } if !saw_eq => continue,
-                            TokenKind::Char { ch: '=', .. } if !saw_eq => {
+                            // tex.web §1221: only an `=` of category 12 is the optional equals.
+                            TokenKind::Char {
+                                ch: '=',
+                                cat: CatCode::Other,
+                            } if !saw_eq => {
                                 saw_eq = true;
                                 // Optional single space after `=`
                                 if let Some(after_eq) = self.next_raw_token() {
@@ -6530,9 +7164,16 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::FutureLet => {
+                // tex.web §1221: `get_r_token` (skipping spaces), then two tokens that are put
+                // back; the control sequence gets the meaning of the second one.
                 let global = self.take_global_flag();
-                let Some(lhs) = self.next_raw_token() else {
-                    return None;
+                let lhs = loop {
+                    match self.next_raw_token() {
+                        Some(t) if matches!(t.kind, TokenKind::Char { cat: CatCode::Space, .. }) => {
+                        }
+                        Some(t) => break t,
+                        None => return None,
+                    }
                 };
                 let Some(mid_tok) = self.next_raw_token() else {
                     return None;
@@ -6542,8 +7183,9 @@ impl<'a> TexVm<'a> {
                     (self.token_to_definable_cs(lhs), peek_opt)
                 {
                     self.assign_let_target(target_id, peek_tok, global);
-                    self.flush_after_assignment();
                     self.push_tokens(vec![mid_tok, peek_tok]);
+                    // §1269: the `\afterassignment` token comes before the two tokens.
+                    self.flush_after_assignment();
                 } else {
                     self.push_tokens(vec![mid_tok]);
                 }
@@ -7040,12 +7682,18 @@ impl<'a> TexVm<'a> {
                     })
                 } else {
                     self.in_hmode_hint = false;
+                    // Inside a `\vbox` the rule is exactly what TeX puts there.
+                    let pad = if self.box_nest.last().is_some_and(|b| b.kind != BoxKind::H) {
+                        Scaled::ZERO
+                    } else {
+                        Scaled::from_pt_f64(1.0)
+                    };
                     Some(StomachCommand::HRule {
                         height: h_opt.unwrap_or_else(|| Scaled::from_pt_f64(0.4))
                             + d_opt.unwrap_or(Scaled::ZERO),
                         width_opt: w_opt,
-                        vspace_before: Scaled::from_pt_f64(1.0),
-                        vspace_after: Scaled::from_pt_f64(1.0),
+                        vspace_before: pad,
+                        vspace_after: pad,
                         span,
                     })
                 }
@@ -7057,99 +7705,66 @@ impl<'a> TexVm<'a> {
                 Some(StomachCommand::HSkip { glue: g, span })
             }
             PrimId::SetBox => {
+                // tex.web §1241: `\setbox<n>=<box>`; the box is built by the following
+                // commands and assigned when its group ends (§1077).
                 let global = self.take_global_flag();
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                let idx = self.scan_register_num() as u16;
                 self.consume_optional_equals();
-                let box_data = self.read_constructed_box();
-                self.eqtb.set_box_reg(idx, box_data, global);
-                self.flush_after_assignment();
-                None
+                self.scan_box(BoxContext::SetBox { reg: idx, global }, span)
             }
             PrimId::Hbox | PrimId::Vbox | PrimId::Vtop | PrimId::Vcenter => {
-                let was_vmode = !self.in_hmode_hint && prim == PrimId::Hbox;
-                if let Some(b) = self.parse_explicit_box(prim != PrimId::Hbox) {
-                    if !b.tokens.is_empty() {
-                        if was_vmode {
-                            let noind = self.interner.intern("noindent");
-                            let lbrace = Token::new(
-                                TokenKind::Char {
-                                    ch: '{',
-                                    cat: CatCode::BeginGroup,
-                                },
-                                span,
-                            );
-                            let rbrace = Token::new(
-                                TokenKind::Char {
-                                    ch: '}',
-                                    cat: CatCode::EndGroup,
-                                },
-                                span,
-                            );
-                            let mut wrapped = Vec::with_capacity(b.tokens.len() + 4);
-                            wrapped.push(Token::new(TokenKind::ControlSeq(noind), span));
-                            wrapped.push(lbrace);
-                            wrapped.extend(b.tokens);
-                            wrapped.push(rbrace);
-                            wrapped.push(Token::new(TokenKind::ControlSeq(self.par_cs), span));
-                            self.push_tokens(wrapped);
-                        } else {
-                            self.push_tokens(b.tokens);
-                        }
-                    }
-                }
-                None
+                let kind = match prim {
+                    PrimId::Hbox => BoxKind::H,
+                    PrimId::Vtop => BoxKind::Vtop,
+                    _ => BoxKind::V,
+                };
+                self.begin_box(kind, BoxContext::Append, span)
             }
             PrimId::BoxUse | PrimId::CopyBox | PrimId::Unhbox | PrimId::Unhcopy
             | PrimId::Unvbox | PrimId::Unvcopy => {
-                let idx = self.read_integer().clamp(0, 4095) as usize;
-                let clear = matches!(prim, PrimId::BoxUse | PrimId::Unhbox | PrimId::Unvbox);
+                let idx = self.scan_register_num();
                 let data = self.eqtb.box_reg(idx).cloned();
-                if clear {
-                    self.eqtb.set_box_reg(idx, None, false);
+                // §1079, §1110: `\box` and `\unhbox` leave the register void.
+                if matches!(prim, PrimId::BoxUse | PrimId::Unhbox | PrimId::Unvbox) {
+                    self.eqtb.replace_box_reg_in_place(idx, None);
                 }
+                let unwrap = !matches!(prim, PrimId::BoxUse | PrimId::CopyBox);
                 if matches!(prim, PrimId::Unhbox | PrimId::Unhcopy) {
                     self.in_hmode_hint = true;
                 }
-                if let Some(b) = data {
-                    if !b.tokens.is_empty() {
-                        self.push_tokens(b.tokens.clone());
-                    }
-                }
-                None
+                self.box_end(data, BoxContext::Append, unwrap, span)
             }
             PrimId::LastBox => None,
             PrimId::Wd | PrimId::Ht | PrimId::Dp => {
-                let global = self.take_global_flag();
-                let idx = self.read_integer().clamp(0, 4095) as usize;
+                // §1247: the dimension is changed in the box itself (no assignment, so no
+                // save stack entry); a void register stays void.
+                let _ = self.take_global_flag();
+                let idx = self.scan_register_num();
                 self.consume_optional_equals();
                 let val = self.read_stream_dimen();
-                let mut cur = self
-                    .eqtb
-                    .box_reg(idx)
-                    .map(|a| (**a).clone())
-                    .unwrap_or(BoxRegData {
-                        is_vbox: false,
-                        width: Scaled::ZERO,
-                        height: Scaled::ZERO,
-                        depth: Scaled::ZERO,
-                        tokens: Vec::new(),
-                        plain_text: String::new(),
-                    });
-                match prim {
-                    PrimId::Wd => cur.width = val,
-                    PrimId::Ht => cur.height = val,
-                    _ => cur.depth = val,
+                if let Some(cur) = self.eqtb.box_reg(idx) {
+                    let mut cur = (**cur).clone();
+                    match prim {
+                        PrimId::Wd => cur.width = val,
+                        PrimId::Ht => cur.height = val,
+                        _ => cur.depth = val,
+                    }
+                    self.eqtb.replace_box_reg_in_place(idx, Some(Arc::new(cur)));
                 }
-                self.eqtb.set_box_reg(idx, Some(Arc::new(cur)), global);
                 self.flush_after_assignment();
                 None
             }
             PrimId::Raise | PrimId::Lower | PrimId::MoveLeft | PrimId::MoveRight => {
-                let _shift = self.read_stream_dimen();
-                if let Some(b) = self.read_constructed_box() {
-                    self.push_tokens(b.tokens.clone());
-                }
-                None
+                // tex.web §1073: the box is shifted by the amount (down for `\lower`, right
+                // for `\moveright`).
+                let amount = self.read_stream_dimen();
+                let context = match prim {
+                    PrimId::Raise => BoxContext::Shift(-amount),
+                    PrimId::Lower => BoxContext::Shift(amount),
+                    PrimId::MoveLeft => BoxContext::MoveRight(-amount),
+                    _ => BoxContext::MoveRight(amount),
+                };
+                self.scan_box(context, span)
             }
             PrimId::CharPrim => {
                 let code = self.read_integer().clamp(0, 255) as u8;
@@ -7227,10 +7842,7 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
-            PrimId::Shipout => {
-                let _ = self.read_constructed_box();
-                None
-            }
+            PrimId::Shipout => self.scan_box(BoxContext::Discard, span),
             PrimId::Patterns => {
                 let grp = self.read_general_box_group();
                 let txt = self.tokens_to_plain_text(&grp);
@@ -8991,7 +9603,12 @@ impl<'a> TexVm<'a> {
             PrimId::ParShape => {
                 let _ = self.take_global_flag();
                 self.consume_optional_equals();
-                let n = self.read_integer().max(0);
+                let n = self.read_integer().max(0) as usize;
+                // tex.web §1248: `get_node(2n+1)` for the shape overflows main memory first.
+                if n.saturating_mul(2).saturating_add(1) > self.guard.limits.main_memory {
+                    self.overflow("main memory size", self.guard.limits.main_memory);
+                    return None;
+                }
                 for _ in 0..(n * 2) {
                     let _ = self.read_stream_dimen();
                 }
@@ -9184,8 +9801,7 @@ impl<'a> TexVm<'a> {
                 for cand in &candidates {
                     if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(cand) {
                         let fid = self.register_input_file(cand);
-                        self.input_stack
-                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                        self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                         loaded = true;
                         break;
                     }
@@ -9424,8 +10040,7 @@ impl<'a> TexVm<'a> {
                     });
                 if let Some((fname, bytes)) = found {
                     let fid = self.register_input_file(&fname);
-                    self.input_stack
-                        .push(InputFrame::from_source(fid, bytes, 0, 1));
+                    self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                 } else {
                     self.report(
                         Severity::Error,
@@ -9725,14 +10340,11 @@ impl<'a> TexVm<'a> {
                 ch,
                 cat: CatCode::Active,
             } => {
+                // An active character is a control sequence: an undefined one makes the
+                // target undefined too.
                 let aid = self.interner.intern_active(ch);
                 let b = self.eqtb.cs(aid);
-                if matches!(b, CsBinding::Undefined) {
-                    self.eqtb
-                        .set_cs(target_id, CsBinding::LetChar(ch, CatCode::Active), global);
-                } else {
-                    self.eqtb.set_cs(target_id, b, global);
-                }
+                self.eqtb.set_cs(target_id, b, global);
             }
             TokenKind::Char { ch, cat } => {
                 self.eqtb
@@ -9809,40 +10421,6 @@ impl<'a> TexVm<'a> {
         }
         self.in_hmode_hint = saved_hmode;
         out.trim().to_string()
-    }
-
-    fn read_constructed_box(&mut self) -> Option<Arc<BoxRegData>> {
-        while let Some(tok) = self.next_expanded_token() {
-            match tok.kind {
-                TokenKind::Char {
-                    cat: CatCode::Space,
-                    ..
-                } => continue,
-                TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
-                    CsBinding::Primitive(p) => match PrimId::from_u16(p) {
-                        Some(PrimId::Hbox) => return self.parse_explicit_box(false).map(Arc::new),
-                        Some(PrimId::Vbox | PrimId::Vtop | PrimId::Vcenter) => {
-                            return self.parse_explicit_box(true).map(Arc::new);
-                        }
-                        Some(PrimId::BoxUse) => {
-                            let idx = self.read_integer().clamp(0, 4095) as usize;
-                            let b = self.eqtb.box_reg(idx).cloned();
-                            self.eqtb.set_box_reg(idx, None, false);
-                            return b;
-                        }
-                        Some(PrimId::CopyBox) => {
-                            let idx = self.read_integer().clamp(0, 4095) as usize;
-                            return self.eqtb.box_reg(idx).cloned();
-                        }
-                        Some(PrimId::LastBox) => return None,
-                        _ => return None,
-                    },
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        }
-        None
     }
 
     fn tokens_to_write_string(&self, tokens: &[Token]) -> String {
@@ -9970,47 +10548,6 @@ impl<'a> TexVm<'a> {
             out.push(tok);
         }
         out
-    }
-
-    fn parse_explicit_box(&mut self, is_vbox: bool) -> Option<BoxRegData> {
-        let mut target_w: Option<Scaled> = None;
-        if self.try_consume_keyword("to") {
-            target_w = Some(self.read_stream_dimen());
-        } else if self.try_consume_keyword("spread") {
-            let _ = self.read_stream_dimen();
-        }
-
-        let raw_tokens = self.read_general_box_group();
-        let expanded = self.expand_token_vec(raw_tokens);
-        let plain_text = self.tokens_to_plain_text(&expanded);
-
-        // Estimate natural metrics from current font `.tfm`
-        let fk = self.eqtb.font();
-        let mut nat_w = Scaled::ZERO;
-        let mut max_h = Scaled::ZERO;
-        let mut max_d = Scaled::ZERO;
-        for ch in plain_text.chars() {
-            if (ch as u32) <= 127 {
-                let gm = self.fonts.glyph(fk, ch as u8);
-                nat_w += gm.width;
-                max_h = max_h.max(gm.height);
-                max_d = max_d.max(gm.depth);
-            }
-        }
-        if plain_text.is_empty() && !expanded.is_empty() {
-            // E.g. `\setbox\strutbox=\hbox{\vrule height8.5pt depth3.5pt width0pt}`
-            max_h = Scaled::from_pt_f64(8.5);
-            max_d = Scaled::from_pt_f64(3.5);
-        }
-
-        Some(BoxRegData {
-            is_vbox,
-            width: target_w.unwrap_or(nat_w),
-            height: max_h,
-            depth: max_d,
-            tokens: expanded,
-            plain_text,
-        })
     }
 
     /// Parses Plain TeX `\halign{<preamble>\cr <rows>\cr}` into `ColAlign`s and `TableRow`s!
@@ -10925,7 +11462,7 @@ impl<'a> TexVm<'a> {
 
     fn eval_tex_snippet_to_cell(&mut self, snippet: &str) -> TableCell {
         let saved_stack = core::mem::take(&mut self.input_stack);
-        self.input_stack.push(InputFrame::from_snippet(
+        self.push_frame(InputFrame::from_snippet(
             Arc::from(snippet.as_bytes()),
             1,
         ));
@@ -11556,7 +12093,7 @@ impl<'a> TexVm<'a> {
 
     fn push_scantokens_str(&mut self, snippet: &str, span: SourceSpan) {
         if !snippet.is_empty() {
-            self.input_stack.push(InputFrame::from_snippet(
+            self.push_frame(InputFrame::from_snippet(
                 Arc::from(snippet.as_bytes()),
                 span.line.max(1),
             ));

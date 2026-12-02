@@ -42,3 +42,19 @@
 \begingroup\lccode`\~=`\!\lowercase{\endgroup\def~}{BANG}\catcode`\!=13 \edef\r{!}\S\r
 === group_bgroup
 \count1=1 \bgroup\count1=2 \egroup\edef\r{\the\count1,}\S\r \begingroup\count1=3 \endgroup\edef\r{\the\count1,}\S\r
+=== futurelet_afterassignment
+\def\r{}\def\a{\edef\r{\r A}}\def\b{\edef\r{\r B}}\afterassignment\a\futurelet\x\b c\S\r \futurelet  \y\relax\S\y
+=== let_undefined_active
+\catcode`\!=13 \let\a=! \S\a {\catcode`\==13 \gdef={EQ}\global\let\a=b}\S\a
+=== group_global_then_local
+\count1=1 {\global\count1=2 \count1=3 }\edef\r{\the\count1,}\S\r \def\a{o}{\gdef\a{g}\def\a{l}}\S\a
+=== group_globaldefs_local_level
+\count1=1 {\count1=2 \globaldefs=1 \count1=3 \globaldefs=0 }\edef\r{\the\count1,}\S\r
+=== group_save_same_value
+\count1=1 {\count1=1 \global\count1=5 }\edef\r{\the\count1,}\S\r {\count1=5 }\edef\r{\r\the\count1,}\S\r
+=== group_toks_box_global
+\toks0={a}{\toks0={b}\global\toks0={c}}\edef\r{\the\toks0 }\S\r \setbox1\hbox{x}{\setbox1\hbox{}\global\setbox1\hbox{yy}}\dimendef\dd=0 \dd=\wd1 \count1=\dd \edef\r{\the\count1,}\S\r
+=== group_catcode_lccode_global
+{\catcode`\!=11 \global\catcode`\!=13 \lccode`\!=`\a \global\lccode`\?=`\b }\edef\r{\the\catcode`\!,\the\lccode`\!,\the\lccode`\?,}\S\r
+=== aftergroup_nested
+\def\r{}\def\x{\edef\r{\r X}}\def\y{\edef\r{\r Y}}{{\aftergroup\x}\aftergroup\y\edef\r{\r I}}\S\r

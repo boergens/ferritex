@@ -76,6 +76,43 @@ pub struct FormatSnapshot {
 }
 
 impl FormatSnapshot {
+    /// Keep only the macro definitions some control sequence is bound to, renumbered in
+    /// their original order. The arena is append-only while TeX runs (checkpoints and `\let`
+    /// copies share ids), so a format boot that redefines scratch macros millions of times
+    /// (expl3) would otherwise dump every definition ever made. Call at group level 0.
+    pub fn compact_macros(&mut self) {
+        use crate::eqtb::{CsBinding, MacroId};
+        let defs = self.macros.defs_slice();
+        let n_cs = self.interner.names_slice().len();
+        let mut remap: Vec<u32> = vec![u32::MAX; defs.len()];
+        let mut live: Vec<u32> = Vec::new();
+        for i in 0..n_cs {
+            if let CsBinding::Macro(m) = self.eqtb.cs(CsId(i as u32)) {
+                let slot = &mut remap[m.0 as usize];
+                if *slot == u32::MAX {
+                    *slot = 0;
+                    live.push(m.0);
+                }
+            }
+        }
+        if live.len() == defs.len() {
+            return;
+        }
+        live.sort_unstable();
+        let mut arena = MacroArena::new();
+        for &old in &live {
+            remap[old as usize] = arena.push_shared(Arc::clone(&defs[old as usize])).0;
+        }
+        for i in 0..n_cs {
+            let id = CsId(i as u32);
+            if let CsBinding::Macro(m) = self.eqtb.cs(id) {
+                self.eqtb.set_cs(id, CsBinding::Macro(MacroId(remap[m.0 as usize])), true);
+            }
+        }
+        arena.mark_format_boundary();
+        self.macros = arena;
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(65536);
         out.extend_from_slice(FORMAT_MAGIC);
@@ -358,12 +395,12 @@ impl FormatSnapshot {
     /// only rejects id 0; the engine should call this with its largest `PrimId` after loading.
     /// An unknown id does not panic (`PrimId::from_u16` is range-checked) but silently drops
     /// the control sequence's meaning.
-    pub fn validate_primitive_ids(&self, max_id: u16) -> Result<(), String> {
+    pub fn validate_primitive_ids(&self, known: impl Fn(u16) -> bool) -> Result<(), String> {
         for i in 0..self.interner.len() {
             if let CsBinding::Primitive(p) = self.eqtb.cs(CsId(i as u32)) {
-                if p == 0 || p > max_id {
+                if p == 0 || !known(p) {
                     return Err(format!(
-                        "control sequence {:?} is bound to unknown primitive {p} (largest is {max_id})",
+                        "control sequence {:?} is bound to unknown primitive {p}",
                         self.interner.resolve(CsId(i as u32))
                     ));
                 }
@@ -416,7 +453,8 @@ impl FormatSnapshot {
                 body,
             }));
         }
-        let macros = MacroArena::from_defs(defs);
+        let mut macros = MacroArena::from_defs(defs);
+        macros.mark_format_boundary();
 
         let raw = r.u32_le()?;
         // name length + style + size + skewchar
@@ -514,6 +552,7 @@ impl FormatSnapshot {
                     depth,
                     tokens,
                     plain_text,
+                    material: None,
                 })),
             );
         }
@@ -833,6 +872,7 @@ mod tests {
                 depth: Scaled::ZERO,
                 tokens: vec![tok(TokenKind::ControlSeq(foo))],
                 plain_text: "box".into(),
+                material: None,
             })),
             true,
         );
@@ -993,8 +1033,8 @@ mod tests {
         let mut s = tiny_snapshot();
         s.eqtb.set_cs(foo, CsBinding::Primitive(713), true);
         let s = FormatSnapshot::from_bytes(&s.to_bytes()).expect("core cannot judge 713");
-        assert!(s.validate_primitive_ids(713).is_ok());
-        let e = s.validate_primitive_ids(700).unwrap_err();
+        assert!(s.validate_primitive_ids(|p| p <= 713).is_ok());
+        let e = s.validate_primitive_ids(|p| p <= 700).unwrap_err();
         assert!(e.contains("unknown primitive 713"), "{e}");
         let e = with_tiny(|s| s.eqtb.set_cs(foo, CsBinding::FontDef(500), true));
         assert!(e.contains("FontDef(500)"), "{e}");
@@ -1086,3 +1126,4 @@ mod tests {
         assert!(accepted > 0 && accepted < 2_000, "accepted {accepted}");
     }
 }
+

@@ -1,15 +1,3 @@
 # TeX-core cases that do not match pdfTeX yet (see tests/texcore.rs). Remove a line when its case is fixed.
-box_exec_order
-box_group_local
-box_ht_vbox
-box_wd_font
-box_wd_kern
-box_wd_kernlig
-box_wd_text
-group_gdef_after_local
-group_global_after_local
-group_global_let
-group_nested_global
-lccode_tables
 param_char_other
 write_deferred

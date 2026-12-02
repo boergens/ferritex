@@ -16,8 +16,9 @@ pub use bytes::{ByteReader, ReadError};
 pub use checkpoint::{Checkpoint, CheckpointTimeline};
 pub use cow_table::CowPageTable;
 pub use eqtb::{
-    BoxRegData, CatCode, CodeTable, CountReg, CsBinding, DimenReg, Eqtb, FontKey, FontStyle,
-    MacroArena, MacroDef, MacroId, MicrotypeTable, MuskipReg, SkipReg, Token, TokenKind, ToksReg,
+    BoxMaterial, BoxRegData, CatCode, CodeTable, CountReg, CsBinding, DimenReg, Eqtb, FontKey,
+    FontStyle, MacroArena, MacroDef, MacroId, MicrotypeTable, MuskipReg, SkipReg, Token, TokenKind,
+    ToksReg,
 };
 pub use format::{FontSlotDescriptor, FormatSnapshot};
 pub use graphics::{

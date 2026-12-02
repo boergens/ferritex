@@ -123,6 +123,8 @@ pub struct MacroDef {
 #[derive(Clone, Debug, Default)]
 pub struct MacroArena {
     defs: Vec<Arc<MacroDef>>,
+    /// Definitions `0..format_len` came from the loaded format (the arena only grows after).
+    format_len: u32,
 }
 
 impl MacroArena {
@@ -131,7 +133,18 @@ impl MacroArena {
     }
 
     pub fn from_defs(defs: Vec<Arc<MacroDef>>) -> Self {
-        Self { defs }
+        Self { defs, format_len: 0 }
+    }
+
+    /// Record that every definition so far belongs to the format.
+    pub fn mark_format_boundary(&mut self) {
+        self.format_len = self.defs.len() as u32;
+    }
+
+    /// Whether `id` was defined by the format (not by the document).
+    #[inline]
+    pub fn is_from_format(&self, id: MacroId) -> bool {
+        id.0 < self.format_len
     }
 
     pub fn defs_slice(&self) -> &[Arc<MacroDef>] {
@@ -141,6 +154,13 @@ impl MacroArena {
     pub fn alloc(&mut self, def: MacroDef) -> MacroId {
         let id = MacroId(self.defs.len() as u32);
         self.defs.push(Arc::new(def));
+        id
+    }
+
+    /// Append an already shared definition (format compaction).
+    pub fn push_shared(&mut self, def: Arc<MacroDef>) -> MacroId {
+        let id = MacroId(self.defs.len() as u32);
+        self.defs.push(def);
         id
     }
 
@@ -248,6 +268,37 @@ pub struct BoxRegData {
     pub depth: Scaled,
     pub tokens: Vec<Token>,
     pub plain_text: String,
+    /// The typeset contents, when the box was built by the layout engine.
+    pub material: Option<BoxMaterial>,
+}
+
+/// Typeset contents of a box register. The layout crate builds and reads the list; the core
+/// only stores it. Equality and hashing go by `fingerprint`, a hash of the contents, so that
+/// `Eqtb::state_hash` stays deterministic.
+#[derive(Clone)]
+pub struct BoxMaterial {
+    pub fingerprint: u128,
+    pub list: Arc<dyn core::any::Any + Send + Sync>,
+}
+
+impl PartialEq for BoxMaterial {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for BoxMaterial {}
+
+impl Hash for BoxMaterial {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint.hash(state);
+    }
+}
+
+impl core::fmt::Debug for BoxMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "BoxMaterial({:032x})", self.fingerprint)
+    }
 }
 
 /// Character code table selector (`256` entries per table in `Eqtb::char_codes`).
@@ -551,28 +602,153 @@ pub enum CsBinding {
     FontDef(u16),
 }
 
+/// Group nesting level at which an eqtb entry got its current value (tex.web §221 `eq_level`,
+/// §253 `xeq_level`). `0` is TeX's `level_one`, the outermost level; TeX's `level_zero` (never
+/// defined) needs no separate value because restoring always stores the saved value back.
+type Level = u8;
+
+/// Page size of the per-entry level tables (one byte per entry).
+const LEVEL_PAGE: usize = 256;
+
+type LevelTable = CowPageTable<Level, LEVEL_PAGE>;
+
+/// Deepest group nesting (tex.web §274 `new_save_level`: TeX Live's `max_quarterword` is 255
+/// and `cur_level` starts at `level_one` = 1, so at most 254 groups can be open at once).
+pub const MAX_GROUP_LEVEL: u32 = 254;
+
+/// TeX Live's default `save_size` (texmf.cnf), in save-stack entries.
+pub const DEFAULT_SAVE_SIZE: usize = 200_000;
+
+/// One entry of the save stack (tex.web §268). A restore entry holds the old value and the
+/// level it had been defined at (`restore_old_value`, §268/§276).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SaveEntry {
     GroupBoundary(u32),
     AfterGroupToken(Token),
-    Cs(CsId, CsBinding),
-    Cat(u32, CatCode),
-    Code(usize, i32),
-    MicrotypeCode(usize, i32),
-    Count(usize, i32),
-    Dimen(usize, Scaled),
-    Skip(usize, GlueSpec),
-    Muskip(usize, GlueSpec),
-    Toks(usize, Option<Arc<Vec<Token>>>),
-    BoxReg(usize, Option<Arc<BoxRegData>>),
-    MathFam(usize, u16),
-    Font(FontKey),
-    Color(u32),
+    Cs(CsId, CsBinding, Level),
+    Cat(u32, CatCode, Level),
+    Code(usize, i32, Level),
+    MicrotypeCode(usize, i32, Level),
+    Count(usize, i32, Level),
+    Dimen(usize, Scaled, Level),
+    Skip(usize, GlueSpec, Level),
+    Muskip(usize, GlueSpec, Level),
+    Toks(usize, Option<Arc<Vec<Token>>>, Level),
+    BoxReg(usize, Option<Arc<BoxRegData>>, Level),
+    MathFam(usize, u16, Level),
+    Font(FontKey, Level),
+    Color(u32, Level),
 }
 
 impl Default for SaveEntry {
     fn default() -> Self {
         Self::GroupBoundary(0)
+    }
+}
+
+/// tex.web §277 `eq_define` / §278 `eq_word_define` (with e-TeX's "reassigning" shortcut) and
+/// §279 `geq_define` / `geq_word_define` for one slot of a value table with its level table.
+/// Returns the old value and level when they must be pushed on the save stack (§276 `eq_save`).
+#[inline]
+fn define_slot<T: Clone + Hash + PartialEq, const P: usize>(
+    values: &mut CowPageTable<T, P>,
+    levels: &mut LevelTable,
+    idx: usize,
+    val: T,
+    global: bool,
+    cur_level: Level,
+) -> Option<(T, Level)> {
+    if global {
+        // §279: no save; the new value lives at `level_one`, so `unsave` will retain it.
+        values.set(idx, val);
+        levels.set(idx, 0);
+        return None;
+    }
+    // e-TeX §277/§278: an identical local value changes nothing, not even the level.
+    if *values.get(idx) == val {
+        return None;
+    }
+    let old_level = *levels.get(idx);
+    let saved = if old_level == cur_level {
+        // Already saved (or outermost level): TeX just overwrites (§277 `eq_destroy`).
+        None
+    } else {
+        levels.set(idx, cur_level);
+        Some((values.get(idx).clone(), old_level))
+    };
+    values.set(idx, val);
+    saved
+}
+
+/// tex.web §283: store a saved value back, unless the slot holds a global value (level one),
+/// in which case the saved value is discarded ("retaining").
+#[inline]
+fn restore_slot<T: Clone + Hash + PartialEq, const P: usize>(
+    values: &mut CowPageTable<T, P>,
+    levels: &mut LevelTable,
+    idx: usize,
+    old: T,
+    old_level: Level,
+) {
+    if *levels.get(idx) != 0 {
+        values.set(idx, old);
+        levels.set(idx, old_level);
+    }
+}
+
+/// Per-entry definition levels of every value table in `Eqtb` (tex.web §221/§253). Kept apart
+/// from the values so the value tables (and the format code that reads them) are unchanged.
+#[derive(Clone, Debug)]
+struct EqLevels {
+    cs: LevelTable,
+    cat: LevelTable,
+    code: LevelTable,
+    microtype: LevelTable,
+    count: LevelTable,
+    dimen: LevelTable,
+    skip: LevelTable,
+    muskip: LevelTable,
+    toks: LevelTable,
+    boxes: LevelTable,
+    math_fam: LevelTable,
+    font: Level,
+    color: Level,
+}
+
+impl EqLevels {
+    fn new() -> Self {
+        let t = |n: usize| LevelTable::new(0, n);
+        Self {
+            cs: t(1024),
+            cat: t(256),
+            code: t(1280),
+            microtype: t(768),
+            count: t(CountReg::TOTAL_SLOTS),
+            dimen: t(DimenReg::TOTAL_SLOTS),
+            skip: t(SkipReg::TOTAL_SLOTS),
+            muskip: t(MuskipReg::TOTAL_SLOTS),
+            toks: t(ToksReg::TOTAL_SLOTS),
+            boxes: t(4096),
+            math_fam: t(64),
+            font: 0,
+            color: 0,
+        }
+    }
+
+    fn tables(&self) -> [&LevelTable; 11] {
+        [
+            &self.cs,
+            &self.cat,
+            &self.code,
+            &self.microtype,
+            &self.count,
+            &self.dimen,
+            &self.skip,
+            &self.muskip,
+            &self.toks,
+            &self.boxes,
+            &self.math_fam,
+        ]
     }
 }
 
@@ -590,8 +766,12 @@ pub struct Eqtb {
     pub(crate) toks: CowPageTable<Option<Arc<Vec<Token>>>, 64>,
     pub(crate) boxes: CowPageTable<Option<Arc<BoxRegData>>, 64>,
     pub(crate) math_fams: CowPageTable<u16, 64>,
+    levels: EqLevels,
     save_stack: CowPageTable<SaveEntry, 64>,
     save_len: usize,
+    /// Capacity of the save stack (TeX's `save_size`); exceeding it sets `save_overflow`.
+    pub save_size: usize,
+    save_overflow: bool,
     group_level: u32,
     current_font: FontKey,
     current_color_rgba: u32,
@@ -755,8 +935,11 @@ impl Eqtb {
             toks: CowPageTable::new(None, ToksReg::TOTAL_SLOTS),
             boxes: CowPageTable::new(None, 4096),
             math_fams: CowPageTable::new(0u16, 64),
+            levels: EqLevels::new(),
             save_stack: CowPageTable::new(SaveEntry::GroupBoundary(0), 128),
             save_len: 0,
+            save_size: DEFAULT_SAVE_SIZE,
+            save_overflow: false,
             group_level: 0,
             current_font: FontKey::default(),
             current_color_rgba: 0x0000_00ff,
@@ -765,8 +948,30 @@ impl Eqtb {
 
     #[inline]
     fn push_save(&mut self, entry: SaveEntry) {
+        // tex.web §273 `check_full_save_stack`: the VM polls `save_overflowed` and stops the
+        // run with "TeX capacity exceeded, sorry [save size=...]".
+        if self.save_len >= self.save_size {
+            self.save_overflow = true;
+        }
         self.save_stack.set(self.save_len, entry);
         self.save_len += 1;
+    }
+
+    /// True once the save stack has grown past `save_size` (TeX's "save size" overflow).
+    #[inline]
+    pub fn save_overflowed(&self) -> bool {
+        self.save_overflow
+    }
+
+    /// Number of entries on the save stack (TeX's `save_ptr`).
+    #[inline]
+    pub fn save_stack_len(&self) -> usize {
+        self.save_len
+    }
+
+    #[inline]
+    fn cur_level(&self) -> Level {
+        self.group_level as Level
     }
 
     #[inline]
@@ -781,23 +986,33 @@ impl Eqtb {
         }
     }
 
-    pub fn begin_group(&mut self) {
+    /// tex.web §274 `new_save_level`. Returns `false` (and opens nothing) when `MAX_GROUP_LEVEL`
+    /// groups are already open; the caller reports "TeX capacity exceeded, sorry [grouping
+    /// levels=255]".
+    pub fn begin_group(&mut self) -> bool {
+        if self.group_level >= MAX_GROUP_LEVEL {
+            return false;
+        }
         self.push_save(SaveEntry::GroupBoundary(self.group_level));
         self.group_level += 1;
+        true
     }
 
+    /// tex.web §280 `save_for_after`.
     pub fn push_aftergroup(&mut self, tok: Token) {
         if self.group_level > 0 {
             self.push_save(SaveEntry::AfterGroupToken(tok));
         }
     }
 
-    /// Ends current lexical group, restoring scoped mutations and returning any `\aftergroup` tokens.
+    /// Ends current lexical group, restoring scoped mutations and returning any `\aftergroup`
+    /// tokens (tex.web §281 `unsave`, §282 "Clear off top level from save_stack").
     pub fn end_group_with_aftergroup(&mut self) -> (bool, Vec<Token>) {
         if self.group_level == 0 {
             return (false, Vec::new());
         }
         let mut after_tokens = Vec::new();
+        let lv = &mut self.levels;
         while self.save_len > 0 {
             self.save_len -= 1;
             let entry = self.save_stack.get(self.save_len).clone();
@@ -808,19 +1023,51 @@ impl Eqtb {
                     return (true, after_tokens);
                 }
                 SaveEntry::AfterGroupToken(tok) => after_tokens.push(tok),
-                SaveEntry::Cs(id, prev) => self.cs_bindings.set(id.0 as usize, prev),
-                SaveEntry::Cat(cp, prev) => self.catcodes.set(cp as usize, prev),
-                SaveEntry::Code(idx, prev) => self.char_codes.set(idx, prev),
-                SaveEntry::MicrotypeCode(idx, prev) => self.microtype_codes.set(idx, prev),
-                SaveEntry::Count(idx, prev) => self.counts.set(idx, prev),
-                SaveEntry::Dimen(idx, prev) => self.dimens.set(idx, prev),
-                SaveEntry::Skip(idx, prev) => self.skips.set(idx, prev),
-                SaveEntry::Muskip(idx, prev) => self.muskips.set(idx, prev),
-                SaveEntry::Toks(idx, prev) => self.toks.set(idx, prev),
-                SaveEntry::BoxReg(idx, prev) => self.boxes.set(idx, prev),
-                SaveEntry::MathFam(idx, prev) => self.math_fams.set(idx, prev),
-                SaveEntry::Font(prev) => self.current_font = prev,
-                SaveEntry::Color(prev) => self.current_color_rgba = prev,
+                SaveEntry::Cs(id, old, l) => {
+                    restore_slot(&mut self.cs_bindings, &mut lv.cs, id.0 as usize, old, l)
+                }
+                SaveEntry::Cat(cp, old, l) => {
+                    restore_slot(&mut self.catcodes, &mut lv.cat, cp as usize, old, l)
+                }
+                SaveEntry::Code(idx, old, l) => {
+                    restore_slot(&mut self.char_codes, &mut lv.code, idx, old, l)
+                }
+                SaveEntry::MicrotypeCode(idx, old, l) => {
+                    restore_slot(&mut self.microtype_codes, &mut lv.microtype, idx, old, l)
+                }
+                SaveEntry::Count(idx, old, l) => {
+                    restore_slot(&mut self.counts, &mut lv.count, idx, old, l)
+                }
+                SaveEntry::Dimen(idx, old, l) => {
+                    restore_slot(&mut self.dimens, &mut lv.dimen, idx, old, l)
+                }
+                SaveEntry::Skip(idx, old, l) => {
+                    restore_slot(&mut self.skips, &mut lv.skip, idx, old, l)
+                }
+                SaveEntry::Muskip(idx, old, l) => {
+                    restore_slot(&mut self.muskips, &mut lv.muskip, idx, old, l)
+                }
+                SaveEntry::Toks(idx, old, l) => {
+                    restore_slot(&mut self.toks, &mut lv.toks, idx, old, l)
+                }
+                SaveEntry::BoxReg(idx, old, l) => {
+                    restore_slot(&mut self.boxes, &mut lv.boxes, idx, old, l)
+                }
+                SaveEntry::MathFam(idx, old, l) => {
+                    restore_slot(&mut self.math_fams, &mut lv.math_fam, idx, old, l)
+                }
+                SaveEntry::Font(old, l) => {
+                    if lv.font != 0 {
+                        self.current_font = old;
+                        lv.font = l;
+                    }
+                }
+                SaveEntry::Color(old, l) => {
+                    if lv.color != 0 {
+                        self.current_color_rgba = old;
+                        lv.color = l;
+                    }
+                }
             }
         }
         self.group_level = 0;
@@ -844,14 +1091,13 @@ impl Eqtb {
 
     pub fn set_cs(&mut self, id: CsId, binding: CsBinding, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.cs(id);
-        if prev == binding {
-            return;
+        let lvl = self.cur_level();
+        let idx = id.0 as usize;
+        if let Some((old, l)) =
+            define_slot(&mut self.cs_bindings, &mut self.levels.cs, idx, binding, g, lvl)
+        {
+            self.push_save(SaveEntry::Cs(id, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Cs(id, prev));
-        }
-        self.cs_bindings.set(id.0 as usize, binding);
     }
 
     #[inline]
@@ -868,15 +1114,13 @@ impl Eqtb {
 
     pub fn set_catcode(&mut self, ch: char, cat: CatCode, global: bool) {
         let g = self.effective_global(global);
+        let lvl = self.cur_level();
         let cp = (ch as u32).min(255);
-        let prev = *self.catcodes.get(cp as usize);
-        if prev == cat {
-            return;
+        if let Some((old, l)) =
+            define_slot(&mut self.catcodes, &mut self.levels.cat, cp as usize, cat, g, lvl)
+        {
+            self.push_save(SaveEntry::Cat(cp, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Cat(cp, prev));
-        }
-        self.catcodes.set(cp as usize, cat);
     }
 
     #[inline]
@@ -886,15 +1130,13 @@ impl Eqtb {
 
     pub fn set_code(&mut self, table: CodeTable, ch_code: usize, val: i32, global: bool) {
         let g = self.effective_global(global);
+        let lvl = self.cur_level();
         let idx = table as usize + (ch_code & 0xff);
-        let prev = *self.char_codes.get(idx);
-        if prev == val {
-            return;
+        if let Some((old, l)) =
+            define_slot(&mut self.char_codes, &mut self.levels.code, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Code(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Code(idx, prev));
-        }
-        self.char_codes.set(idx, val);
     }
 
     #[inline]
@@ -929,15 +1171,13 @@ impl Eqtb {
         global: bool,
     ) {
         let g = self.effective_global(global);
+        let lvl = self.cur_level();
         let idx = table as usize + (ch_code & 0xff);
-        let prev = *self.microtype_codes.get(idx);
-        if prev == val {
-            return;
+        if let Some((old, l)) =
+            define_slot(&mut self.microtype_codes, &mut self.levels.microtype, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::MicrotypeCode(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::MicrotypeCode(idx, prev));
-        }
-        self.microtype_codes.set(idx, val);
     }
 
     #[inline]
@@ -1035,14 +1275,11 @@ impl Eqtb {
 
     pub fn set_count(&mut self, idx: usize, val: i32, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.count(idx);
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = define_slot(&mut self.counts, &mut self.levels.count, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Count(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Count(idx, prev));
-        }
-        self.counts.set(idx, val);
     }
 
     #[inline]
@@ -1052,14 +1289,11 @@ impl Eqtb {
 
     pub fn set_dimen(&mut self, idx: usize, val: Scaled, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.dimen(idx);
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = define_slot(&mut self.dimens, &mut self.levels.dimen, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Dimen(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Dimen(idx, prev));
-        }
-        self.dimens.set(idx, val);
     }
 
     #[inline]
@@ -1069,14 +1303,11 @@ impl Eqtb {
 
     pub fn set_skip(&mut self, idx: usize, val: GlueSpec, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.skip(idx);
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = define_slot(&mut self.skips, &mut self.levels.skip, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Skip(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Skip(idx, prev));
-        }
-        self.skips.set(idx, val);
     }
 
     #[inline]
@@ -1086,14 +1317,12 @@ impl Eqtb {
 
     pub fn set_muskip(&mut self, idx: usize, val: GlueSpec, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.muskip(idx);
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) =
+            define_slot(&mut self.muskips, &mut self.levels.muskip, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Muskip(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Muskip(idx, prev));
-        }
-        self.muskips.set(idx, val);
     }
 
     #[inline]
@@ -1103,14 +1332,11 @@ impl Eqtb {
 
     pub fn set_toks(&mut self, idx: usize, val: Option<Arc<Vec<Token>>>, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.toks.get(idx).clone();
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = define_slot(&mut self.toks, &mut self.levels.toks, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::Toks(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Toks(idx, prev));
-        }
-        self.toks.set(idx, val);
     }
 
     #[inline]
@@ -1120,13 +1346,18 @@ impl Eqtb {
 
     pub fn set_box_reg(&mut self, idx: usize, val: Option<Arc<BoxRegData>>, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.boxes.get(idx).clone();
-        if prev == val {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = define_slot(&mut self.boxes, &mut self.levels.boxes, idx, val, g, lvl)
+        {
+            self.push_save(SaveEntry::BoxReg(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::BoxReg(idx, prev));
-        }
+    }
+
+    /// Change a box register in place, without an assignment: TeX voids a register used by
+    /// `\box`/`\unhbox` (tex.web §1079, §1110) and changes `\wd`/`\ht`/`\dp` in the box node
+    /// itself (§1247). Neither goes through the save stack, so neither is undone by the end of
+    /// a group the register was not saved in.
+    pub fn replace_box_reg_in_place(&mut self, idx: usize, val: Option<Arc<BoxRegData>>) {
         self.boxes.set(idx, val);
     }
 
@@ -1137,15 +1368,13 @@ impl Eqtb {
 
     pub fn set_math_fam_font(&mut self, script_tier: usize, fam: usize, font_id: u16, global: bool) {
         let g = self.effective_global(global);
+        let lvl = self.cur_level();
         let idx = (script_tier.min(2) * 16) + (fam & 15);
-        let prev = *self.math_fams.get(idx);
-        if prev == font_id {
-            return;
+        if let Some((old, l)) =
+            define_slot(&mut self.math_fams, &mut self.levels.math_fam, idx, font_id, g, lvl)
+        {
+            self.push_save(SaveEntry::MathFam(idx, old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::MathFam(idx, prev));
-        }
-        self.math_fams.set(idx, font_id);
     }
 
     #[inline]
@@ -1153,16 +1382,42 @@ impl Eqtb {
         self.current_font
     }
 
+    /// Scalar version of `define_slot` for single-entry state (current font, color).
+    #[inline]
+    fn define_scalar<T: PartialEq + Copy>(
+        slot: &mut T,
+        level: &mut Level,
+        val: T,
+        global: bool,
+        cur_level: Level,
+    ) -> Option<(T, Level)> {
+        if global {
+            *slot = val;
+            *level = 0;
+            return None;
+        }
+        if *slot == val {
+            return None;
+        }
+        let saved = if *level == cur_level {
+            None
+        } else {
+            let old = (*slot, *level);
+            *level = cur_level;
+            Some(old)
+        };
+        *slot = val;
+        saved
+    }
+
     pub fn set_font(&mut self, font: FontKey, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.current_font;
-        if prev == font {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) =
+            Self::define_scalar(&mut self.current_font, &mut self.levels.font, font, g, lvl)
+        {
+            self.push_save(SaveEntry::Font(old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Font(prev));
-        }
-        self.current_font = font;
     }
 
     #[inline]
@@ -1172,14 +1427,16 @@ impl Eqtb {
 
     pub fn set_color_rgba(&mut self, rgba: u32, global: bool) {
         let g = self.effective_global(global);
-        let prev = self.current_color_rgba;
-        if prev == rgba {
-            return;
+        let lvl = self.cur_level();
+        if let Some((old, l)) = Self::define_scalar(
+            &mut self.current_color_rgba,
+            &mut self.levels.color,
+            rgba,
+            g,
+            lvl,
+        ) {
+            self.push_save(SaveEntry::Color(old, l));
         }
-        if !g && self.group_level > 0 {
-            self.push_save(SaveEntry::Color(prev));
-        }
-        self.current_color_rgba = rgba;
     }
 
     /// Sub-microsecond 128-bit deterministic state fingerprint across all CoW tables
@@ -1196,6 +1453,19 @@ impl Eqtb {
         let tok_h = self.toks.table_hash();
         let box_h = self.boxes.table_hash();
         let fam_h = self.math_fams.table_hash();
+        // Levels decide what a later group end restores, so they are part of the state. At
+        // the outermost level every level is `level_one` (tex.web §270: no entry has a level
+        // above `cur_level`), so they need no hashing there.
+        let mut lvl_h = 0u64;
+        if self.group_level > 0 {
+            let mut h = DetHasher::with_seed(0x0a28_2f8e_c35d_4b19);
+            for t in self.levels.tables() {
+                h.write_u64(t.table_hash());
+            }
+            h.write_u8(self.levels.font);
+            h.write_u8(self.levels.color);
+            lvl_h = h.finish();
+        }
 
         let mut h1 = DetHasher::with_seed(0x243f_6a88_85a3_08d3);
         let mut h2 = DetHasher::with_seed(0x1319_8a2e_0370_7344);
@@ -1211,6 +1481,7 @@ impl Eqtb {
             h.write_u64(tok_h);
             h.write_u64(box_h);
             h.write_u64(fam_h);
+            h.write_u64(lvl_h);
             h.write_u32(self.group_level);
             h.write_usize(self.save_len);
             for i in 0..self.save_len {
@@ -1224,7 +1495,15 @@ impl Eqtb {
 
     /// Diagnostics helper: total CoW blocks shared with another `Eqtb` snapshot.
     pub fn shared_cow_blocks(&self, other: &Self) -> (usize, usize) {
-        let shared = self.cs_bindings.shared_blocks(&other.cs_bindings)
+        let level_tables = self.levels.tables();
+        let lvl_shared: usize = level_tables
+            .iter()
+            .zip(other.levels.tables())
+            .map(|(a, b)| a.shared_blocks(b))
+            .sum();
+        let lvl_total: usize = level_tables.iter().map(|t| t.block_count()).sum();
+        let shared = lvl_shared
+            + self.cs_bindings.shared_blocks(&other.cs_bindings)
             + self.catcodes.shared_blocks(&other.catcodes)
             + self.char_codes.shared_blocks(&other.char_codes)
             + self.microtype_codes.shared_blocks(&other.microtype_codes)
@@ -1235,7 +1514,8 @@ impl Eqtb {
             + self.toks.shared_blocks(&other.toks)
             + self.boxes.shared_blocks(&other.boxes)
             + self.math_fams.shared_blocks(&other.math_fams);
-        let total = self.cs_bindings.block_count()
+        let total = lvl_total
+            + self.cs_bindings.block_count()
             + self.catcodes.block_count()
             + self.char_codes.block_count()
             + self.microtype_codes.block_count()
@@ -1247,5 +1527,138 @@ impl Eqtb {
             + self.boxes.block_count()
             + self.math_fams.block_count();
         (shared, total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_assignment_survives_enclosing_group_end() {
+        // tex.web §283: `\count1=1 {\count1=2 \global\count1=3 }` leaves 3.
+        let mut eq = Eqtb::new();
+        eq.set_count(1, 1, false);
+        eq.begin_group();
+        eq.set_count(1, 2, false);
+        eq.set_count(1, 3, true);
+        eq.end_group();
+        assert_eq!(eq.count(1), 3);
+
+        // `\count1=1 {{\count1=2 {\global\count1=7 }} ... }`: 7 at every level.
+        eq.set_count(1, 1, false);
+        eq.begin_group();
+        eq.begin_group();
+        eq.set_count(1, 2, false);
+        eq.begin_group();
+        eq.set_count(1, 7, true);
+        eq.end_group();
+        eq.end_group();
+        assert_eq!(eq.count(1), 7);
+        eq.end_group();
+        assert_eq!(eq.count(1), 7);
+    }
+
+    #[test]
+    fn local_after_global_is_undone_and_global_value_stays() {
+        let mut eq = Eqtb::new();
+        let id = CsId(5);
+        let letter = |ch| CsBinding::LetChar(ch, CatCode::Letter);
+        eq.set_cs(id, letter('a'), false);
+        eq.begin_group();
+        eq.set_cs(id, letter('b'), false);
+        eq.set_cs(id, letter('c'), true);
+        eq.set_cs(id, letter('d'), false);
+        eq.end_group();
+        assert_eq!(eq.cs(id), letter('c'));
+    }
+
+    #[test]
+    fn repeated_local_assignments_save_once_per_level() {
+        let mut eq = Eqtb::new();
+        eq.begin_group();
+        let base = eq.save_stack_len();
+        for v in 0..1000 {
+            eq.set_count(1, v, false);
+            eq.set_dimen(2, Scaled::from_sp(v), false);
+            eq.set_font(FontKey::styled(FontStyle::Bold, Scaled::from_sp(v + 1)), false);
+        }
+        assert_eq!(eq.save_stack_len(), base + 3);
+        eq.end_group();
+        assert_eq!(eq.count(1), 0);
+        assert_eq!(eq.dimen(2), Scaled::ZERO);
+        assert_eq!(eq.font(), FontKey::default());
+        assert_eq!(eq.save_stack_len(), 0);
+    }
+
+    #[test]
+    fn globaldefs_and_aftergroup_order() {
+        let mut eq = Eqtb::new();
+        eq.set_count(1, 1, false);
+        eq.set_count(CountReg::GLOBAL_DEFS, 1, false);
+        eq.begin_group();
+        eq.set_count(1, 9, false);
+        eq.end_group();
+        assert_eq!(eq.count(1), 9);
+        eq.set_count(CountReg::GLOBAL_DEFS, -1, false);
+        eq.begin_group();
+        eq.set_count(1, 4, true);
+        eq.end_group();
+        assert_eq!(eq.count(1), 9);
+        eq.set_count(CountReg::GLOBAL_DEFS, 0, false);
+
+        let tok = |ch| {
+            Token::new(TokenKind::Char { ch, cat: CatCode::Letter }, SourceSpan::default())
+        };
+        eq.begin_group();
+        eq.push_aftergroup(tok('A'));
+        eq.push_aftergroup(tok('B'));
+        let (closed, after) = eq.end_group_with_aftergroup();
+        assert!(closed);
+        assert_eq!(after, vec![tok('A'), tok('B')]);
+    }
+
+    #[test]
+    fn group_nesting_is_limited_like_tex() {
+        let mut eq = Eqtb::new();
+        for _ in 0..MAX_GROUP_LEVEL {
+            assert!(eq.begin_group());
+        }
+        assert!(!eq.begin_group());
+        assert_eq!(eq.group_level(), MAX_GROUP_LEVEL);
+        eq.set_count(1, 5, false);
+        while eq.end_group() {}
+        assert_eq!(eq.count(1), 0);
+    }
+
+    #[test]
+    fn save_stack_overflow_is_flagged() {
+        let mut eq = Eqtb::new();
+        eq.save_size = 100;
+        eq.begin_group();
+        let tok = Token::new(TokenKind::ParamSlot(1), SourceSpan::default());
+        for _ in 0..99 {
+            eq.push_aftergroup(tok);
+        }
+        assert!(!eq.save_overflowed());
+        eq.push_aftergroup(tok);
+        assert!(eq.save_overflowed());
+    }
+
+    #[test]
+    fn levels_are_part_of_the_state_hash() {
+        // Same values, but one is local and one global: a later group end differs.
+        let mut a = Eqtb::new();
+        let mut b = Eqtb::new();
+        a.begin_group();
+        b.begin_group();
+        a.set_count(1, 5, false);
+        b.set_count(1, 5, false);
+        b.set_count(1, 5, true);
+        assert_ne!(a.state_hash(), b.state_hash());
+        a.end_group();
+        b.end_group();
+        assert_eq!(a.count(1), 0);
+        assert_eq!(b.count(1), 5);
     }
 }

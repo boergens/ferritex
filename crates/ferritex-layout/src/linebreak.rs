@@ -1015,8 +1015,10 @@ fn materialize_lines(
 
         let mut elements: Vec<LayoutElement> = Vec::new();
         let mut cursor_x = Scaled::ZERO;
-        let mut max_h = Scaled::from_pt_f64(7.0);
-        let mut max_d = Scaled::from_pt_f64(2.0);
+        // A line box is as high and deep as its contents (tex.web §653); interline glue
+        // (\baselineskip) does the spacing.
+        let mut max_h = Scaled::ZERO;
+        let mut max_d = Scaled::ZERO;
         let mut line_span: Option<SourceSpan> = None;
 
         let mut run_text = String::new();
