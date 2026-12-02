@@ -1132,6 +1132,9 @@ static TOKS_PARAMS: &[(&str, usize)] = &[
 /// the native layer takes over `\section` & co.: the math parser does not execute
 /// assignments such as `\futurelet` inside math. A user's redefinition expands as usual.
 /// Generated from the match arms of `parse_math_atom`; keep the two in step.
+/// Arena size below which macro collection never runs.
+const MACRO_GC_MIN: usize = 200_000;
+
 const NATIVE_MATH_NAMES: &[&str] = &[
     " ", "!", ",", ":", ";", ">", "Bigl", "Bigr",
     "Box", "Call", "Delta", "Gamma", "Im", "Lambda", "Leftarrow", "Leftrightarrow",
@@ -1793,6 +1796,9 @@ pub struct TexVm<'a> {
     pub base_font_pt: f64,
     /// Format macros the native math parser replaces (see `NATIVE_MATH_NAMES`), built lazily.
     native_math_ids: Option<std::collections::HashSet<CsId>>,
+    /// Arena size at which unreachable macro definitions are next collected; `usize::MAX`
+    /// when collection is off (document runs: checkpoints hold bindings into the arena).
+    macro_gc_at: usize,
     pub jobname: String,
     pub title_text: String,
     pub author_text: String,
@@ -1877,6 +1883,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            macro_gc_at: usize::MAX,
             jobname: String::from("texput"),
             title_text: String::new(),
             author_text: String::new(),
@@ -1966,6 +1973,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            macro_gc_at: usize::MAX,
             jobname: String::new(),
             title_text: String::new(),
             author_text: String::new(),
@@ -2067,6 +2075,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            macro_gc_at: usize::MAX,
             jobname: String::from("texput"),
             title_text: String::new(),
             author_text: String::new(),
@@ -2106,6 +2115,8 @@ impl<'a> TexVm<'a> {
         );
         vm.bind_internal_control_sequences();
         vm.register_all_primitives(true);
+        // INITEX: no checkpoints exist, so unreachable definitions can be collected.
+        vm.macro_gc_at = MACRO_GC_MIN;
         vm
     }
 
@@ -3099,6 +3110,23 @@ impl<'a> TexVm<'a> {
     }
 
     /// Single-step expansion (`\expandafter` semantics: expands `tok` at most ONE step).
+    /// Mark-and-sweep the macro arena when it has doubled since the last collection: keep
+    /// the definitions a control sequence is bound to (now or in a saved outer value) and
+    /// renumber. The arena is append-only otherwise, and expl3's boot redefines scratch
+    /// macros millions of times (2.8M definitions, 18k reachable, several GB).
+    #[inline]
+    fn maybe_collect_macros(&mut self) {
+        if self.macros.len() < self.macro_gc_at {
+            return;
+        }
+        let n_cs = self.interner.len();
+        let mut live = vec![false; self.macros.len()];
+        self.eqtb.for_each_macro_id(n_cs, |m| live[m.0 as usize] = true);
+        let map = self.macros.compact(&live);
+        self.eqtb.remap_macro_ids(n_cs, |m| ferritex_core::eqtb::MacroId(map[m.0 as usize]));
+        self.macro_gc_at = (self.macros.len() * 2).max(MACRO_GC_MIN);
+    }
+
     /// Whether `cs` is a native math name bound to a macro the format defined (not the
     /// document); see `NATIVE_MATH_NAMES`.
     fn is_native_math_kernel(&mut self, cs: CsId, mid: ferritex_core::eqtb::MacroId) -> bool {
@@ -5166,6 +5194,7 @@ impl<'a> TexVm<'a> {
             body,
         });
         self.eqtb.set_cs(name_id, CsBinding::Macro(mid), global);
+        self.maybe_collect_macros();
         self.flush_after_assignment();
     }
 
@@ -5533,6 +5562,7 @@ impl<'a> TexVm<'a> {
             body,
         });
         self.eqtb.set_cs(name_id, CsBinding::Macro(mid), global);
+        self.maybe_collect_macros();
         self.flush_after_assignment();
     }
 
@@ -7953,6 +7983,7 @@ impl<'a> TexVm<'a> {
                         body,
                     });
                     self.eqtb.set_cs(cs_target, CsBinding::Macro(mid), global);
+                    self.maybe_collect_macros();
                 }
                 self.flush_after_assignment();
                 None
@@ -9723,6 +9754,7 @@ impl<'a> TexVm<'a> {
                         body,
                     });
                     self.eqtb.set_cs(name_id, CsBinding::Macro(mid), true);
+                    self.maybe_collect_macros();
                 }
                 None
             }

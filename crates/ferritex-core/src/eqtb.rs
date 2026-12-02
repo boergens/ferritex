@@ -136,6 +136,27 @@ impl MacroArena {
         Self { defs, format_len: 0 }
     }
 
+    /// Keep only the definitions `live` marks (indexed by id), in their order, and return
+    /// the old-id -> new-id map (`u32::MAX` for dropped ones). The format boundary moves to
+    /// the number of kept format definitions.
+    pub fn compact(&mut self, live: &[bool]) -> Vec<u32> {
+        let mut map = vec![u32::MAX; self.defs.len()];
+        let mut kept = Vec::with_capacity(live.iter().filter(|&&b| b).count());
+        let mut kept_format = 0u32;
+        for (i, def) in self.defs.drain(..).enumerate() {
+            if live.get(i).copied().unwrap_or(false) {
+                map[i] = kept.len() as u32;
+                if (i as u32) < self.format_len {
+                    kept_format += 1;
+                }
+                kept.push(def);
+            }
+        }
+        self.defs = kept;
+        self.format_len = kept_format;
+        map
+    }
+
     /// Record that every definition so far belongs to the format.
     pub fn mark_format_boundary(&mut self) {
         self.format_len = self.defs.len() as u32;
@@ -965,6 +986,36 @@ impl Eqtb {
 
     /// Number of entries on the save stack (TeX's `save_ptr`).
     #[inline]
+    /// Calls `f` with every macro id a control sequence is bound to, now or in a saved
+    /// (outer-group) value; `n_cs` is the number of control sequence names.
+    pub fn for_each_macro_id(&self, n_cs: usize, mut f: impl FnMut(MacroId)) {
+        for i in 0..n_cs {
+            if let CsBinding::Macro(m) = *self.cs_bindings.get(i) {
+                f(m);
+            }
+        }
+        for i in 0..self.save_len {
+            if let SaveEntry::Cs(_, CsBinding::Macro(m), _) = self.save_stack.get(i) {
+                f(*m);
+            }
+        }
+    }
+
+    /// Renumbers macro bindings (current and saved) after the arena was compacted. Levels
+    /// are untouched: this is not an assignment.
+    pub fn remap_macro_ids(&mut self, n_cs: usize, map: impl Fn(MacroId) -> MacroId) {
+        for i in 0..n_cs {
+            if let CsBinding::Macro(m) = *self.cs_bindings.get(i) {
+                self.cs_bindings.set(i, CsBinding::Macro(map(m)));
+            }
+        }
+        for i in 0..self.save_len {
+            if let SaveEntry::Cs(id, CsBinding::Macro(m), l) = self.save_stack.get(i).clone() {
+                self.save_stack.set(i, SaveEntry::Cs(id, CsBinding::Macro(map(m)), l));
+            }
+        }
+    }
+
     pub fn save_stack_len(&self) -> usize {
         self.save_len
     }
