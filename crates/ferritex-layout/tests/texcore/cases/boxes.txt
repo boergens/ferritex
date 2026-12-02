@@ -46,3 +46,11 @@
 \dimendef\dd=0 \setbox0\hbox{ffi}\dd=\wd0 \count1=\dd \setbox0\hbox{office}\dd=\wd0 \count2=\dd \setbox0\hbox{--}\dd=\wd0 \count3=\dd \edef\r{\the\count1,\the\count2,\the\count3,}\S\r
 === box_high_registers
 \dimendef\dd=0 \setbox5000\hbox{abc}\setbox32767\hbox{ab}\dd=\wd5000 \count1=\dd \dd=\wd32767 \count2=\dd {\setbox5000\box32767}\edef\r{\ifvoid5000 V\else N\fi\ifvoid32767 V\else N\fi\ifhbox4096 H\else N\fi\the\count1,\the\count2,}\S\r
+=== box_lig_boundaries
+\dimendef\dd=0 \setbox0\hbox{f{}i}\dd=\wd0 \count1=\dd \setbox0\hbox{f\relax i}\dd=\wd0 \count2=\dd \setbox0\hbox{A{}V}\dd=\wd0 \count3=\dd \setbox0\hbox{f\empty i}\dd=\wd0 \count4=\dd \setbox0\hbox{shelf{}ful ``x'' !`?`}\dd=\wd0 \count5=\dd \edef\r{\the\count1,\the\count2,\the\count3,\the\count4,\the\count5,}\S\r
+=== box_italic_correction
+\dimendef\dd=0 \setbox0\hbox{of\/fice}\dd=\wd0 \count1=\dd \setbox0\hbox{\it f\/}\dd=\wd0 \count2=\dd \setbox0\hbox{\it ff\/}\dd=\wd0 \count3=\dd \setbox0\hbox{\/x}\dd=\wd0 \count4=\dd \edef\r{\the\count1,\the\count2,\the\count3,\the\count4,}\S\r
+=== box_disc_hyphen
+\dimendef\dd=0 \setbox0\hbox{of\-fice}\dd=\wd0 \count1=\dd \setbox0\hbox{a-b a--b}\dd=\wd0 \count2=\dd \edef\r{\the\count1,\the\count2,}\S\r
+=== box_spacefactor
+\dimendef\dd=0 \setbox0\hbox{a. b}\dd=\wd0 \count1=\dd \setbox0\hbox{A. b}\dd=\wd0 \count2=\dd \setbox0\hbox{a.) b}\dd=\wd0 \count3=\dd \setbox0\hbox{a, b}\dd=\wd0 \count4=\dd \setbox0\hbox{a.\ b}\dd=\wd0 \count5=\dd \setbox0\hbox{a!\hbox{} b}\dd=\wd0 \count6=\dd \edef\r{\the\count1,\the\count2,\the\count3,\the\count4,\the\count5,\the\count6,}\S\r

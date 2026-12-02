@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use ferritex_core::{
     det_hash128, det_hash64, latex_size_pt, BoxMaterial, BoxRegData, Checkpoint,
-    CheckpointTimeline, CountReg, DimenReg, Eqtb, FontKey, FontStyle, LatexSize,
+    CheckpointTimeline, CodeTable, CountReg, DimenReg, Eqtb, FontKey, FontStyle, LatexSize,
     FormatSnapshot, GlueOrder, GlueSpec, HyphenationDict, LinkTarget, MacroArena, OutlineEntry,
     FileId, Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
 };
-use ferritex_fonts::{FontSystem, ResolvedLigKern};
+use ferritex_fonts::FontSystem;
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
     BoxContext, BoxKind, BoxSpec, ColAlign, ColorPalette, HyperrefConfig, JobDate, ResourceLimits,
@@ -19,6 +19,7 @@ use crate::boxes::{
     BrokenLine, DeferredFloat, FloatPlacement, HItem, LayoutBox, LayoutElement, PageCarryover,
     ShippedPage, VItem,
 };
+use crate::ligkern;
 use crate::linebreak::{break_paragraph_with_eqtb, ParagraphParams};
 use crate::math_layout::{blit_box, layout_math_list, MathStyle};
 
@@ -341,7 +342,7 @@ impl IncrementalEngine {
 
         let mut first_page_us = 0u64;
 
-        while let Some(cmd) = vm.next_stomach_command() {
+        while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
             stomach.process_command(
@@ -504,7 +505,7 @@ impl IncrementalEngine {
 
         let mut first_page_us = 0u64;
 
-        while let Some(cmd) = vm.next_stomach_command() {
+        while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
             stomach.process_command(
@@ -720,7 +721,7 @@ impl IncrementalEngine {
         let mut first_page_ready_us = 0u64;
         let old_total_pages = self.pages.len();
 
-        while let Some(cmd) = vm.next_stomach_command() {
+        while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             stomach.process_command(
                 cmd,
@@ -1028,13 +1029,14 @@ struct StomachBuilder {
     pub memo_hits: usize,
     pub carryover: PageCarryover,
     hlist: Vec<HItem>,
-    last_glyph: Option<(u8, FontKey)>,
+    /// Characters of the current ligature/kern run (TeX's main loop, tex.web §1034), all in
+    /// `char_run_font`; they go into `hlist` when the run ends.
+    char_run: Vec<PendingChar>,
+    char_run_font: FontKey,
     saved_caption_centering: Option<bool>,
     in_spanning_header: bool,
     pending_outlines: Vec<OutlineEntry>,
     active_link: Option<(LinkTarget, Option<u32>, SourceSpan, Vec<HItem>)>,
-    /// Index in `hlist` of the glyph that carries the ligature being formed.
-    lig_head: Option<usize>,
     subfig_stack: Vec<SavedVListContext>,
     float_stack: Vec<(String, bool, SavedVListContext)>,
     /// Boxes being built (`\hbox{...}` etc.), innermost last.
@@ -1047,9 +1049,17 @@ struct OpenLayoutBox {
     spec: BoxSpec,
     /// The enclosing horizontal list (for an `\hbox`).
     saved_hlist: Vec<HItem>,
-    saved_last_glyph: Option<(u8, FontKey)>,
     /// The enclosing lists (for a `\vbox`/`\vtop`).
     saved_vlist: Option<SavedVListContext>,
+    /// The enclosing list's space factor (`pop_nest` restores it).
+    saved_space_factor: i32,
+}
+
+/// A character waiting in the current ligature/kern run.
+struct PendingChar {
+    code: u8,
+    color_rgba: u32,
+    span: SourceSpan,
 }
 
 /// A packed box.
@@ -1069,6 +1079,7 @@ impl StomachBuilder {
     /// straddles a page break).
     fn at_safe_point(&self) -> bool {
         self.hlist.is_empty()
+            && self.char_run.is_empty()
             && self.float_stack.is_empty()
             && self.subfig_stack.is_empty()
             && self.active_link.is_none()
@@ -1085,12 +1096,12 @@ impl StomachBuilder {
             memo_hits: 0,
             carryover: PageCarryover::default(),
             hlist: Vec::with_capacity(256),
-            last_glyph: None,
+            char_run: Vec::with_capacity(32),
+            char_run_font: FontKey::default(),
             saved_caption_centering: None,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
-            lig_head: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
             box_stack: Vec::new(),
@@ -1105,12 +1116,12 @@ impl StomachBuilder {
             memo_hits: 0,
             carryover,
             hlist: Vec::with_capacity(256),
-            last_glyph: None,
+            char_run: Vec::with_capacity(32),
+            char_run_font: FontKey::default(),
             saved_caption_centering: None,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
-            lig_head: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
             box_stack: Vec::new(),
@@ -1130,6 +1141,24 @@ impl StomachBuilder {
         hyphen: &HyphenationDict,
         box_memo: &mut HashMap<u128, LayoutBox>,
     ) {
+        // Anything but a character ends the ligature/kern run (tex.web §1038).
+        if !matches!(cmd, StomachCommand::Char { .. }) {
+            self.flush_char_run(fonts);
+        }
+        // Math, rules and boxes in a paragraph set the space factor to 1000 (§1196, §1056,
+        // §1076).
+        if matches!(
+            cmd,
+            StomachCommand::InlineMath { .. }
+                | StomachCommand::InlineRule { .. }
+                | StomachCommand::CodeInline { .. }
+                | StomachCommand::EndSubfigure { .. }
+                | StomachCommand::IncludeImage { .. }
+                | StomachCommand::TikzDiagram { .. }
+                | StomachCommand::ColoredBox { .. }
+        ) {
+            set_space_factor(eqtb, 1000);
+        }
         match cmd {
             StomachCommand::BeginDocument { .. } => {}
             StomachCommand::RecordLabel { key, .. } => {
@@ -1144,69 +1173,108 @@ impl StomachBuilder {
                 color_rgba,
                 span,
             } => {
+                adjust_space_factor(eqtb, ch.is_ascii().then_some(ch as u8));
                 let ls_permille = eqtb.count(CountReg::LETTERSPACE_PERMILLE);
                 if ls_permille != 0 {
-                    if self.last_glyph.is_some() {
+                    // Letter-spaced text: every character on its own, kerns in between.
+                    self.flush_char_run(fonts);
+                    if matches!(self.hlist.last(), Some(HItem::Glyph { .. })) {
                         let em = fonts.em_quad(font);
                         self.hlist.push(HItem::Kern {
                             width: Scaled::round_xn_over_d(em.sp(), ls_permille as i64, 1000),
+                            explicit: true,
                         });
                     }
-                    self.last_glyph = None;
+                    self.push_char_with_lig_kern(ch, font, color_rgba, span, fonts);
+                    self.flush_char_run(fonts);
+                } else {
+                    self.push_char_with_lig_kern(ch, font, color_rgba, span, fonts);
                 }
-                self.push_char_with_lig_kern(ch, font, color_rgba, span, fonts);
+            }
+            StomachCommand::CharBoundary => {}
+            StomachCommand::DiscretionaryHyphen {
+                font,
+                color_rgba,
+                span,
+            } => {
+                // tex.web §1117: `\-` is a discretionary whose pre-break text is the font's
+                // hyphen character.
+                let mut pre = Vec::new();
+                if let Some(hc) = ligkern::hyphen_char(font, fonts) {
+                    if fonts.tfm_for_key(font).char_exists(hc) {
+                        let gm = fonts.glyph(font, hc);
+                        pre.push(HItem::Glyph {
+                            ch: hc as char,
+                            tfm_code: hc,
+                            font,
+                            width: gm.width,
+                            height: gm.height,
+                            depth: gm.depth,
+                            color_rgba,
+                            span,
+                            lig: None,
+                        });
+                    }
+                }
+                self.hlist.push(HItem::Disc {
+                    pre,
+                    post: Vec::new(),
+                    replace_count: 0,
+                });
+            }
+            StomachCommand::ItalicCorrection => {
+                // tex.web §1113: after a character or ligature, a kern of its italic
+                // correction (explicit, so it ends a word for hyphenation).
+                if let Some(HItem::Glyph {
+                    font,
+                    tfm_code,
+                    ch,
+                    lig,
+                    ..
+                }) = self.hlist.last()
+                {
+                    // An accented letter set from Unicode has the base letter's correction.
+                    let code = if ch.is_ascii() || lig.is_some() {
+                        Some(*tfm_code)
+                    } else {
+                        unicode_accent_base_ascii(*ch)
+                    };
+                    let italic = code.map_or(Scaled::ZERO, |c| fonts.glyph(*font, c).italic);
+                    self.hlist.push(HItem::Kern {
+                        width: italic,
+                        explicit: true,
+                    });
+                }
             }
             StomachCommand::Space {
                 font,
                 non_breaking,
                 span,
             } => {
-                self.last_glyph = None;
                 let in_hbox = self.in_hbox();
                 if self.hlist.is_empty() && !non_breaking && !in_hbox {
                     return;
                 }
-                let glue = fonts.space_glue(font);
                 if non_breaking {
-                    self.hlist.push(HItem::Penalty {
-                        penalty: 10_000,
-                        width: Scaled::ZERO,
-                        flagged: false,
-                        hyphen_font: None,
-                    });
+                    // `~` is `\penalty10000\ `: a normal space whatever the space factor.
+                    let glue = interword_glue(font, 1000, eqtb, fonts);
+                    self.hlist.push(HItem::Penalty { penalty: 10_000 });
                     self.hlist.push(HItem::Glue { spec: glue, span });
                 } else if in_hbox || !matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                    let sf = eqtb.count(CountReg::SPACE_FACTOR);
+                    let glue = interword_glue(font, sf, eqtb, fonts);
                     // Every space token is glue in a box (tex.web §1041).
                     self.hlist.push(HItem::Glue { spec: glue, span });
                 }
             }
             StomachCommand::HSkip { glue, span } => {
-                self.last_glyph = None;
                 self.hlist.push(HItem::Glue { spec: glue, span });
             }
-            StomachCommand::ItalicCorrection => {
-                // tex.web §1113 append_italic_correction: the italic correction of the last
-                // character in the list, as a kern.
-                if let Some(HItem::Glyph { font, tfm_code, .. }) = self.hlist.last() {
-                    let ic = fonts.glyph(*font, *tfm_code).italic;
-                    if ic.sp() != 0 {
-                        self.hlist.push(HItem::Kern { width: ic });
-                    }
-                }
-                self.last_glyph = None;
-            }
             StomachCommand::HKern { width } => {
-                self.last_glyph = None;
-                self.hlist.push(HItem::Kern { width });
+                self.hlist.push(HItem::Kern { width, explicit: true });
             }
             StomachCommand::HPenalty { penalty } => {
-                self.last_glyph = None;
-                self.hlist.push(HItem::Penalty {
-                    penalty,
-                    width: Scaled::ZERO,
-                    flagged: false,
-                    hyphen_font: None,
-                });
+                self.hlist.push(HItem::Penalty { penalty });
             }
             StomachCommand::VSkip {
                 glue,
@@ -1230,18 +1298,12 @@ impl StomachBuilder {
                 self.flush_paragraph(eqtb, fonts, hyphen);
             }
             StomachCommand::ForceLineBreak { extra_vspace, span } => {
-                self.last_glyph = None;
                 if !self.hlist.is_empty() {
                     self.hlist.push(HItem::Glue {
                         spec: GlueSpec::hfil(),
                         span,
                     });
-                    self.hlist.push(HItem::Penalty {
-                        penalty: -10_000,
-                        width: Scaled::ZERO,
-                        flagged: false,
-                        hyphen_font: None,
-                    });
+                    self.hlist.push(HItem::Penalty { penalty: -10_000 });
                     if extra_vspace.sp() != 0 {
                         self.hlist.push(HItem::VAdjust {
                             glue: GlueSpec::fixed(extra_vspace),
@@ -1306,7 +1368,6 @@ impl StomachBuilder {
                 color_rgba,
                 span,
             } => {
-                self.last_glyph = None;
                 let mut elements = Vec::new();
                 if width.sp() > 0 && (height + depth).sp() > 0 {
                     elements.push(LayoutElement::Rule {
@@ -1370,35 +1431,11 @@ impl StomachBuilder {
                             *baseline_y -= Scaled::from_pt_f64(2.8);
                         }
                     }
-                    fn_items.push(HItem::Kern {
-                        width: Scaled::from_pt_f64(10.0),
-                    });
+                    fn_items.push(HItem::Kern { width: Scaled::from_pt_f64(10.0), explicit: true });
                     fn_items.push(HItem::Box(mbox));
-                    fn_items.push(HItem::Kern {
-                        width: Scaled::from_pt_f64(3.5),
-                    });
+                    fn_items.push(HItem::Kern { width: Scaled::from_pt_f64(3.5), explicit: true });
                 }
-                for ch in text.chars() {
-                    if ch == ' ' || ch == '\n' {
-                        fn_items.push(HItem::Glue {
-                            spec: fonts.space_glue(fn_fk),
-                            span,
-                        });
-                    } else {
-                        let code = if (ch as u32) <= 127 { ch as u8 } else { b'?' };
-                        let gm = fonts.glyph(fn_fk, code);
-                        fn_items.push(HItem::Glyph {
-                            ch,
-                            tfm_code: code,
-                            font: fn_fk,
-                            width: gm.width,
-                            height: gm.height,
-                            depth: gm.depth,
-                            color_rgba: eqtb.color_rgba(),
-                            span,
-                        });
-                    }
-                }
+                typeset_text_hitems(&mut fn_items, &text, fn_fk, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
                 let fn_params = ParagraphParams {
                     hsize: eqtb.dimen(DimenReg::HSIZE),
                     left_margin: Scaled::ZERO,
@@ -1548,9 +1585,7 @@ impl StomachBuilder {
                 self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(7.0)), true, span);
                 self.carryover.suppress_next_indent = true;
                 let hdr_font = FontKey::styled(FontStyle::Bold, eqtb.font().size_sp);
-                for ch in header.chars() {
-                    self.push_char_with_lig_kern(ch, hdr_font, eqtb.color_rgba(), span, fonts);
-                }
+                typeset_text_hitems(&mut self.hlist, &header, hdr_font, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
                 self.hlist.push(HItem::Glue {
                     spec: GlueSpec::fixed(Scaled::from_pt_f64(5.5)),
                     span,
@@ -1596,13 +1631,9 @@ impl StomachBuilder {
                     self.emit_destination(dname);
                 }
                 let mbox = self.make_marker_box(&marker, eqtb.font(), eqtb.color_rgba(), span, fonts);
-                self.hlist.push(HItem::Kern {
-                    width: -(mbox.width + Scaled::from_pt_f64(5.0)),
-                });
+                self.hlist.push(HItem::Kern { width: -(mbox.width + Scaled::from_pt_f64(5.0)), explicit: true });
                 self.hlist.push(HItem::Box(mbox));
-                self.hlist.push(HItem::Kern {
-                    width: Scaled::from_pt_f64(5.0),
-                });
+                self.hlist.push(HItem::Kern { width: Scaled::from_pt_f64(5.0), explicit: true });
             }
             StomachCommand::InlineMath {
                 nodes,
@@ -1610,7 +1641,6 @@ impl StomachBuilder {
                 color_rgba,
                 span,
             } => {
-                self.last_glyph = None;
                 let mbox = layout_math_list(
                     &nodes,
                     MathStyle::Text,
@@ -1710,8 +1740,19 @@ impl StomachBuilder {
                 let bold_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt));
                 let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
                 for ch in prefix.chars() {
-                    self.push_char_with_lig_kern(ch, bold_fk, eqtb.color_rgba(), span, fonts);
+                    if ch == ' ' {
+                        // `\figurename\nobreakspace\thefigure`: a tie.
+                        self.flush_char_run(fonts);
+                        self.hlist.push(HItem::Penalty { penalty: 10_000 });
+                        self.hlist.push(HItem::Glue {
+                            spec: fonts.space_glue(bold_fk),
+                            span,
+                        });
+                    } else {
+                        self.push_char_with_lig_kern(ch, bold_fk, eqtb.color_rgba(), span, fonts);
+                    }
                 }
+                self.flush_char_run(fonts);
                 self.hlist.push(HItem::Glue {
                     spec: fonts.space_glue(rm_fk),
                     span,
@@ -1800,7 +1841,6 @@ impl StomachBuilder {
                 }
             }
             StomachCommand::CodeInline { text, span } => {
-                self.last_glyph = None;
                 let cur_sz = eqtb.font().size_sp;
                 let tt_sz = Scaled::from_sp(((cur_sz.sp() as f64) * 0.92).round() as i32);
                 let tt_fk = FontKey::styled(FontStyle::Typewriter, tt_sz);
@@ -2127,7 +2167,6 @@ impl StomachBuilder {
                 self.carryover.suppress_next_indent = true;
             }
             StomachCommand::BeginSubfigure { width, .. } => {
-                self.last_glyph = None;
                 let target_w = if width.sp() > 0 {
                     width
                 } else {
@@ -2155,7 +2194,6 @@ impl StomachBuilder {
                 memo_key,
                 span,
             } => {
-                self.last_glyph = None;
                 let img_box = if let Some(cached) = box_memo.get(&memo_key).cloned() {
                     self.memo_hits += 1;
                     cached
@@ -2187,7 +2225,6 @@ impl StomachBuilder {
                 memo_key,
                 span,
             } => {
-                self.last_glyph = None;
                 let tikz_box = if let Some(cached) = box_memo.get(&memo_key).cloned() {
                     self.memo_hits += 1;
                     cached
@@ -2261,7 +2298,6 @@ impl StomachBuilder {
                 content,
                 span,
             } => {
-                self.last_glyph = None;
                 let pad = Scaled::from_pt_f64(3.0);
                 let inner = self.measure_table_cell(
                     &content,
@@ -2307,25 +2343,18 @@ impl StomachBuilder {
                 border_rgba,
                 span,
             } => {
-                self.last_glyph = None;
                 if self.active_link.is_none() {
                     if matches!(target, LinkTarget::ExternalUrl(_))
                         && !self.hlist.is_empty()
                         && !matches!(self.hlist.last(), Some(HItem::Glue { .. }))
                     {
-                        self.hlist.push(HItem::Penalty {
-                            penalty: 25,
-                            width: Scaled::ZERO,
-                            flagged: false,
-                            hyphen_font: None,
-                        });
+                        self.hlist.push(HItem::Penalty { penalty: 25 });
                     }
                     let outer_hlist = core::mem::take(&mut self.hlist);
                     self.active_link = Some((target, border_rgba, span, outer_hlist));
                 }
             }
             StomachCommand::EndLink => {
-                self.last_glyph = None;
                 if let Some((target, border_rgba, span, outer_hlist)) = self.active_link.take() {
                     let link_items = core::mem::replace(&mut self.hlist, outer_hlist);
                     push_breakable_link_hitems(
@@ -2383,15 +2412,16 @@ impl StomachBuilder {
                 self.carryover.centering = c;
             }
             StomachCommand::BeginBox { kind, spec, .. } => {
-                // tex.web §1083 `begin_box`: `push_nest` with an empty list.
-                let saved_last_glyph = self.last_glyph.take();
+                // tex.web §1083 `begin_box`: `push_nest` with an empty list (and, for an
+                // \hbox, space factor 1000).
+                let saved_space_factor = eqtb.count(CountReg::SPACE_FACTOR);
                 let frame = if kind == BoxKind::H {
                     OpenLayoutBox {
                         kind,
                         spec,
                         saved_hlist: core::mem::take(&mut self.hlist),
-                        saved_last_glyph,
                         saved_vlist: None,
+                        saved_space_factor,
                     }
                 } else {
                     let saved = self.save_vlist_context(eqtb.dimen(DimenReg::HSIZE));
@@ -2401,10 +2431,11 @@ impl StomachBuilder {
                         kind,
                         spec,
                         saved_hlist: Vec::new(),
-                        saved_last_glyph,
                         saved_vlist: Some(saved),
+                        saved_space_factor,
                     }
                 };
+                set_space_factor(eqtb, 1000);
                 self.box_stack.push(frame);
             }
             StomachCommand::EndBox {
@@ -2450,7 +2481,7 @@ impl StomachBuilder {
     /// (`\def\a{x\a}\a`) stops the run like TeX's overflow instead of growing without bound.
     #[inline]
     fn check_memory(&self, vm: &mut TexVm<'_>) {
-        let used = self.hlist.len() + self.carryover.pending_vitems.len();
+        let used = self.hlist.len() + self.char_run.len() + self.carryover.pending_vitems.len();
         let cap = vm.limits().main_memory;
         if used > cap {
             vm.capacity_exceeded("main memory size", cap);
@@ -2475,7 +2506,7 @@ impl StomachBuilder {
             self.flush_paragraph(eqtb, fonts, hyphen);
         }
         let frame = self.box_stack.pop()?;
-        self.last_glyph = None;
+        set_space_factor(eqtb, frame.saved_space_factor);
         Some(match frame.saved_vlist {
             None => {
                 let items = core::mem::replace(&mut self.hlist, frame.saved_hlist);
@@ -2491,6 +2522,7 @@ impl StomachBuilder {
 
     /// Drop every open box (end of input inside a box, or a run stopped by a fatal error).
     fn abandon_open_boxes(&mut self) {
+        self.char_run.clear();
         while let Some(frame) = self.box_stack.pop() {
             match frame.saved_vlist {
                 None => self.hlist = frame.saved_hlist,
@@ -2499,7 +2531,6 @@ impl StomachBuilder {
                     self.restore_vlist_context(saved);
                 }
             }
-            self.last_glyph = frame.saved_last_glyph;
         }
     }
 
@@ -2536,7 +2567,6 @@ impl StomachBuilder {
             BoxContext::Shift(s) => (s, Scaled::ZERO),
             BoxContext::MoveRight(s) => (Scaled::ZERO, s),
         };
-        self.last_glyph = None;
         let lb = b.layout;
         if outer_hmode || self.in_hbox() || !self.hlist.is_empty() {
             // §1076: in horizontal mode the box goes into the list, shifted down by `down`;
@@ -2550,6 +2580,7 @@ impl StomachBuilder {
                 elements,
                 span,
             }));
+            set_space_factor(eqtb, 1000);
         } else {
             // §1076: in vertical mode the box is appended with interline glue (§679).
             let line = BrokenLine {
@@ -2750,6 +2781,9 @@ impl StomachBuilder {
         }
     }
 
+    /// Add a character to the current ligature/kern run (tex.web §1034). A character outside
+    /// the font's 7-bit range (an accented letter from Unicode input) stands for TeX's
+    /// `\accent` construction: it is set on its own, without ligatures or kerns.
     fn push_char_with_lig_kern(
         &mut self,
         ch: char,
@@ -2758,138 +2792,45 @@ impl StomachBuilder {
         span: SourceSpan,
         fonts: &FontSystem,
     ) {
-        let code = if (ch as u32) <= 127 { ch as u8 } else { b'?' };
-        // Head glyph of a ligature being formed by the previous characters (hboxes only).
-        let lig_head = self.lig_head.take();
-
-        if let Some((prev_code, prev_font)) = self.last_glyph {
-            if prev_font == font && (ch as u32) <= 127 {
-                if ch == '-' {
-                    // `--`/`---` ligatures, shown as Unicode dashes; the widths are the TFM
-                    // ligature characters' (cmr: en dash 0x7b, em dash 0x7c), or half and one
-                    // quad for fonts without that ligature.
-                    let lig_width = |left: u8, approx: Scaled| match fonts
-                        .tfm_for_key(font)
-                        .lig_kern(left, b'-', font.size_sp)
-                    {
-                        Some(ResolvedLigKern::Ligature { result_char, .. }) => {
-                            Some((result_char, fonts.glyph(font, result_char).width))
-                        }
-                        _ => Some((0x7b, approx)),
-                    };
-                    let half = Scaled::from_sp(((font.size_sp.sp() as f64) * 0.50) as i32);
-                    let prev = match self.hlist.last() {
-                        Some(HItem::Glyph { ch: '-', .. }) => lig_width(b'-', half),
-                        Some(HItem::Glyph { ch: '\u{2013}', .. }) => {
-                            lig_width(prev_code, font.size_sp)
-                        }
-                        _ => None,
-                    };
-                    if let (
-                        Some((result_char, lig_w)),
-                        Some(HItem::Glyph {
-                            ch: prev_ch,
-                            width,
-                            ..
-                        }),
-                    ) = (prev, self.hlist.last_mut())
-                    {
-                        if *prev_ch == '-' {
-                            *prev_ch = '\u{2013}';
-                            *width = lig_w;
-                            self.last_glyph = Some((result_char, font));
-                            return;
-                        } else if *prev_ch == '\u{2013}' {
-                            *prev_ch = '\u{2014}';
-                            *width = lig_w;
-                            self.last_glyph = None;
-                            return;
-                        }
-                    }
-                }
-
-                if let Some(action) =
-                    fonts.tfm_for_key(font).lig_kern(prev_code, code, font.size_sp)
-                {
-                    match action {
-                        ResolvedLigKern::Kern(k) => {
-                            if k.sp() != 0 {
-                                self.hlist.push(HItem::Kern { width: k });
-                            }
-                        }
-                        ResolvedLigKern::Ligature {
-                            result_char,
-                            keep_left: false,
-                            keep_right: false,
-                        } if self.in_hbox() => {
-                            // tex.web §1040 `=:`: the pair becomes the ligature character, which
-                            // may combine further (`ffi`). The glyphs keep their characters for
-                            // rendering; the first one carries the ligature's metrics.
-                            let head = lig_head.or_else(|| {
-                                self.hlist
-                                    .iter()
-                                    .rposition(|it| matches!(it, HItem::Glyph { .. }))
-                            });
-                            if let Some(HItem::Glyph {
-                                width,
-                                height,
-                                depth,
-                                ..
-                            }) = head.and_then(|i| self.hlist.get_mut(i))
-                            {
-                                let gm = fonts.glyph(font, result_char);
-                                *width = gm.width;
-                                *height = gm.height;
-                                *depth = gm.depth;
-                                self.hlist.push(HItem::Glyph {
-                                    ch,
-                                    tfm_code: code,
-                                    font,
-                                    width: Scaled::ZERO,
-                                    height: Scaled::ZERO,
-                                    depth: Scaled::ZERO,
-                                    color_rgba,
-                                    span,
-                                });
-                                self.last_glyph = Some((result_char, font));
-                                self.lig_head = head;
-                                return;
-                            }
-                        }
-                        ResolvedLigKern::Ligature { .. } => {}
-                    }
-                }
-            }
+        if !ch.is_ascii() {
+            self.flush_char_run(fonts);
+            self.hlist.push(isolated_glyph(ch, font, color_rgba, span, fonts));
+            return;
         }
-
-        let gm = if (ch as u32) <= 127 {
-            fonts.glyph(font, code)
-        } else if let Some(base_ascii) = unicode_accent_base_ascii(ch) {
-            fonts.glyph(font, base_ascii)
-        } else {
-            ferritex_fonts::GlyphMetrics {
-                width: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.55) as i32),
-                height: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.68) as i32),
-                depth: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.15) as i32),
-                italic: Scaled::ZERO,
-            }
-        };
-
-        self.hlist.push(HItem::Glyph {
-            ch,
-            tfm_code: code,
-            font,
-            width: gm.width,
-            height: gm.height,
-            depth: gm.depth,
+        if self.char_run.first().is_some_and(|c| c.color_rgba != color_rgba) || self.char_run_font != font {
+            self.flush_char_run(fonts);
+        }
+        self.char_run_font = font;
+        self.char_run.push(PendingChar {
+            code: ch as u8,
             color_rgba,
             span,
         });
-        if (ch as u32) <= 127 {
-            self.last_glyph = Some((code, font));
-        } else {
-            self.last_glyph = None;
+    }
+
+    /// End the current ligature/kern run: its characters go into the list with the
+    /// ligatures, kerns and discretionaries TeX's main loop makes (§1034–§1040).
+    fn flush_char_run(&mut self, fonts: &FontSystem) {
+        if self.char_run.is_empty() {
+            return;
         }
+        let run = core::mem::take(&mut self.char_run);
+        let font = self.char_run_font;
+        let codes: Vec<u8> = run.iter().map(|c| c.code).collect();
+        let nodes = ligkern::main_loop(
+            fonts.tfm_for_key(font),
+            font.size_sp,
+            &codes,
+            ligkern::hyphen_char(font, fonts),
+            !self.in_hbox(),
+        );
+        ligkern::lk_to_hitems(nodes, font, fonts, &mut self.hlist, &|i| {
+            let c = &run[i.min(run.len() - 1)];
+            (c.color_rgba, c.span)
+        });
+        // Keep the buffer's allocation for the next run.
+        self.char_run = run;
+        self.char_run.clear();
     }
 
     fn make_marker_box(
@@ -3109,18 +3050,8 @@ impl StomachBuilder {
 
     /// `text` set in an `\\hbox` at natural width (ligatures and kerns as in paragraphs).
     fn text_box(&mut self, text: &str, font: FontKey, color: u32, span: SourceSpan, fonts: &FontSystem) -> LayoutBox {
-        let saved_hlist = core::mem::take(&mut self.hlist);
-        let saved_last = self.last_glyph.take();
-        for ch in text.chars() {
-            if ch == ' ' {
-                self.hlist.push(HItem::Glue { spec: fonts.space_glue(font), span });
-                self.last_glyph = None;
-            } else {
-                self.push_char_with_lig_kern(ch, font, color, span, fonts);
-            }
-        }
-        let items = core::mem::replace(&mut self.hlist, saved_hlist);
-        self.last_glyph = saved_last;
+        let mut items = Vec::new();
+        typeset_text_hitems(&mut items, text, font, color, span, fonts, false, None);
         pack_hitems_natural(items, span)
     }
 
@@ -3147,23 +3078,21 @@ impl StomachBuilder {
 
         for ch in text.chars() {
             if ch == ' ' {
+                self.flush_char_run(fonts);
                 let g = fonts.space_glue(font);
                 self.hlist.push(HItem::Glue { spec: g, span });
-                self.last_glyph = None;
             } else if ch == '\u{2003}' {
                 // \quad
-                self.hlist.push(HItem::Kern { width: fonts.em_quad(font) });
-                self.last_glyph = None;
+                self.flush_char_run(fonts);
+                self.hlist.push(HItem::Kern {
+                    width: fonts.em_quad(font),
+                    explicit: true,
+                });
             } else if ch == '\n' {
                 // \\ : end the line here.
+                self.flush_char_run(fonts);
                 self.hlist.push(HItem::Glue { spec: GlueSpec::hfil(), span });
-                self.hlist.push(HItem::Penalty {
-                    penalty: -10_000,
-                    width: Scaled::ZERO,
-                    flagged: false,
-                    hyphen_font: None,
-                });
-                self.last_glyph = None;
+                self.hlist.push(HItem::Penalty { penalty: -10_000 });
             } else {
                 self.push_char_with_lig_kern(ch, font, eqtb.color_rgba(), span, fonts);
             }
@@ -3182,11 +3111,13 @@ impl StomachBuilder {
         fonts: &FontSystem,
         hyphen: &HyphenationDict,
     ) {
+        self.flush_char_run(fonts);
         if self.in_hbox() {
             // TeX's `\par` does nothing in restricted horizontal mode (tex.web §1094).
             return;
         }
-        self.last_glyph = None;
+        // The next paragraph starts with space factor 1000 (§1091).
+        set_space_factor(eqtb, 1000);
         if self.hlist.is_empty() {
             return;
         }
@@ -4184,26 +4115,34 @@ fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
                 width,
                 height,
                 depth,
+                lig,
                 ..
             } => {
                 w += *width;
                 h = h.max(*height);
                 d = d.max(*depth);
-                text.push(*ch);
+                match lig {
+                    // The text of a box keeps a ligature's letters.
+                    Some(l) if l.chars.iter().all(|c| c.is_ascii_alphabetic()) => {
+                        text.extend(l.chars.iter().map(|&c| c as char));
+                    }
+                    _ => text.push(*ch),
+                }
             }
             HItem::Box(b) => {
                 w += b.width;
                 h = h.max(b.height);
                 d = d.max(b.depth);
             }
-            HItem::Kern { width } => w += *width,
+            HItem::Kern { width, .. } => w += *width,
             HItem::Glue { spec, .. } => {
                 w += spec.width;
                 stretch[spec.stretch_order as usize] += spec.stretch;
                 shrink[spec.shrink_order as usize] += spec.shrink;
                 text.push(' ');
             }
-            HItem::Penalty { .. } | HItem::VAdjust { .. } => {}
+            // A discretionary in a box shows its no-break text, the items after it.
+            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
         }
     }
     let target = match spec {
@@ -4257,7 +4196,7 @@ fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
                 blit_box(&mut elements, &b, x, Scaled::ZERO);
                 x += b.width;
             }
-            HItem::Kern { width } => {
+            HItem::Kern { width, .. } => {
                 flush(&mut run, &mut elements);
                 x += width;
             }
@@ -4265,7 +4204,7 @@ fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
                 flush(&mut run, &mut elements);
                 x += set.glue_width(&spec);
             }
-            HItem::Penalty { .. } | HItem::VAdjust { .. } => {}
+            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
         }
     }
     flush(&mut run, &mut elements);
@@ -4420,12 +4359,7 @@ fn push_breakable_link_hitems(
                     border_rgba,
                     span,
                 )));
-                out_hlist.push(HItem::Penalty {
-                    penalty: 40,
-                    width: Scaled::ZERO,
-                    flagged: false,
-                    hyphen_font: None,
-                });
+                out_hlist.push(HItem::Penalty { penalty: 40 });
             }
             other => cur_chunk.push(other),
         }
@@ -4517,7 +4451,7 @@ fn pack_hitems_natural(items: Vec<HItem>, span: SourceSpan) -> LayoutBox {
                 flush_run(&mut run_opt, &mut elements);
                 cur_x += spec.width;
             }
-            HItem::Kern { width } => {
+            HItem::Kern { width, .. } => {
                 flush_run(&mut run_opt, &mut elements);
                 cur_x += width;
             }
@@ -4649,6 +4583,147 @@ fn blit_line_elements(
             }),
         }
     }
+}
+
+/// `adjust_space_factor` (tex.web §1034) for a character with code `code`, or for an
+/// accented letter (`None`), which like TeX's `\accent` sets the space factor to 1000
+/// (§1123). The space factor lives in `\spacefactor`, which the VM reads and sets too.
+fn adjust_space_factor(eqtb: &mut Eqtb, code: Option<u8>) {
+    let new = match code {
+        None => 1000,
+        Some(c) => next_space_factor(
+            eqtb.count(CountReg::SPACE_FACTOR),
+            eqtb.code(CodeTable::SfCode, c as usize),
+        ),
+    };
+    set_space_factor(eqtb, new);
+}
+
+/// The space factor after a character with `\sfcode` `main_s` (§1034): 0 leaves it alone, and
+/// it never jumps from below 1000 to above (no extra space after "U.S." with a capital S).
+fn next_space_factor(cur: i32, main_s: i32) -> i32 {
+    if main_s == 1000 {
+        1000
+    } else if main_s < 1000 {
+        if main_s > 0 {
+            main_s
+        } else {
+            cur
+        }
+    } else if cur < 1000 {
+        1000
+    } else {
+        main_s
+    }
+}
+
+/// Set the space factor (not undone by the end of a group: it belongs to the list, §213).
+fn set_space_factor(eqtb: &mut Eqtb, sf: i32) {
+    if eqtb.count(CountReg::SPACE_FACTOR) != sf {
+        eqtb.set_count(CountReg::SPACE_FACTOR, sf, true);
+    }
+}
+
+/// The glue for a space with space factor `sf` (tex.web §1041–§1044): `\spaceskip` or the
+/// font's interword glue; from 2000 on `\xspaceskip` or that glue plus the font's extra space;
+/// otherwise the stretch scaled by sf/1000 and the shrink by 1000/sf.
+fn interword_glue(font: FontKey, sf: i32, eqtb: &Eqtb, fonts: &FontSystem) -> GlueSpec {
+    let space_skip = eqtb.skip(SkipReg::SPACE_SKIP);
+    let base = if space_skip == GlueSpec::ZERO {
+        fonts.space_glue(font)
+    } else {
+        space_skip
+    };
+    if sf == 1000 {
+        return base;
+    }
+    let xspace_skip = eqtb.skip(SkipReg::XSPACE_SKIP);
+    if sf >= 2000 && xspace_skip != GlueSpec::ZERO {
+        return xspace_skip;
+    }
+    let sf = sf.max(1) as i64;
+    let mut g = base;
+    if sf >= 2000 {
+        g.width += fonts.tfm_for_key(font).font_dimen(7, font.size_sp);
+    }
+    // `xn_over_d` truncates like Rust's integer division.
+    g.stretch = Scaled::from_sp((g.stretch.sp() as i64 * sf / 1000) as i32);
+    g.shrink = Scaled::from_sp((g.shrink.sp() as i64 * 1000 / sf) as i32);
+    g
+}
+
+/// A character outside the font's 7-bit range (an accented letter from Unicode input, set
+/// like TeX's `\accent` construction): no ligatures or kerns; the base letter's metrics.
+fn isolated_glyph(ch: char, font: FontKey, color_rgba: u32, span: SourceSpan, fonts: &FontSystem) -> HItem {
+    let gm = if let Some(base_ascii) = unicode_accent_base_ascii(ch) {
+        fonts.glyph(font, base_ascii)
+    } else {
+        ferritex_fonts::GlyphMetrics {
+            width: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.55) as i32),
+            height: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.68) as i32),
+            depth: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.15) as i32),
+            italic: Scaled::ZERO,
+        }
+    };
+    HItem::Glyph {
+        ch,
+        tfm_code: b'?',
+        font,
+        width: gm.width,
+        height: gm.height,
+        depth: gm.depth,
+        color_rgba,
+        span,
+        lig: None,
+    }
+}
+
+/// `text` (a plain string the VM captured) as horizontal-list items in `font`: a space or
+/// newline is interword glue (with the space factor from `eqtb`'s `\sfcode`s, if given),
+/// runs of other characters go through TeX's main loop (ligatures, kerns, and, if
+/// `unrestricted`, discretionaries after hyphens).
+#[allow(clippy::too_many_arguments)]
+fn typeset_text_hitems(
+    out: &mut Vec<HItem>,
+    text: &str,
+    font: FontKey,
+    color_rgba: u32,
+    span: SourceSpan,
+    fonts: &FontSystem,
+    unrestricted: bool,
+    eqtb: Option<&Eqtb>,
+) {
+    let mut codes: Vec<u8> = Vec::new();
+    let flush = |codes: &mut Vec<u8>, out: &mut Vec<HItem>| {
+        if codes.is_empty() {
+            return;
+        }
+        let tfm = fonts.tfm_for_key(font);
+        let nodes = ligkern::main_loop(tfm, font.size_sp, codes, ligkern::hyphen_char(font, fonts), unrestricted);
+        ligkern::lk_to_hitems(nodes, font, fonts, out, &|_| (color_rgba, span));
+        codes.clear();
+    };
+    let mut sf = 1000;
+    for ch in text.chars() {
+        if ch == ' ' || ch == '\n' {
+            flush(&mut codes, out);
+            let spec = match eqtb {
+                Some(eq) => interword_glue(font, sf, eq, fonts),
+                None => fonts.space_glue(font),
+            };
+            out.push(HItem::Glue { spec, span });
+        } else if ch.is_ascii() {
+            codes.push(ch as u8);
+            if let Some(eq) = eqtb {
+                sf = next_space_factor(sf, eq.code(CodeTable::SfCode, ch as usize));
+            }
+        } else {
+            flush(&mut codes, out);
+            out.push(isolated_glyph(ch, font, color_rgba, span, fonts));
+            sf = 1000;
+        }
+    }
+    flush(&mut codes, out);
 }
 
 fn unicode_accent_base_ascii(ch: char) -> Option<u8> {
@@ -5116,6 +5191,13 @@ $$
             }
             all_text.push(' ');
         }
+        // Glyph runs hold TeX's ligatures as Unicode ligature characters.
+        let all_text = all_text
+            .replace('\u{FB00}', "ff")
+            .replace('\u{FB01}', "fi")
+            .replace('\u{FB02}', "fl")
+            .replace('\u{FB03}', "ffi")
+            .replace('\u{FB04}', "ffl");
         let dehyphenated = all_text.replace("- ", "");
         assert!(dehyphenated.contains("[EKR61]"), "expected [EKR61] in: {dehyphenated}");
         assert!(dehyphenated.contains("[Sz78]"), "expected [Sz78] in: {dehyphenated}");

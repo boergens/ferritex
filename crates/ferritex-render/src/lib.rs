@@ -106,7 +106,27 @@ pub fn render_page_svg_with_vfs(
                     let _ = write!(svg, r#" data-line="{}""#, span.line);
                 }
                 svg.push('>');
-                push_xml_escaped(&mut svg, text);
+                if text.chars().any(|c| ('\u{FB00}'..='\u{FB04}').contains(&c)) {
+                    // TeX's f-ligatures as letters: the browser's font makes the ligature
+                    // (or not, if it has none), and copied text has the letters.
+                    let letters: String = text
+                        .chars()
+                        .flat_map(|c| {
+                            let s: &str = match c {
+                                '\u{FB00}' => "ff",
+                                '\u{FB01}' => "fi",
+                                '\u{FB02}' => "fl",
+                                '\u{FB03}' => "ffi",
+                                '\u{FB04}' => "ffl",
+                                _ => "",
+                            };
+                            if s.is_empty() { vec![c] } else { s.chars().collect() }
+                        })
+                        .collect();
+                    push_xml_escaped(&mut svg, &letters);
+                } else {
+                    push_xml_escaped(&mut svg, text);
+                }
                 svg.push_str("</text>");
             }
             LayoutElement::Rule {

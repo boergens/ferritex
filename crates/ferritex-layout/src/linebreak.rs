@@ -1,10 +1,11 @@
 use ferritex_core::{
-    CountReg, DimenReg, Eqtb, FontStyle, GlueOrder, GlueSpec, HyphenationDict, Scaled, SkipReg,
-    SourceSpan,
+    CodeTable, CountReg, DimenReg, Eqtb, FontStyle, GlueOrder, GlueSpec, HyphenationDict,
+    Scaled, SkipReg, SourceSpan,
 };
 use ferritex_fonts::FontSystem;
 
 use crate::boxes::{BrokenLine, HItem, LayoutElement};
+use crate::ligkern::{lk_to_hitems, Reconstitutor, NON_CHAR};
 use crate::math_layout::blit_box;
 
 #[derive(Clone, Copy, Debug)]
@@ -181,7 +182,7 @@ pub fn break_paragraph_with_eqtb(
 
     let work_hyphenated = match (hyphen_dict, fonts) {
         (Some(hdict), Some(fs)) if hdict.pattern_count() > 0 || hdict.exception_count() > 0 => {
-            inject_liang_hyphens(&work_unhyphenated, hdict, fs, params)
+            hyphenate_paragraph(&work_unhyphenated, hdict, fs, params, eqtb)
         }
         _ => work_unhyphenated,
     };
@@ -215,12 +216,8 @@ pub fn break_paragraph_with_eqtb(
     materialize_lines(&work_hyphenated, &breakpoints, params, fonts, eqtb)
 }
 
-fn is_hyphen_like(ch: char) -> bool {
-    matches!(ch, '-' | '\u{2013}' | '\u{2014}')
-}
-
-/// The paragraph's horizontal list as TeX's line breaker sees it: indentation, the items,
-/// an empty discretionary after each explicit hyphen (`\exhyphenpenalty`, §1039), and
+/// The paragraph's horizontal list as TeX's line breaker sees it: indentation, the items
+/// (with the discretionaries the main loop put after explicit hyphens, §1035), and
 /// `\penalty10000 \parfillskip \penalty-10000` at the end (§816).
 fn build_working_hlist(items: &[HItem], params: &ParagraphParams) -> Vec<HItem> {
     let tail_span = item_span(&items[items.len() - 1]);
@@ -228,23 +225,10 @@ fn build_working_hlist(items: &[HItem], params: &ParagraphParams) -> Vec<HItem> 
     if params.first_line_indent.sp() != 0 && !params.centered {
         work.push(HItem::Kern {
             width: params.first_line_indent,
+            explicit: true,
         });
     }
-    for (i, item) in items.iter().enumerate() {
-        work.push(item.clone());
-        if let HItem::Glyph { ch, font, .. } = item {
-            let next_is_letter =
-                matches!(items.get(i + 1), Some(HItem::Glyph { ch: c, .. }) if c.is_alphabetic());
-            if is_hyphen_like(*ch) && font.style != FontStyle::Typewriter && next_is_letter {
-                work.push(HItem::Penalty {
-                    penalty: params.ex_hyphen_penalty,
-                    width: Scaled::ZERO,
-                    flagged: true,
-                    hyphen_font: None,
-                });
-            }
-        }
-    }
+    work.extend(items.iter().cloned());
     while matches!(work.last(), Some(HItem::Glue { .. })) {
         work.pop();
     }
@@ -252,120 +236,281 @@ fn build_working_hlist(items: &[HItem], params: &ParagraphParams) -> Vec<HItem> 
         return Vec::new();
     }
     let (_, _, fill) = params.effective_skips();
-    work.push(HItem::Penalty {
-        penalty: 10_000,
-        width: Scaled::ZERO,
-        flagged: false,
-        hyphen_font: None,
-    });
+    work.push(HItem::Penalty { penalty: 10_000 });
     work.push(HItem::Glue {
         spec: fill,
         span: tail_span,
     });
-    work.push(HItem::Penalty {
-        penalty: -10_000,
-        width: Scaled::ZERO,
-        flagged: false,
-        hyphen_font: None,
-    });
+    work.push(HItem::Penalty { penalty: -10_000 });
     work
 }
 
-/// Liang hyphenation of the words TeX would try (tex.web §894–§899): only a word that follows
-/// glue, after skipping non-letters and kerns, made of letters, and followed by something
-/// other than a box or rule. So the first word of a paragraph and the parts of a compound
-/// after an explicit hyphen are not hyphenated, as in TeX.
-fn inject_liang_hyphens(
+/// The second pass's hyphenation (tex.web §894): the word after each glue that TeX would try
+/// is looked up in the patterns and, if it has hyphen positions, rebuilt with discretionaries
+/// (§903, §913–§918), so ligatures and kerns change where the hyphen splits them.
+fn hyphenate_paragraph(
     work: &[HItem],
     hdict: &HyphenationDict,
     fonts: &FontSystem,
     params: &ParagraphParams,
+    eqtb: Option<&Eqtb>,
 ) -> Vec<HItem> {
     let mut out = Vec::with_capacity(work.len() + 32);
     let mut i = 0usize;
-    let mut after_glue = false;
-
     while i < work.len() {
-        match &work[i] {
-            HItem::Glue { .. } => {
-                after_glue = true;
-                out.push(work[i].clone());
-                i += 1;
-                continue;
+        let is_glue = matches!(work[i], HItem::Glue { .. });
+        out.push(work[i].clone());
+        i += 1;
+        if is_glue {
+            if let Some(word) = hyphenate_word_after(work, i, hdict, fonts, params, eqtb) {
+                out.extend(work[i..word.first].iter().cloned());
+                out.extend(word.items);
+                i = word.next;
             }
-            HItem::Glyph { ch, .. } if after_glue && !ch.is_ascii_alphabetic() => {
-                // Leading punctuation such as an opening quote or parenthesis.
-                out.push(work[i].clone());
-                i += 1;
-                continue;
-            }
-            HItem::Kern { .. } if after_glue => {
-                out.push(work[i].clone());
-                i += 1;
-                continue;
-            }
-            HItem::Glyph { ch, .. } if after_glue && ch.is_ascii_alphabetic() => {}
-            _ => {
-                after_glue = false;
-                out.push(work[i].clone());
-                i += 1;
-                continue;
-            }
-        }
-        after_glue = false;
-
-        let start = i;
-        let mut letters = String::new();
-        let mut letter_item_indices = Vec::new();
-        while i < work.len() {
-            match &work[i] {
-                HItem::Glyph { ch: c2, .. } if c2.is_ascii_alphabetic() => {
-                    letters.push(*c2);
-                    letter_item_indices.push(i);
-                    i += 1;
-                }
-                HItem::Kern { .. }
-                    if matches!(work.get(i + 1), Some(HItem::Glyph { ch: c3, .. }) if c3.is_ascii_alphabetic()) =>
-                {
-                    i += 1;
-                }
-                _ => break,
-            }
-        }
-        let followed_ok = !matches!(work.get(i), Some(HItem::Box(_)));
-        let breaks = if followed_ok {
-            hdict.hyphenate(
-                &letters,
-                params.left_hyphen_min.max(1),
-                params.right_hyphen_min.max(1),
-            )
-        } else {
-            Vec::new()
-        };
-        let mut next_brk = 0usize;
-        for idx in start..i {
-            if next_brk < breaks.len() && idx == letter_item_indices[breaks[next_brk]] {
-                if let HItem::Glyph {
-                    font,
-                    color_rgba,
-                    span,
-                    ..
-                } = &work[idx]
-                {
-                    let hyph_w = fonts.glyph(*font, b'-').width;
-                    out.push(HItem::Penalty {
-                        penalty: params.hyphen_penalty,
-                        width: hyph_w,
-                        flagged: true,
-                        hyphen_font: Some((*font, *color_rgba, *span)),
-                    });
-                }
-                next_brk += 1;
-            }
-            out.push(work[idx].clone());
         }
     }
     out
+}
+
+/// A hyphenated word: `items` replace `work[first..next]`.
+struct HyphenatedWord {
+    first: usize,
+    next: usize,
+    items: Vec<HItem>,
+}
+
+/// Color and source span of the item a reconstituted character came from.
+fn item_color_span(item: &HItem) -> (u32, SourceSpan) {
+    match item {
+        HItem::Glyph {
+            color_rgba, span, ..
+        } => (*color_rgba, *span),
+        other => (0x0000_00ff, item_span(other)),
+    }
+}
+
+/// tex.web §894–§903 for the word that starts at `work[s0]` (just after a glue node).
+fn hyphenate_word_after(
+    work: &[HItem],
+    s0: usize,
+    hdict: &HyphenationDict,
+    fonts: &FontSystem,
+    params: &ParagraphParams,
+    eqtb: Option<&Eqtb>,
+) -> Option<HyphenatedWord> {
+    let lc = |c: u8| -> u8 {
+        match eqtb {
+            Some(eq) => eq.code(CodeTable::LcCode, c as usize).clamp(0, 255) as u8,
+            None if c.is_ascii_alphabetic() => c.to_ascii_lowercase(),
+            None => 0,
+        }
+    };
+    let uc_hyph = eqtb.map_or(1, |eq| eq.count(CountReg::UCHYPH));
+    let l_hyf = params.left_hyphen_min.max(1);
+    let r_hyf = params.right_hyphen_min.max(1);
+    if l_hyf + r_hyf > 63 {
+        return None;
+    }
+
+    // §896: skip to node ha, the node before the first letter. An accented letter (a
+    // character Ferritex sets outside the font's 7-bit range) stands for TeX's \accent
+    // construction, which ends the search like its accent kern does.
+    let mut s = s0;
+    let hf = loop {
+        let (c, font) = match work.get(s)? {
+            HItem::Glyph {
+                lig: Some(lg), font, ..
+            } => match lg.chars.first() {
+                Some(&c) => (c, *font),
+                None => {
+                    s += 1;
+                    continue;
+                }
+            },
+            HItem::Glyph {
+                ch, tfm_code, font, ..
+            } if ch.is_ascii() => (*tfm_code, *font),
+            HItem::Kern {
+                explicit: false, ..
+            } => {
+                s += 1;
+                continue;
+            }
+            _ => return None,
+        };
+        let l = lc(c);
+        if l != 0 {
+            if l == c || uc_hyph > 0 {
+                break font;
+            }
+            return None;
+        }
+        s += 1;
+    };
+    let hyf_char = crate::ligkern::hyphen_char(hf, fonts)?;
+    let ha = s - 1;
+    let tfm = fonts.tfm_for_key(hf);
+    let font_bchar = tfm.boundary_char();
+
+    // §897–§898: the letters into hu and hc.
+    let mut r = Reconstitutor::new(tfm, hf.size_sp);
+    let mut hc = [0u8; 66];
+    let mut src = [ha; 66];
+    let mut hn = 0usize;
+    let mut hb: Option<usize> = None;
+    let mut hyf_bchar = NON_CHAR;
+    'word: loop {
+        match work.get(s) {
+            Some(HItem::Glyph {
+                lig: None,
+                ch,
+                tfm_code,
+                font,
+                ..
+            }) if ch.is_ascii() => {
+                if *font != hf {
+                    break;
+                }
+                let c = *tfm_code;
+                hyf_bchar = c as u16;
+                let l = lc(c);
+                if l == 0 || hn == 63 {
+                    break;
+                }
+                hb = Some(s);
+                hn += 1;
+                r.hu[hn] = c as u16;
+                hc[hn] = l;
+                src[hn] = s;
+                hyf_bchar = NON_CHAR;
+            }
+            Some(HItem::Glyph {
+                lig: Some(lg), font, ..
+            }) => {
+                if *font != hf {
+                    break;
+                }
+                let mut j = hn;
+                if let Some(&c0) = lg.chars.first() {
+                    hyf_bchar = c0 as u16;
+                }
+                for &c in lg.chars.iter() {
+                    let l = lc(c);
+                    if l == 0 || j == 63 {
+                        break 'word;
+                    }
+                    j += 1;
+                    r.hu[j] = c as u16;
+                    hc[j] = l;
+                    src[j] = s;
+                }
+                hb = Some(s);
+                hn = j;
+                hyf_bchar = if lg.right_hit { font_bchar } else { NON_CHAR };
+            }
+            Some(HItem::Kern {
+                explicit: false, ..
+            }) => {
+                hb = Some(s);
+                hyf_bchar = font_bchar;
+            }
+            _ => break,
+        }
+        s += 1;
+    }
+
+    // §899: the nodes after the word must permit hyphenation.
+    if hn < l_hyf + r_hyf {
+        return None;
+    }
+    let hb = hb?;
+    loop {
+        match work.get(s) {
+            None
+            | Some(HItem::Kern { explicit: true, .. })
+            | Some(HItem::Glue { .. })
+            | Some(HItem::Penalty { .. })
+            | Some(HItem::VAdjust { .. }) => break,
+            Some(HItem::Glyph { .. }) | Some(HItem::Kern { .. }) => s += 1,
+            Some(HItem::Box(_)) | Some(HItem::Disc { .. }) => return None,
+        }
+    }
+
+    // §923 and §902: hyphen positions from the exceptions and patterns.
+    let letters: String = hc[1..=hn].iter().map(|&c| c as char).collect();
+    let breaks = hdict.hyphenate(&letters, l_hyf, r_hyf);
+    if breaks.is_empty() {
+        return None;
+    }
+    for b in breaks {
+        r.hyf[b] = 1;
+    }
+
+    // §903: the character or ligature before the word joins the reconstruction when it is
+    // in the same font (it may form ligatures or kerns with the first letter).
+    let left_boundary = |r: &mut Reconstitutor| {
+        r.hu[0] = NON_CHAR;
+        r.init_lig = false;
+        r.init_list.clear();
+    };
+    let (j0, first) = match &work[ha] {
+        HItem::Glyph {
+            lig: None,
+            ch,
+            tfm_code,
+            font,
+            ..
+        } if ch.is_ascii() => {
+            if *font != hf {
+                left_boundary(&mut r);
+                (0, ha + 1)
+            } else {
+                r.init_list = vec![(*tfm_code, 0)];
+                r.init_lig = false;
+                r.hu[0] = *tfm_code as u16;
+                (0, ha)
+            }
+        }
+        HItem::Glyph {
+            lig: Some(lg),
+            tfm_code,
+            font,
+            ..
+        } => {
+            if *font != hf {
+                left_boundary(&mut r);
+                (0, ha + 1)
+            } else {
+                r.init_list = lg.chars.iter().map(|&c| (c, 0)).collect();
+                r.init_lig = true;
+                r.init_lft = lg.left_hit;
+                r.hu[0] = *tfm_code as u16;
+                if r.init_list.is_empty() && r.init_lft {
+                    // A ligature will be reconstructed from scratch.
+                    r.hu[0] = NON_CHAR;
+                    r.init_lig = false;
+                }
+                (0, ha)
+            }
+        }
+        _ => {
+            // No punctuation found; look for a left boundary.
+            if matches!(work.get(ha + 1), Some(HItem::Glyph { lig: Some(lg), .. }) if lg.left_hit) {
+                left_boundary(&mut r);
+                (0, ha + 1)
+            } else {
+                (1, ha + 1)
+            }
+        }
+    };
+    let nodes = r.hyphenate_word(j0, hn, hyf_bchar, hyf_char);
+    let mut items = Vec::with_capacity(nodes.len() + 4);
+    lk_to_hitems(nodes, hf, fonts, &mut items, &|k| item_color_span(&work[src[k.min(hn)]]));
+    Some(HyphenatedWord {
+        first,
+        next: hb + 1,
+        items,
+    })
 }
 
 #[inline]
@@ -442,6 +587,10 @@ struct Totals {
 struct Active {
     /// Index of the first item of the line that starts at this breakpoint.
     start: usize,
+    /// Width of the post-break material that begins the line after a discretionary break,
+    /// and the left protrusion of its first character (tex.web §840 `break_width`).
+    start_w: i64,
+    start_lp: Option<Scaled>,
     line_num: usize,
     fitness: u8,
     hyphenated: bool,
@@ -504,7 +653,7 @@ fn try_knuth_plass(
                     }
                 }
             }
-            HItem::Kern { width } => {
+            HItem::Kern { width, .. } => {
                 t.w += width.sp() as i64;
                 if width.sp() != 0 {
                     cur_last_rp = Scaled::ZERO;
@@ -520,7 +669,8 @@ fn try_knuth_plass(
                 // Infinite shrinkability is not allowed in paragraphs (§826): treat it as finite.
                 t.sh += spec.shrink.sp() as i64;
             }
-            HItem::Penalty { .. } | HItem::VAdjust { .. } => {}
+            // A discretionary's no-break text is the items after it (§869).
+            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
         }
         cum[i + 1] = t;
         last_rp_before[i + 1] = cur_last_rp;
@@ -533,6 +683,8 @@ fn try_knuth_plass(
     let mut passive: Vec<Passive> = Vec::new();
     let mut active: Vec<Active> = vec![Active {
         start: 0,
+        start_w: 0,
+        start_lp: None,
         line_num: 0,
         fitness: 2,
         hyphenated: false,
@@ -544,23 +696,28 @@ fn try_knuth_plass(
         if !is_legal_breakpoint(work, b) {
             continue;
         }
-        let (pi, pen_w, flagged, hyph_rp) = match &work[b] {
-            HItem::Penalty {
-                penalty,
-                width,
-                flagged,
-                hyphen_font,
-            } => {
-                let hrp = match hyphen_font {
-                    Some((hfk, _, _)) if use_protrude && *flagged => {
-                        glyph_protrusion_sp('-', *hfk, *width, false, fonts, eqtb)
+        // §869: a discretionary break costs \hyphenpenalty, or \exhyphenpenalty when its
+        // pre-break text is empty, and the line then ends with that text.
+        let (pi, pen_w, flagged, brk_rp) = match &work[b] {
+            HItem::Penalty { penalty } => (*penalty, 0i64, false, None),
+            HItem::Disc { pre, .. } => {
+                let pi = if pre.is_empty() { params.ex_hyphen_penalty } else { params.hyphen_penalty };
+                let rp = match pre.last() {
+                    Some(HItem::Glyph { ch, font, width, .. }) if use_protrude => {
+                        Some(glyph_protrusion_sp(*ch, *font, *width, false, fonts, eqtb))
                     }
-                    _ => Scaled::ZERO,
+                    Some(_) => Some(Scaled::ZERO),
+                    None => None,
                 };
-                (*penalty, *width, *flagged, hrp)
+                (pi, list_width(pre), true, rp)
             }
-            _ => (0, Scaled::ZERO, false, Scaled::ZERO),
+            _ => (0, 0i64, false, None),
         };
+        // §831: an infinite penalty forbids the break, a very negative one forces it.
+        if pi >= 10_000 {
+            continue;
+        }
+        let pi = pi.max(EJECT_PENALTY);
         // The paragraph's final break counts as hyphenated for \finalhyphendemerits (§873).
         let is_final = b + 1 == n && pi <= EJECT_PENALTY;
         let hyphenated_break = flagged || is_final;
@@ -577,15 +734,19 @@ fn try_knuth_plass(
             }
             let line_num = a.line_num + 1;
             let (width, _) = params.line_shape(line_num);
-            let lp = if use_protrude { item_lp[a.start] } else { Scaled::ZERO };
-            let st: [i64; 4] = core::array::from_fn(|k| cum[b].st[k] - cum[a.start].st[k] + background.st[k]);
-            let has_infinite = st[1] != 0 || st[2] != 0 || st[3] != 0;
-            let rp = if use_protrude && !has_infinite && a.start < b {
-                if flagged { hyph_rp } else { last_rp_before[b] }
+            let lp = if use_protrude {
+                a.start_lp.unwrap_or(item_lp[a.start])
             } else {
                 Scaled::ZERO
             };
-            let natural = cum[b].w - cum[a.start].w + pen_w.sp() as i64 - lp.sp() as i64 - rp.sp() as i64;
+            let st: [i64; 4] = core::array::from_fn(|k| cum[b].st[k] - cum[a.start].st[k] + background.st[k]);
+            let has_infinite = st[1] != 0 || st[2] != 0 || st[3] != 0;
+            let rp = if use_protrude && !has_infinite && a.start < b {
+                brk_rp.unwrap_or(last_rp_before[b])
+            } else {
+                Scaled::ZERO
+            };
+            let natural = a.start_w + cum[b].w - cum[a.start].w + pen_w - lp.sp() as i64 - rp.sp() as i64;
             let shrink = cum[b].sh - cum[a.start].sh + background.sh;
             let shortfall = width.sp() as i64 - natural;
 
@@ -663,7 +824,15 @@ fn try_knuth_plass(
         let mut new_nodes = Vec::new();
         if minimum < AWFUL_BAD {
             let limit = minimum + (params.adj_demerits as i64).abs();
-            let next_start = skip_discardables_from(work, b);
+            let (next_start, post) = after_break(work, b);
+            let start_w = list_width(post);
+            let start_lp = match post.first() {
+                Some(HItem::Glyph { ch, font, width, .. }) if use_protrude => {
+                    Some(glyph_protrusion_sp(*ch, *font, *width, true, fonts, eqtb))
+                }
+                Some(_) => Some(Scaled::ZERO),
+                None => None,
+            };
             for ((fit, _), total, ai) in &best {
                 if *total > limit {
                     continue;
@@ -676,6 +845,8 @@ fn try_knuth_plass(
                 });
                 new_nodes.push(Active {
                     start: next_start,
+                    start_w,
+                    start_lp,
                     line_num: a.line_num + 1,
                     fitness: *fit,
                     hyphenated: flagged,
@@ -724,32 +895,71 @@ fn try_knuth_plass(
     Some(breaks)
 }
 
+/// Where TeX may break (tex.web §866–§869): at glue after a character, box, discretionary or
+/// font kern; at an explicit kern followed by glue (`kern_break`); at a penalty below 10000;
+/// at a discretionary.
 fn is_legal_breakpoint(work: &[HItem], idx: usize) -> bool {
-    match work[idx] {
-        HItem::Penalty { penalty, .. } => penalty < 10_000,
+    match &work[idx] {
+        HItem::Penalty { penalty } => *penalty < 10_000,
         HItem::Glue { .. } => {
             idx > 0
                 && matches!(
                     work[idx - 1],
-                    HItem::Glyph { .. } | HItem::Box(_) | HItem::Kern { .. }
+                    HItem::Glyph { .. }
+                        | HItem::Box(_)
+                        | HItem::Disc { .. }
+                        | HItem::Kern { explicit: false, .. }
                 )
         }
+        HItem::Kern { explicit: true, .. } => matches!(work.get(idx + 1), Some(HItem::Glue { .. })),
+        HItem::Disc { .. } => true,
         _ => false,
     }
 }
 
+/// The index after the glue, penalties and explicit kerns that follow `work[break_idx]`:
+/// they disappear at a line break (§837, §879).
 fn skip_discardables_from(work: &[HItem], break_idx: usize) -> usize {
     let mut j = break_idx + 1;
     while j < work.len() {
         match work[j] {
-            HItem::Glue { .. }
-            | HItem::Penalty {
-                flagged: false, ..
-            } => j += 1,
+            HItem::Glue { .. } | HItem::Penalty { .. } | HItem::Kern { explicit: true, .. } => j += 1,
             _ => break,
         }
     }
     j
+}
+
+/// Where the line after a break at `work[b]` starts, and the post-break text it begins with
+/// (§840): after a discretionary its no-break text is skipped, and discardable items after
+/// that only when the post-break text is empty.
+fn after_break(work: &[HItem], b: usize) -> (usize, &[HItem]) {
+    match &work[b] {
+        HItem::Disc {
+            post, replace_count, ..
+        } => {
+            let last = (b + *replace_count as usize).min(work.len() - 1);
+            if post.is_empty() {
+                (skip_discardables_from(work, last), &[])
+            } else {
+                (last + 1, post.as_slice())
+            }
+        }
+        _ => (skip_discardables_from(work, b), &[]),
+    }
+}
+
+/// Natural width of a discretionary's pre- or post-break list.
+fn list_width(items: &[HItem]) -> i64 {
+    items
+        .iter()
+        .map(|it| match it {
+            HItem::Glyph { width, .. } | HItem::Kern { width, .. } => width.sp() as i64,
+            HItem::Box(b) => b.width.sp() as i64,
+            HItem::Glue { spec, .. } => spec.width.sp() as i64,
+            _ => 0,
+        })
+        .sum()
 }
 
 fn greedy_fallback_breaks(work: &[HItem], line_width: Scaled) -> Vec<(usize, usize)> {
@@ -759,7 +969,7 @@ fn greedy_fallback_breaks(work: &[HItem], line_width: Scaled) -> Vec<(usize, usi
     let mut i = 0usize;
     while i < work.len() {
         if is_legal_breakpoint(work, i) {
-            if let HItem::Penalty { penalty, .. } = work[i] {
+            if let HItem::Penalty { penalty } = work[i] {
                 if penalty <= -10_000 {
                     let next = skip_discardables_from(work, i);
                     out.push((i, next));
@@ -772,14 +982,14 @@ fn greedy_fallback_breaks(work: &[HItem], line_width: Scaled) -> Vec<(usize, usi
             last_legal = Some(i);
         }
         let item_w = match &work[i] {
-            HItem::Glyph { width, .. } | HItem::Kern { width } => *width,
+            HItem::Glyph { width, .. } | HItem::Kern { width, .. } => *width,
             HItem::Box(b) => b.width,
             HItem::Glue { spec, .. } => spec.width,
             _ => Scaled::ZERO,
         };
         if cur_w + item_w.sp() as i64 > line_width.sp() as i64 {
             if let Some(lb) = last_legal {
-                let next = skip_discardables_from(work, lb);
+                let (next, _) = after_break(work, lb);
                 out.push((lb, next));
                 cur_w = 0;
                 last_legal = None;
@@ -814,29 +1024,21 @@ fn materialize_lines(
     let (ls, rs, _) = params.effective_skips();
     let mut lines = Vec::with_capacity(breaks.len());
     let mut start = 0usize;
+    // The post-break text of the discretionary the previous line broke at (§882).
+    let mut prev_post: &[HItem] = &[];
 
     for (line_idx, &(break_idx, next_start)) in breaks.iter().enumerate() {
         let is_last_line = line_idx + 1 == breaks.len();
         let (line_width, hang_left) = params.line_shape(line_idx + 1);
 
-        // Check if this line broke specifically at a discretionary Liang hyphen!
-        let broken_hyphen = if break_idx < work.len() {
-            match &work[break_idx] {
-                HItem::Penalty {
-                    width,
-                    flagged: true,
-                    hyphen_font: Some((fk, col, sp)),
-                    ..
-                } => Some((*width, *fk, *col, *sp)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
         // The break item itself is not part of the line; glue before a penalty break stays
-        // (so \hfil\break and \parfillskip work as in TeX).
+        // (so \hfil\break and \parfillskip work as in TeX). A line broken at a discretionary
+        // ends with its pre-break text, and the next one starts with its post-break text.
         let end = break_idx.min(work.len()).max(start);
+        let (brk_pre, brk_post): (&[HItem], &[HItem]) = match work.get(break_idx) {
+            Some(HItem::Disc { pre, post, .. }) => (pre.as_slice(), post.as_slice()),
+            _ => (&[], &[]),
+        };
 
         let mut vadjusts = Vec::new();
         for item in &work[start..next_start.min(work.len())] {
@@ -845,8 +1047,13 @@ fn materialize_lines(
             }
         }
 
-        let slice = &work[start..end];
-        let mut nat_w = broken_hyphen.map_or(Scaled::ZERO, |(hw, _, _, _)| hw);
+        let slice: Vec<&HItem> = prev_post
+            .iter()
+            .chain(work[start..end].iter())
+            .chain(brk_pre.iter())
+            .collect();
+        prev_post = brk_post;
+        let mut nat_w = Scaled::ZERO;
         // Stretch and shrink by order (normal, fil, fill, filll), including \leftskip/\rightskip.
         let mut st = [0i64; 4];
         let mut sh = [0i64; 4];
@@ -857,7 +1064,7 @@ fn materialize_lines(
         let mut tot_exp_stretch = Scaled::ZERO;
         let mut tot_exp_shrink = Scaled::ZERO;
 
-        for item in slice {
+        for &item in &slice {
             match item {
                 HItem::Glyph {
                     ch, font, width, ..
@@ -881,7 +1088,7 @@ fn materialize_lines(
                         }
                     }
                 }
-                HItem::Kern { width } => nat_w += *width,
+                HItem::Kern { width, .. } => nat_w += *width,
                 HItem::Box(b) => nat_w += b.width,
                 HItem::Glue { spec, .. } => {
                     nat_w += spec.width;
@@ -910,15 +1117,11 @@ fn materialize_lines(
         };
 
         let rp_sp = if use_protrude && !is_last_line && fil_stretch.sp() == 0 {
-            if let Some((hw, hfk, _, _)) = broken_hyphen {
-                glyph_protrusion_sp('-', hfk, hw, false, fonts, eqtb)
-            } else {
-                match slice.last() {
-                    Some(HItem::Glyph {
-                        ch, font, width, ..
-                    }) => glyph_protrusion_sp(*ch, *font, *width, false, fonts, eqtb),
-                    _ => Scaled::ZERO,
-                }
+            match slice.last() {
+                Some(HItem::Glyph {
+                    ch, font, width, ..
+                }) => glyph_protrusion_sp(*ch, *font, *width, false, fonts, eqtb),
+                _ => Scaled::ZERO,
             }
         } else {
             Scaled::ZERO
@@ -961,7 +1164,7 @@ fn materialize_lines(
 
         let mut total_glyph_delta = Scaled::ZERO;
         if line_expand_permille != 0 {
-            for item in slice {
+            for &item in &slice {
                 if let HItem::Glyph {
                     ch, font, width, ..
                 } = item
@@ -1048,7 +1251,7 @@ fn materialize_lines(
             }
         };
 
-        for item in slice {
+        for &item in &slice {
             match item {
                 HItem::Glyph {
                     ch,
@@ -1104,7 +1307,7 @@ fn materialize_lines(
                     run_w += eff_width;
                     cursor_x += eff_width;
                 }
-                HItem::Kern { width } => {
+                HItem::Kern { width, .. } => {
                     flush_run(
                         &mut elements,
                         &mut run_text,
@@ -1146,35 +1349,6 @@ fn materialize_lines(
                     cursor_x += b.width;
                 }
                 _ => {}
-            }
-        }
-
-        // Append visible `'-'` glyph when this line broke at a Liang discretionary hyphen!
-        if let Some((hw, hfont, hcol, hspan)) = broken_hyphen {
-            if !run_text.is_empty() && run_font == hfont && run_color == hcol {
-                run_text.push('-');
-                run_w += hw;
-                cursor_x += hw;
-            } else {
-                flush_run(
-                    &mut elements,
-                    &mut run_text,
-                    run_x,
-                    run_w,
-                    run_font,
-                    run_color,
-                    run_span,
-                );
-                elements.push(LayoutElement::GlyphRun {
-                    x: cursor_x,
-                    baseline_y: Scaled::ZERO,
-                    text: "-".to_string(),
-                    font: hfont,
-                    width: hw,
-                    color_rgba: hcol,
-                    span: hspan,
-                });
-                cursor_x += hw;
             }
         }
 
@@ -1246,10 +1420,83 @@ mod tests {
                     depth: Scaled::from_pt_f64(2.0),
                     color_rgba: 0x0000_00ff,
                     span: SourceSpan::default(),
+                    lig: None,
                 });
             }
         }
         out
+    }
+
+    fn line_texts(lines: &[BrokenLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| {
+                l.elements
+                    .iter()
+                    .filter_map(|e| match e {
+                        LayoutElement::GlyphRun { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_break_at_a_discretionary_takes_its_pre_and_post_break_text() {
+        let fk = FontKey::default();
+        let g = |c: char| make_text_hitems(&c.to_string(), fk).remove(0);
+        // "aaaa" + \discretionary{x-}{y}{z} + " bbbb cccc": a break at the discretionary
+        // ends line 1 with "x-" and starts line 2 with "y"; "z" is left out (§882).
+        let mut items = make_text_hitems("aaaa", fk);
+        items.push(HItem::Disc {
+            pre: vec![g('x'), g('-')],
+            post: vec![g('y')],
+            replace_count: 1,
+        });
+        items.push(g('z'));
+        items.extend(make_text_hitems(" bbbb cccc", fk));
+        let params = ParagraphParams {
+            hsize: Scaled::from_pt_f64(30.0),
+            first_line_indent: Scaled::ZERO,
+            pretolerance: -1,
+            tolerance: 10_000,
+            ..ParagraphParams::default()
+        };
+        let lines = break_paragraph(&items, &params, None, None);
+        assert_eq!(line_texts(&lines), ["aaaax-", "y bbbb", "cccc"]);
+        // Unbroken, the discretionary shows its no-break text.
+        let wide = ParagraphParams {
+            hsize: Scaled::from_pt_f64(200.0),
+            ..params
+        };
+        let lines = break_paragraph(&items, &wide, None, None);
+        assert_eq!(line_texts(&lines), ["aaaaz bbbb cccc"]);
+    }
+
+    #[test]
+    fn explicit_kerns_break_before_glue_and_vanish_at_the_line_start() {
+        // tex.web §866 `kern_break` and §879: "aaaa\kern3pt bbbb" breaks at the kern, which
+        // is discarded; a font kern (not explicit) is not a breakpoint.
+        let fk = FontKey::default();
+        let mut items = make_text_hitems("aaaa", fk);
+        items.push(HItem::Kern {
+            width: Scaled::from_pt_f64(3.0),
+            explicit: true,
+        });
+        items.extend(make_text_hitems(" bbbb", fk));
+        let params = ParagraphParams {
+            hsize: Scaled::from_pt_f64(24.0),
+            first_line_indent: Scaled::ZERO,
+            pretolerance: 10_000,
+            ..ParagraphParams::default()
+        };
+        let lines = break_paragraph(&items, &params, None, None);
+        assert_eq!(line_texts(&lines), ["aaaa", "bbbb"]);
+        // The kern is not part of the first line: it is as wide as its four glyphs.
+        let glyph_w = Scaled::from_pt_f64(5.0);
+        assert_eq!(lines[0].width, glyph_w + glyph_w + glyph_w + glyph_w);
     }
 
     #[test]

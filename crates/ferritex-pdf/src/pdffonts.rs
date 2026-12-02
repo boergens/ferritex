@@ -304,7 +304,12 @@ impl<'a> PdfFonts<'a> {
         if let Some(r) = self.memo.get(&key) {
             return *r;
         }
-        let text = ch.to_string();
+        // Text extraction gives a ligature's letters (as pdfTeX's ToUnicode does for the
+        // `fi`, `ffl`, ... glyphs).
+        let text = match ligature_letters(ch) {
+            Some(letters) => letters.to_string(),
+            None => ch.to_string(),
+        };
         // Math layout still places big operators and radicals like baseline glyphs, while the
         // cmex/cmsy versions hang below the baseline (TeX centres them on the axis). Until math
         // layout does that, take these few from the Symbol font, which sits on the baseline.
@@ -366,6 +371,20 @@ impl<'a> PdfFonts<'a> {
     /// over the base, shifted for the slant, and raised by the difference between the base's
     /// height and the x-height. Heights come from the TFM when the font is Computer Modern.
     fn compose(&mut self, fi: usize, ch: char) -> Option<Resolved> {
+        if let Some(letters) = ligature_letters(ch) {
+            // A font without the ligature glyph (Times has no ff, ffi, ffl): its letters side
+            // by side, as the virtual font does.
+            let font = &mut self.embedded[fi];
+            let mut glyphs = Vec::new();
+            let mut x = 0.0;
+            for l in letters.chars() {
+                let name = l.to_string();
+                let code = font.code_for(&name, &name)?;
+                glyphs.push(Placed { font: fi, code, dx: x, dy: 0.0 });
+                x += font.width(&name);
+            }
+            return Some(Resolved { glyphs, advance: x });
+        }
         if matches!(ch, 'Ł' | 'ł') {
             let base = if ch == 'Ł' { "L" } else { "l" };
             let font = &mut self.embedded[fi];
@@ -692,6 +711,18 @@ fn fmt_num(v: f64) -> String {
     } else {
         format!("{r}")
     }
+}
+
+/// The letters of a Unicode f-ligature (what TeX's ligatures ff, fi, fl, ffi, ffl are set as).
+pub(crate) fn ligature_letters(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        _ => return None,
+    })
 }
 
 /// A ToUnicode CMap (Adobe Technical Note #5411) for one-byte codes.

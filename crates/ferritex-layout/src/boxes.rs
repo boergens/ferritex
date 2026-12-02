@@ -64,9 +64,22 @@ pub struct LayoutBox {
     pub span: SourceSpan,
 }
 
+/// The characters a ligature was made from (tex.web §143 `lig_ptr`) and whether it was formed
+/// with the left or right boundary character (its `subtype`, used when hyphenating, §898).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LigatureChars {
+    /// Character codes in the ligature's font.
+    pub chars: Box<[u8]>,
+    pub left_hit: bool,
+    pub right_hit: bool,
+}
+
 /// Horizontal list item fed into the Knuth–Plass paragraph breaker.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HItem {
+    /// A character, or a ligature (tex.web §143) when `lig` is set: then `tfm_code` is the
+    /// ligature character, `ch` its Unicode form (U+FB01 for `fi`, “ for ``), and `lig` the
+    /// original characters, which hyphenation works on.
     Glyph {
         ch: char,
         tfm_code: u8,
@@ -76,10 +89,14 @@ pub enum HItem {
         depth: Scaled,
         color_rgba: u32,
         span: SourceSpan,
+        lig: Option<Box<LigatureChars>>,
     },
     Box(LayoutBox),
+    /// A kern; `explicit` for `\kern`, `\/` and kerns the layout adds itself, not for the
+    /// font kerns of the lig/kern program (TeX's `subtype` `explicit` vs `normal`, §155).
     Kern {
         width: Scaled,
+        explicit: bool,
     },
     Glue {
         spec: GlueSpec,
@@ -87,9 +104,13 @@ pub enum HItem {
     },
     Penalty {
         penalty: i32,
-        width: Scaled,
-        flagged: bool,
-        hyphen_font: Option<(FontKey, u32, SourceSpan)>,
+    },
+    /// A discretionary (tex.web §145): a line broken here ends with `pre` and the next one
+    /// starts with `post`; the `replace_count` items that follow it are left out then.
+    Disc {
+        pre: Vec<HItem>,
+        post: Vec<HItem>,
+        replace_count: u16,
     },
     /// Mid-paragraph `\vspace` (`\vadjust` in TeX): injected immediately below the broken line.
     VAdjust {
