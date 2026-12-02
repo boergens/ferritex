@@ -206,6 +206,14 @@ pub fn run_ferritex_build(
     )
 }
 
+/// "exit 1", or "killed by a signal" when the process has no exit code.
+pub fn exit_text(run: &ProcessRun) -> String {
+    match run.exit_code {
+        Some(c) => format!("exit {c}"),
+        None => "killed by a signal".to_string(),
+    }
+}
+
 /// First non-empty line of stderr, else of stdout (for reporting a failed child process).
 pub fn first_output_line(run: &ProcessRun) -> String {
     run.stderr

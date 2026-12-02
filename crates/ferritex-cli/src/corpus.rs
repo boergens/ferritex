@@ -21,7 +21,7 @@ use ferritex_pdf::write_pdf_with_fonts;
 use ferritex_render::serialize_live_delta_json_with_vfs;
 use ferritex_vfs::native::NativeVfs;
 use ferritex_vfs::{MemoryVfs, VirtualFileSystem};
-use ferritex_vm::VmDiagnostic;
+use ferritex_vm::{Severity, VmDiagnostic};
 
 use reference::{Fidelity, PdflatexRun, ProcessRun};
 
@@ -34,8 +34,8 @@ use reference::{Fidelity, PdflatexRun, ProcessRun};
 pub const EDIT_LATENCY_TARGET_MS: f64 = 100.0;
 
 /// Whether a diagnostic counts as an error (fails a paper) rather than a warning (reported).
-pub fn is_error(_d: &VmDiagnostic) -> bool {
-    true
+pub fn is_error(d: &VmDiagnostic) -> bool {
+    d.severity == Severity::Error
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,7 +50,11 @@ impl DiagnosticCounts {
     pub fn from_diagnostics(diags: &[VmDiagnostic]) -> Self {
         let mut c = Self::default();
         for d in diags {
-            let text = format!("l.{}: {}", d.span.line, d.message);
+            let text = if d.file.is_empty() {
+                format!("l.{}: {}", d.span.line, d.message)
+            } else {
+                format!("{}:{}: {}", d.file, d.span.line, d.message)
+            };
             if is_error(d) {
                 c.errors += 1;
                 c.first_error.get_or_insert(text);
@@ -108,6 +112,15 @@ impl EditSample {
     pub fn total_ms(&self) -> f64 {
         self.compile_ms + self.svg_ms
     }
+}
+
+/// A fresh engine set up like `ferritex build <main_file>` sets up its own (`\jobname`, the file
+/// name in diagnostics), so in-process and child-process runs see the same document.
+pub fn new_engine(vfs: &dyn VirtualFileSystem, main_file: &str) -> IncrementalEngine {
+    let mut engine = IncrementalEngine::new(vfs);
+    engine.jobname = main_file.trim_end_matches(".tex").to_string();
+    engine.main_file_name = main_file.to_string();
+    engine
 }
 
 /// Render the live-preview delta (SVG of the dirty pages + JSON) and return its time in µs.
@@ -979,7 +992,9 @@ pub struct CorpusOptions {
 #[derive(Clone, Debug)]
 pub struct ReferenceResult {
     pub pdflatex: Result<PdflatexRun, String>,
+    /// `ferritex build` writes its PDF even when it reports errors, and then exits 1.
     pub ferritex_build: Result<ProcessRun, String>,
+    pub ferritex_pdf_written: bool,
     pub fidelity: Option<Fidelity>,
 }
 
@@ -1041,15 +1056,25 @@ impl PaperResult {
         }
         if let Some(r) = &self.reference {
             match &r.ferritex_build {
-                Ok(run) if run.success => {}
-                Ok(run) => out.push((
+                Ok(run) if !r.ferritex_pdf_written => out.push((
                     CAUSE_FTX_BUILD,
                     format!(
-                        "exit {:?}: {}",
-                        run.exit_code,
+                        "no PDF; {}: {}",
+                        reference::exit_text(run),
                         reference::first_output_line(run)
                     ),
                 )),
+                // Exit 1 after reporting the errors already counted above is not a second
+                // failure; a non-zero exit the in-process run does not explain is.
+                Ok(run) if !run.success && self.diagnostics.errors == 0 => out.push((
+                    CAUSE_FTX_BUILD,
+                    format!(
+                        "{} although the in-process run reported no errors: {}",
+                        reference::exit_text(run),
+                        reference::first_output_line(run)
+                    ),
+                )),
+                Ok(_) => {}
                 Err(e) => out.push((CAUSE_FTX_BUILD, e.clone())),
             }
             match &r.pdflatex {
@@ -1177,7 +1202,7 @@ pub fn evaluate_corpus(opts: &CorpusOptions) -> Result<CorpusSummary, String> {
 
 fn eval_in_process(spec: &CorpusPaperSpec, vfs: &dyn VirtualFileSystem) -> PaperResult {
     let t0 = Instant::now();
-    let mut engine = IncrementalEngine::new(vfs);
+    let mut engine = new_engine(vfs, "paper.tex");
     let engine_new_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cold_upd = engine.compile_cold(spec.main_tex.as_bytes(), vfs);
     let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
@@ -1207,7 +1232,7 @@ fn eval_in_process(spec: &CorpusPaperSpec, vfs: &dyn VirtualFileSystem) -> Paper
     let inc_upd = engine.compile_incremental(edited_tex.as_bytes(), vfs);
     let svg_us = time_svg_delta(&inc_upd, engine.pages(), vfs);
     let edit = EditSample::from_update(&inc_upd, svg_us);
-    let mut oracle_engine = IncrementalEngine::new(vfs);
+    let mut oracle_engine = new_engine(vfs, "paper.tex");
     oracle_engine.compile_cold(edited_tex.as_bytes(), vfs);
     let oracle = compare_with_cold(engine.pages(), oracle_engine.pages());
 
@@ -1244,6 +1269,7 @@ fn eval_reference(
         return ReferenceResult {
             pdflatex: Err(msg.clone()),
             ferritex_build: Err(msg),
+            ferritex_pdf_written: false,
             fidelity: None,
         };
     }
@@ -1252,8 +1278,9 @@ fn eval_reference(
         .map_err(|e| e.to_string());
 
     let ftx_pdf = ftx_dir.join("paper.pdf");
+    let ferritex_pdf_written = ftx_pdf.is_file();
     let fidelity = match &pdflatex {
-        Ok(run) if run.ok() && ftx_pdf.is_file() => Some(reference::compare_pdfs(
+        Ok(run) if run.ok() && ferritex_pdf_written => Some(reference::compare_pdfs(
             &ftx_pdf,
             &run.pdf_path,
             Some(in_process_pages),
@@ -1264,6 +1291,7 @@ fn eval_reference(
     ReferenceResult {
         pdflatex,
         ferritex_build,
+        ferritex_pdf_written,
         fidelity,
     }
 }
@@ -1355,8 +1383,12 @@ pub fn render_corpus_report(s: &CorpusSummary) -> String {
         );
         let _ = writeln!(
             o,
-            "            `ferritex build` exits 0; page count within {} of pdflatex's; word recall >= {} and precision >= {}",
+            "            `ferritex build` writes a PDF (exit 1 only for the errors counted above); page count within {} of pdflatex's;",
             reference::MAX_PAGE_COUNT_DIFF,
+        );
+        let _ = writeln!(
+            o,
+            "            word recall >= {} and precision >= {}",
             reference::MIN_TEXT_RECALL,
             reference::MIN_TEXT_PRECISION
         );
@@ -1544,11 +1576,13 @@ pub fn render_corpus_report(s: &CorpusSummary) -> String {
             .filter(|p| p.ok())
             .filter_map(|p| p.pass_ms.first().copied())
             .collect();
+        // Every run that wrote a PDF, including those that exited 1 after reporting errors.
         let ftx_build: Vec<f64> = s
             .results
             .iter()
-            .filter_map(|r| r.reference.as_ref()?.ferritex_build.as_ref().ok())
-            .filter(|b| b.success)
+            .filter_map(|r| r.reference.as_ref())
+            .filter(|x| x.ferritex_pdf_written)
+            .filter_map(|x| x.ferritex_build.as_ref().ok())
             .map(|b| b.wall_ms)
             .collect();
         let close = s
@@ -1790,6 +1824,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
             }),
+            ferritex_pdf_written: true,
             fidelity: Some(Fidelity {
                 ferritex_pages: Some(2),
                 pdflatex_pages: Some(3),
@@ -1820,6 +1855,36 @@ mod tests {
         assert!(report.contains("FAIL     Papers passing"), "{report}");
         assert!(report.contains(CAUSE_FTX_ERRORS));
         assert!(!report.contains("legacy PostScript"));
+    }
+
+    #[test]
+    fn only_error_diagnostics_count_as_errors() {
+        let diag = |severity, message: &str| VmDiagnostic {
+            severity,
+            message: message.into(),
+            file: "paper.tex".into(),
+            span: SourceSpan::new(ferritex_core::FileId::MAIN, 0, 1, 3),
+        };
+        let counts = DiagnosticCounts::from_diagnostics(&[
+            diag(Severity::Warning, "Package 'subcaption' is not supported"),
+            diag(Severity::Error, "Undefined control sequence \\dagger"),
+            diag(Severity::Error, "second error"),
+        ]);
+        assert_eq!(counts.errors, 2);
+        assert_eq!(counts.warnings, 1);
+        assert_eq!(
+            counts.first_error.as_deref(),
+            Some("paper.tex:3: Undefined control sequence \\dagger")
+        );
+        assert!(counts.first_warning.unwrap().contains("subcaption"));
+
+        let mut warned = fake_result("w/short");
+        warned.diagnostics = DiagnosticCounts {
+            warnings: 4,
+            first_warning: Some("paper.tex:2: Package 'subcaption' is not supported".into()),
+            ..Default::default()
+        };
+        assert!(warned.passed(), "warnings alone must not fail a paper");
     }
 
     #[test]

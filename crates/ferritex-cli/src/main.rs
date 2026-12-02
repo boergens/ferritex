@@ -502,7 +502,10 @@ fn cmd_bench(args: &[String]) {
     }
     let exe = std::env::current_exe().ok();
     let mut ftx_times = Vec::new();
+    // No PDF (or no process): nothing to time or compare.
     let mut ftx_failure: Option<String> = None;
+    // A PDF was written but the process exited non-zero (it reported errors).
+    let mut ftx_exit_note: Option<String> = None;
     let mut ftx_pdf: Option<PathBuf> = None;
     for run in 0..runs {
         let Some(exe) = &exe else {
@@ -517,14 +520,21 @@ fn cmd_bench(args: &[String]) {
             break;
         }
         match reference::run_ferritex_build(exe, &dir, "bench.tex", "bench.pdf") {
-            Ok(r) if r.success && dir.join("bench.pdf").is_file() => {
+            Ok(r) if dir.join("bench.pdf").is_file() => {
                 ftx_times.push(r.wall_ms);
                 ftx_pdf = Some(dir.join("bench.pdf"));
+                if !r.success && ftx_exit_note.is_none() {
+                    ftx_exit_note = Some(format!(
+                        "{}: {}",
+                        reference::exit_text(&r),
+                        reference::first_output_line(&r)
+                    ));
+                }
             }
             Ok(r) => {
                 ftx_failure = Some(format!(
-                    "exit {:?}: {}",
-                    r.exit_code,
+                    "no PDF written; {}: {}",
+                    reference::exit_text(&r),
                     reference::first_output_line(&r)
                 ));
                 break;
@@ -538,9 +548,13 @@ fn cmd_bench(args: &[String]) {
     match &ftx_failure {
         None => {
             println!(
-                "    ferritex build : {:>8.1} / {:>8.1} ms",
+                "    ferritex build : {:>8.1} / {:>8.1} ms{}",
                 min_of(&ftx_times),
-                reference::median(&ftx_times)
+                reference::median(&ftx_times),
+                ftx_exit_note
+                    .as_deref()
+                    .map(|n| format!("  (PDF written, but {n})"))
+                    .unwrap_or_default()
             );
             if let Some(p) = pdflatex_median {
                 println!(
@@ -559,7 +573,7 @@ fn cmd_bench(args: &[String]) {
     let _ = vfs.read_tfm("cmr10");
     let index_ms = index_t0.elapsed().as_secs_f64() * 1000.0;
     let t0 = Instant::now();
-    let mut engine = IncrementalEngine::new(&vfs);
+    let mut engine = corpus::new_engine(&vfs, "bench.tex");
     let engine_new_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cold_upd = engine.compile_cold(base_doc.as_bytes(), &vfs);
     let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
@@ -617,11 +631,12 @@ fn cmd_bench(args: &[String]) {
     );
     checks.push(Check::new(
         "Ferritex compiles the benchmark document without errors",
-        diags.errors == 0 && ftx_failure.is_none(),
-        match (&ftx_failure, &diags.first_error) {
-            (Some(f), _) => format!("`ferritex build` failed: {f}"),
-            (None, Some(e)) => format!("{} error(s), first: {e}", diags.errors),
-            (None, None) => format!("`ferritex build` exit 0, in-process {ftx_pages} pages"),
+        diags.errors == 0 && ftx_failure.is_none() && ftx_exit_note.is_none(),
+        match (&ftx_failure, &ftx_exit_note, &diags.first_error) {
+            (Some(f), _, _) => format!("`ferritex build` failed: {f}"),
+            (None, _, Some(e)) => format!("{} error(s), first: {e}", diags.errors),
+            (None, Some(n), None) => format!("`ferritex build` {n}"),
+            (None, None, None) => format!("`ferritex build` exit 0, in-process {ftx_pages} pages"),
         },
     ));
 
@@ -837,7 +852,7 @@ fn run_edit_variant(
     paper: &paper_gen::BenchPaper,
     vfs: &NativeVfs,
 ) -> (f64, usize, Vec<(String, corpus::EditSample, f64, corpus::OracleComparison)>) {
-    let mut engine = IncrementalEngine::new(vfs);
+    let mut engine = corpus::new_engine(vfs, "bench.tex");
     let cold = engine.compile_cold(paper.render().as_bytes(), vfs);
     let cold_ms = cold.stats.timings.total_compile_us as f64 / 1000.0;
     let pages = engine.pages().len();
@@ -847,7 +862,7 @@ fn run_edit_variant(
         let upd = engine.compile_incremental(src.as_bytes(), vfs);
         let svg_us = corpus::time_svg_delta(&upd, engine.pages(), vfs);
         let sample = corpus::EditSample::from_update(&upd, svg_us);
-        let mut oracle = IncrementalEngine::new(vfs);
+        let mut oracle = corpus::new_engine(vfs, "bench.tex");
         let oracle_upd = oracle.compile_cold(src.as_bytes(), vfs);
         let cold_same_ms = oracle_upd.stats.timings.total_compile_us as f64 / 1000.0;
         let cmp = corpus::compare_with_cold(engine.pages(), oracle.pages());
