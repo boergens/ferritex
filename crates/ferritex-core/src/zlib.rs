@@ -476,6 +476,24 @@ pub fn zlib_decompress(input: &[u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 
 /// Wrap raw bytes in a valid zlib stream of stored (uncompressed) blocks.
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_stored_and_compressed_parts_round_trip() {
+        let a = b"%!PS-AdobeFont-1.0: CMR10 ".repeat(40);
+        let b: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let c = vec![b'0'; 512];
+        let z = zlib_compress_parts(&[(&a, true), (&b, false), (&c, true)]);
+        let mut all = a.clone();
+        all.extend_from_slice(&b);
+        all.extend_from_slice(&c);
+        assert_eq!(zlib_decompress(&z).unwrap(), all);
+        assert!(z.len() < all.len());
+    }
+}
+
 pub fn zlib_wrap_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + (data.len() / 65535 + 1) * 5 + 6);
     // CMF = 0x78 (deflate, 32K window), FLG = 0x01 (0x7801 % 31 == 0)
@@ -496,9 +514,38 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
     out.push(0x78);
     out.push(0x9c);
     let mut enc = Encoder::new(data, BitWriter::new(out));
-    enc.run();
+    enc.run(true);
     let mut out = enc.w.finish();
     out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// One zlib stream holding the concatenation of `parts`, compressing the parts marked `true`
+/// and storing the others: the eexec-encrypted part of a Type 1 font program is
+/// incompressible, and searching it for matches only costs time.
+pub fn zlib_compress_parts(parts: &[(&[u8], bool)]) -> Vec<u8> {
+    let total: usize = parts.iter().map(|p| p.0.len()).sum();
+    let mut out = Vec::with_capacity(total + 64);
+    out.push(0x78);
+    out.push(0x9c);
+    let mut w = BitWriter::new(out);
+    let mut all = Vec::with_capacity(total);
+    for &(data, compress) in parts {
+        if data.is_empty() {
+            continue;
+        }
+        all.extend_from_slice(data);
+        if compress {
+            let mut enc = Encoder::new(data, w);
+            enc.run(false);
+            w = enc.w;
+        } else {
+            write_stored(&mut w, data, false);
+        }
+    }
+    write_stored(&mut w, &[], true);
+    let mut out = w.finish();
+    out.extend_from_slice(&adler32(&all).to_be_bytes());
     out
 }
 
@@ -818,7 +865,7 @@ impl<'a> Encoder<'a> {
 
     /// zlib-style lazy matching: a match found at `i - 1` is emitted only if the match at
     /// `i` is not longer.
-    fn run(&mut self) {
+    fn run(&mut self, last: bool) {
         let n = self.data.len();
         let mut i = 0;
         let mut pending: Option<(usize, usize)> = None;
@@ -855,7 +902,7 @@ impl<'a> Encoder<'a> {
         if let Some((plen, pdist)) = pending {
             self.matched(plen, pdist);
         }
-        self.flush_block(true);
+        self.flush_block(last);
     }
 
     fn flush_block(&mut self, last: bool) {

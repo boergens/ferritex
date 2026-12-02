@@ -124,6 +124,24 @@ fn write_pdf_inner(
     }
 
     // Content streams first (they decide which glyphs each font needs), then the fonts.
+    // Parse every font program the pages use up front, in parallel, in order of first use.
+    {
+        let mut tfms: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<ferritex_core::FontKey> = std::collections::HashSet::new();
+        for page in pages {
+            for el in &page.elements {
+                if let LayoutElement::GlyphRun { font, .. } = el {
+                    if seen.insert(*font) {
+                        let name = pf.run_tfm_name_pub(*font);
+                        if !tfms.contains(&name) {
+                            tfms.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        pf.preload(&tfms);
+    }
     let mut streams: Vec<(Vec<u8>, BTreeSet<usize>)> = Vec::with_capacity(pages.len());
     for page in pages {
         let mut used = BTreeSet::new();

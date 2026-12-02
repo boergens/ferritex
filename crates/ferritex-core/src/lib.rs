@@ -27,7 +27,7 @@ pub use graphics::{
     zlib_decompress, zlib_wrap_stored, ArrowKind, DashStyle, DecodedPngData, ExtractedPdfForm,
     GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, PdfImageData, VectorOp,
 };
-pub use zlib::{zlib_compress, zlib_decompress_limited, InflateError};
+pub use zlib::{zlib_compress, zlib_compress_parts, zlib_decompress_limited, InflateError};
 pub use hash::{det_hash128, det_hash64, DetHasher};
 pub use hyphen::HyphenationDict;
 pub use interner::{CsId, SymbolInterner};

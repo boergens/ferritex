@@ -18,6 +18,74 @@ use crate::type1::Type1Program;
 const FALLBACK_FAMILIES: &[&str] = &["cmmi", "cmsy", "cmr", "cmex", "msam", "msbm", "cmtt"];
 const CM_DESIGN_SIZES: &[u32] = &[5, 6, 7, 8, 9, 10, 12, 17];
 
+fn parse_font_program(ps: String, bytes: &[u8]) -> Option<(String, ParsedPfb, Type1Program)> {
+    let pfb = ParsedPfb::parse(bytes).ok()?;
+    let program = Type1Program::parse(&pfb)?;
+    Some((ps, pfb, program))
+}
+
+type FontFileBytes = Option<(String, std::sync::Arc<[u8]>)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<Option<(String, ParsedPfb, Type1Program)>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(files.len().max(1));
+    if threads <= 1 || files.len() < 2 {
+        return files.into_iter().map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b))).collect();
+    }
+    let chunk = files.len().div_ceil(threads);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|c| {
+                sc.spawn(move || {
+                    c.iter()
+                        .map(|f| f.as_ref().and_then(|(ps, b)| parse_font_program(ps.clone(), b)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("font parsing thread")).collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<Option<(String, ParsedPfb, Type1Program)>> {
+    files.into_iter().map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b))).collect()
+}
+
+/// The subsetted font program of `f`, packed for `/FontFile` (zlib, with the incompressible
+/// eexec part stored), and its Length1/2/3 (the decoded segment sizes, PDF 1.7 §9.9).
+fn packed_font_program(f: &EmbeddedFont) -> (Vec<u8>, usize, usize, usize) {
+    let keep: BTreeSet<String> = f.codes.iter().flatten().cloned().collect();
+    let (data, l1, l2, l3) = crate::type1::subset(&f.pfb, &keep)
+        .unwrap_or_else(|| (f.pfb.raw_stream.clone(), f.pfb.length1, f.pfb.length2, f.pfb.length3));
+    let (p1, rest) = data.split_at(l1.min(data.len()));
+    let (p2, p3) = rest.split_at(l2.min(rest.len()));
+    let packed = ferritex_core::zlib_compress_parts(&[(p1, true), (p2, false), (p3, true)]);
+    (packed, l1, l2, l3)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, usize)> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(fonts.len().max(1));
+    if threads <= 1 || fonts.len() < 2 {
+        return fonts.iter().map(packed_font_program).collect();
+    }
+    let chunk = fonts.len().div_ceil(threads);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = fonts
+            .chunks(chunk)
+            .map(|c| sc.spawn(move || c.iter().map(packed_font_program).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("font packing thread")).collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, usize)> {
+    fonts.iter().map(packed_font_program).collect()
+}
+
 struct EmbeddedFont {
     alias: String,
     ps_name: String,
@@ -121,6 +189,10 @@ impl<'a> PdfFonts<'a> {
         }
     }
 
+    pub(crate) fn run_tfm_name_pub(&self, key: FontKey) -> String {
+        self.run_tfm_name(key)
+    }
+
     /// The TFM a glyph run is set in (the real font behind a virtual font).
     fn run_tfm_name(&self, key: FontKey) -> String {
         let Some(fs) = self.fonts else {
@@ -144,11 +216,32 @@ impl<'a> PdfFonts<'a> {
         if let Some(r) = self.by_tfm.get(tfm) {
             return *r;
         }
-        let loaded = self.vfs.and_then(|v| v.read_pfb_for_tfm(tfm)).and_then(|(ps, bytes)| {
-            let pfb = ParsedPfb::parse(&bytes).ok()?;
-            let program = Type1Program::parse(&pfb)?;
-            Some((ps, pfb, program))
-        });
+        let parsed = self
+            .vfs
+            .and_then(|v| v.read_pfb_for_tfm(tfm))
+            .and_then(|(ps, bytes)| parse_font_program(ps, &bytes));
+        Some(self.insert_loaded(tfm, parsed)?)
+    }
+
+    /// Load the font programs of `tfms` (in this order) ahead of time, parsing them on all
+    /// cores; decrypting and reading the charstrings is most of the cost of a font.
+    pub fn preload(&mut self, tfms: &[String]) {
+        let Some(vfs) = self.vfs else { return };
+        let mut todo: Vec<(&String, Option<(String, std::sync::Arc<[u8]>)>)> = Vec::new();
+        for t in tfms {
+            if !self.by_tfm.contains_key(t.as_str()) && !todo.iter().any(|(n, _)| *n == t) {
+                todo.push((t, vfs.read_pfb_for_tfm(t)));
+            }
+        }
+        let parsed = parse_font_programs(
+            todo.iter().map(|(_, f)| f.as_ref().map(|(ps, b)| (ps.clone(), b.clone()))).collect(),
+        );
+        for ((t, _), p) in todo.iter().zip(parsed) {
+            self.insert_loaded(t, p);
+        }
+    }
+
+    fn insert_loaded(&mut self, tfm: &str, loaded: Option<(String, ParsedPfb, Type1Program)>) -> Option<usize> {
         let tfm_dims = self
             .vfs
             .and_then(|v| v.read_tfm(tfm))
@@ -468,6 +561,9 @@ impl<'a> PdfFonts<'a> {
             offsets.len() - 1
         };
         let mut ids = Vec::with_capacity(self.embedded.len());
+        // Subsetting, re-encrypting and compressing the font programs is independent per font
+        // and most of the PDF writer's time: do it on all cores.
+        let mut programs = packed_font_programs(&self.embedded).into_iter();
         for f in &self.embedded {
             // Subset tag: six capital letters derived from the glyph set (PDF 1.7 §9.6.4).
             let tag = {
@@ -537,12 +633,7 @@ impl<'a> PdfFonts<'a> {
             pdf.extend_from_slice(desc.as_bytes());
 
             offsets[file_id] = pdf.len();
-            let keep: BTreeSet<String> = f.codes.iter().flatten().cloned().collect();
-            let (data, l1, l2, l3) = crate::type1::subset(&f.pfb, &keep).unwrap_or_else(|| {
-                (f.pfb.raw_stream.clone(), f.pfb.length1, f.pfb.length2, f.pfb.length3)
-            });
-            // Length1/2/3 describe the decoded font program (PDF 1.7 §9.9).
-            let packed = ferritex_core::zlib_compress(&data);
+            let (packed, l1, l2, l3) = programs.next().expect("one program per font");
             let hdr = format!(
                 "{file_id} 0 obj\n<< /Length {} /Length1 {l1} /Length2 {l2} /Length3 {l3} /Filter /FlateDecode >>\nstream\n",
                 packed.len()
