@@ -384,6 +384,8 @@ impl CountReg {
     pub const LISTING_NO: usize = 4228;
     pub const APPENDIX_MODE: usize = 4229;
     pub const LETTERSPACE_PERMILLE: usize = 4230;
+    /// LaTeX's \flushbottom (1) or \raggedbottom (0): whether page glue stretches to \vsize.
+    pub const FLUSH_BOTTOM: usize = 4231;
     pub const TOTAL_SLOTS: usize = 4240;
 }
 

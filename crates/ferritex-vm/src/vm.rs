@@ -415,6 +415,8 @@ pub enum PrimId {
     ShowLists,
     TypeOut,
     Today,
+    FlushBottom,
+    RaggedBottom,
 }
 
 /// The largest primitive id this build knows, for validating format files.
@@ -428,7 +430,7 @@ pub fn max_primitive_id() -> u16 {
 
 impl PrimId {
     pub fn from_u16(v: u16) -> Option<Self> {
-        if v >= 1 && v <= (Self::Today as u16) {
+        if v >= 1 && v <= (Self::RaggedBottom as u16) {
             Some(unsafe { core::mem::transmute::<u16, PrimId>(v) })
         } else {
             None
@@ -1917,6 +1919,8 @@ impl<'a> TexVm<'a> {
                 ("LaTeX", PrimId::LatexLogo),
                 ("typeout", PrimId::TypeOut),
                 ("today", PrimId::Today),
+                ("flushbottom", PrimId::FlushBottom),
+                ("raggedbottom", PrimId::RaggedBottom),
             ];
             for &(name, prim) in latex_prims {
                 let id = self.interner.intern(name);
@@ -7206,6 +7210,12 @@ impl<'a> TexVm<'a> {
                 self.report(Severity::Error, span, text);
                 None
             }
+            PrimId::FlushBottom | PrimId::RaggedBottom => {
+                let v = i32::from(prim == PrimId::FlushBottom);
+                let global = core::mem::take(&mut self.pending_global);
+                self.eqtb.set_count(CountReg::FLUSH_BOTTOM, v, global);
+                None
+            }
             PrimId::TypeOut => {
                 // LaTeX `\typeout`: `\immediate\write` to an unopened stream (terminal and log).
                 let raw = self.read_general_box_group();
@@ -10432,6 +10442,8 @@ impl<'a> TexVm<'a> {
         let to_scaled = |v: i64| Scaled::from_sp(v.clamp(0, i32::MAX as i64) as i32);
         self.eqtb
             .set_count(CountReg::COLUMN_COUNT, if twocolumn { 2 } else { 1 }, true);
+        // article.cls: \if@twocolumn ... \flushbottom \else ... \raggedbottom \fi
+        self.eqtb.set_count(CountReg::FLUSH_BOTTOM, i32::from(twocolumn), true);
         self.eqtb.set_dimen(DimenReg::HOFFSET, to_scaled(INCH + oddsidemargin), true);
         self.eqtb.set_dimen(DimenReg::VOFFSET, to_scaled(INCH + topmargin + headheight + headsep), true);
         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, to_scaled(tw), true);

@@ -1178,6 +1178,8 @@ impl StomachBuilder {
                         self.force_ship_current_page(eqtb, fonts);
                     }
                 } else {
+                    // LaTeX's \newpage is \par\vfil\penalty-10000.
+                    self.push_vertical_glue(GlueSpec::hfil(), true, SourceSpan::default());
                     self.carryover.pending_vitems.push(VItem::Penalty(-10_000));
                     self.try_ship_pages(eqtb, fonts, true);
                 }
@@ -2778,7 +2780,7 @@ impl StomachBuilder {
             } else {
                 eqtb.skip(SkipReg::LINESKIP)
             };
-            self.push_vertical_glue(interline_glue, false, line.span);
+            self.push_vertical_glue(interline_glue, true, line.span);
         } else {
             let topskip = eqtb.skip(SkipReg::TOPSKIP).width;
             let top_adj = (topskip - line.height).max(Scaled::ZERO);
@@ -3105,8 +3107,14 @@ impl StomachBuilder {
                 break;
             }
 
-            let break_idx = find_best_page_break(&self.carryover.pending_vitems, effective_vsize);
+            let break_idx = find_best_page_break(
+                &self.carryover.pending_vitems,
+                effective_vsize,
+                eqtb.dimen(DimenReg::MAX_DEPTH),
+            );
             let col_items: Vec<VItem> = self.carryover.pending_vitems.drain(..break_idx).collect();
+            // TeX discards glue and penalties at the top of a page (§1000) — except glue a
+            // \vspace* protected — and puts \topskip glue above the first box (§1001).
             while let Some(first) = self.carryover.pending_vitems.first() {
                 match first {
                     VItem::Glue {
@@ -3116,6 +3124,14 @@ impl StomachBuilder {
                         self.carryover.pending_vitems.remove(0);
                     }
                     _ => break,
+                }
+            }
+            if let Some(VItem::Line(l)) = self.carryover.pending_vitems.first() {
+                let top = (eqtb.skip(SkipReg::TOPSKIP).width - l.height).max(Scaled::ZERO);
+                if top.sp() > 0 {
+                    self.carryover
+                        .pending_vitems
+                        .insert(0, VItem::Glue { spec: GlueSpec::fixed(top), discardable: false, span: l.span });
                 }
             }
             self.complete_column_or_page(col_items, is_twocol, eqtb, fonts);
@@ -3233,7 +3249,7 @@ impl StomachBuilder {
                         let tot_h = vlist_natural_height(&rem);
                         if tot_h > Scaled::from_pt_int(120) && rem.len() >= 4 {
                             let half_h = Scaled::from_sp((tot_h.sp() as f64 * 0.53) as i32);
-                            let split = find_best_page_break(&rem, half_h);
+                            let split = find_best_page_break(&rem, half_h, eqtb.dimen(DimenReg::MAX_DEPTH));
                             let col1: Vec<VItem> = rem.drain(..split).collect();
                             self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
                         } else {
@@ -3305,6 +3321,7 @@ impl StomachBuilder {
         let col_sep = eqtb.dimen(DimenReg::COLUMN_SEP);
         let col_sep_rule = eqtb.dimen(DimenReg::COLUMN_SEP_RULE);
         let vsize = eqtb.dimen(DimenReg::VSIZE);
+        let flush_bottom = eqtb.count(CountReg::FLUSH_BOTTOM) != 0;
         let display_num = eqtb.count(CountReg::PAGE_NO);
 
         let mut elements: Vec<LayoutElement> = Vec::with_capacity(col1_items.len() * 4 + 32);
@@ -3316,7 +3333,7 @@ impl StomachBuilder {
 
         let mut col_top_y = voffset;
         if !span_items.is_empty() {
-            col_top_y = render_vitems_at(&mut elements, span_items, hoffset, voffset, span_h);
+            col_top_y = render_vitems_at(&mut elements, span_items, hoffset, voffset, span_h, false);
         }
 
         let col_avail_vsize = (vsize - (col_top_y - voffset)).max(Scaled::from_pt_int(72));
@@ -3337,6 +3354,7 @@ impl StomachBuilder {
                 hoffset,
                 col_top_y,
                 (col_avail_vsize - col1_fn_h).max(Scaled::from_pt_int(48)),
+                flush_bottom,
             );
             render_column_footnotes(
                 &mut elements,
@@ -3354,6 +3372,7 @@ impl StomachBuilder {
                 col2_x,
                 col_top_y,
                 (col_avail_vsize - col2_fn_h).max(Scaled::from_pt_int(48)),
+                flush_bottom,
             );
             render_column_footnotes(
                 &mut elements,
@@ -3389,6 +3408,7 @@ impl StomachBuilder {
                 hoffset,
                 col_top_y,
                 (col_avail_vsize - fn_reserved).max(Scaled::from_pt_int(72)),
+                flush_bottom,
             );
             render_column_footnotes(
                 &mut elements,
@@ -3467,6 +3487,7 @@ fn render_vitems_at(
     base_hoffset: Scaled,
     start_y: Scaled,
     target_vsize: Scaled,
+    flush_bottom: bool,
 ) -> Scaled {
     while let Some(last) = items.last() {
         match last {
@@ -3482,6 +3503,8 @@ fn render_vitems_at(
 
     let mut nat_h = Scaled::ZERO;
     let mut fil_stretch = Scaled::ZERO;
+    let mut normal_stretch = Scaled::ZERO;
+    let mut normal_shrink = Scaled::ZERO;
     for item in &items {
         match item {
             VItem::Line(l) => nat_h += l.height + l.depth,
@@ -3490,13 +3513,31 @@ fn render_vitems_at(
                 nat_h += spec.width;
                 if spec.stretch_order != GlueOrder::Normal {
                     fil_stretch += spec.stretch;
+                } else {
+                    normal_stretch += spec.stretch;
+                }
+                if spec.shrink_order == GlueOrder::Normal {
+                    normal_shrink += spec.shrink;
                 }
             }
             VItem::Penalty(_) => {}
         }
     }
+    // vpack to the page height (§668–§678): infinite stretch takes the extra room first;
+    // normal glue stretches only with \flushbottom; an overfull page shrinks its glue.
     let fil_ratio = if target_vsize > nat_h && fil_stretch.sp() > 0 {
         ((target_vsize - nat_h).sp() as f64) / (fil_stretch.sp() as f64)
+    } else {
+        0.0
+    };
+    let normal_ratio = if target_vsize > nat_h && fil_stretch.sp() == 0 {
+        if flush_bottom && normal_stretch.sp() > 0 {
+            ((target_vsize - nat_h).sp() as f64) / (normal_stretch.sp() as f64)
+        } else {
+            0.0
+        }
+    } else if target_vsize < nat_h && normal_shrink.sp() > 0 {
+        -(((nat_h - target_vsize).sp() as f64) / (normal_shrink.sp() as f64)).min(1.0)
     } else {
         0.0
     };
@@ -3513,6 +3554,10 @@ fn render_vitems_at(
             VItem::Glue { spec, .. } => {
                 let extra = if spec.stretch_order != GlueOrder::Normal && fil_ratio > 0.0 {
                     Scaled::from_sp(((spec.stretch.sp() as f64) * fil_ratio).round() as i32)
+                } else if normal_ratio > 0.0 && spec.stretch_order == GlueOrder::Normal {
+                    Scaled::from_sp(((spec.stretch.sp() as f64) * normal_ratio).round() as i32)
+                } else if normal_ratio < 0.0 && spec.shrink_order == GlueOrder::Normal {
+                    Scaled::from_sp(((spec.shrink.sp() as f64) * normal_ratio).round() as i32)
                 } else {
                     Scaled::ZERO
                 };
@@ -3573,7 +3618,7 @@ fn pack_vitems_into_hbox(vitems: Vec<VItem>, width: Scaled, span: SourceSpan) ->
     let total_h = vlist_natural_height(&vitems);
     let mut elements = Vec::new();
     // Place top of subfigure at `-total_h` so its bottom rests cleanly on the outer line baseline `0`!
-    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -total_h, total_h);
+    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -total_h, total_h, false);
     LayoutBox {
         width,
         height: total_h,
@@ -3979,56 +4024,115 @@ fn compute_page_visual_hash(
     det_hash128(&(h1.finish(), h2.finish()))
 }
 
-fn find_best_page_break(items: &[VItem], vsize: Scaled) -> usize {
-    let mut h = Scaled::ZERO;
-    let mut sh = Scaled::ZERO;
-    let mut last_good_break: Option<usize> = None;
+/// TeX's page builder (tex.web §1005–§1010): at every legal breakpoint the cost is the
+/// badness of the page so far plus the penalty there (10^5 for an underfull page, "awful" for
+/// an overfull one); the cheapest breakpoint wins, and the search stops at the first overfull
+/// page or forced break. Box depths count up to `\maxdepth`. Returns the index of the break
+/// item; items before it make the page.
+fn find_best_page_break(items: &[VItem], vsize: Scaled, max_depth: Scaled) -> usize {
+    const INF_BAD: i64 = 10_000;
+    const DEPLORABLE: i64 = 100_000;
+    const AWFUL_BAD: i64 = 0x3FFF_FFFF;
+    fn badness(t: i64, s: i64) -> i64 {
+        if t == 0 {
+            return 0;
+        }
+        if s <= 0 {
+            return INF_BAD;
+        }
+        let r = if t <= 7_230_584 {
+            (t * 297) / s
+        } else if s >= 1_663_497 {
+            t / (s / 297)
+        } else {
+            t
+        };
+        if r > 1290 { INF_BAD } else { (r * r * r + 0x20000) / 0x40000 }
+    }
+    let goal = vsize.sp() as i64;
+    let max_depth = max_depth.sp() as i64;
+    let mut total: i64 = 0;
+    let mut depth: i64 = 0;
+    let mut stretch = [0i64; 4];
+    let mut shrink: i64 = 0;
+    let mut least = AWFUL_BAD;
+    let mut best: Option<usize> = None;
     let mut seen_box = false;
 
     for (i, item) in items.iter().enumerate() {
-        let is_legal = match item {
-            VItem::Penalty(p) => *p < 10_000 && seen_box,
-            VItem::Glue { .. } => {
-                i > 0 && seen_box && !matches!(items[i - 1], VItem::Penalty(p) if p >= 10_000)
+        let pi = match item {
+            VItem::Penalty(p) if seen_box && *p < 10_000 => Some(*p),
+            VItem::Glue { .. }
+                if seen_box && i > 0 && matches!(items[i - 1], VItem::Line(_) | VItem::Rule { .. }) =>
+            {
+                Some(0)
             }
-            VItem::Line(_) if i > 0 && seen_box => {
-                !matches!(items[i - 1], VItem::Penalty(p) if p >= 10_000)
-            }
-            _ => false,
+            _ => None,
         };
-
-        if is_legal && (h - sh) <= vsize {
-            last_good_break = Some(i);
+        if let Some(pi) = pi {
+            let b = if total < goal {
+                if stretch[1] != 0 || stretch[2] != 0 || stretch[3] != 0 {
+                    0
+                } else {
+                    badness(goal - total, stretch[0])
+                }
+            } else if total - goal > shrink {
+                AWFUL_BAD
+            } else {
+                badness(total - goal, shrink)
+            };
+            let c = if b < AWFUL_BAD {
+                if pi <= -10_000 {
+                    pi as i64
+                } else if b < INF_BAD {
+                    b + pi as i64
+                } else {
+                    DEPLORABLE
+                }
+            } else {
+                b
+            };
+            if c <= least {
+                least = c;
+                best = Some(i);
+            }
+            if c == AWFUL_BAD || pi <= -10_000 {
+                return best.unwrap_or(i).max(1);
+            }
         }
-
         match item {
             VItem::Line(l) => {
-                if (h + l.height + l.depth - sh) > vsize && seen_box {
-                    return last_good_break.unwrap_or(i).max(1);
+                total += depth + l.height.sp() as i64;
+                depth = l.depth.sp() as i64;
+                if depth > max_depth {
+                    total += depth - max_depth;
+                    depth = max_depth;
                 }
-                h += l.height + l.depth;
-                if (l.height + l.depth).sp() > 0 {
-                    seen_box = true;
-                }
+                seen_box = true;
             }
             VItem::Rule { height, .. } => {
-                if (h + *height - sh) > vsize && seen_box {
-                    return last_good_break.unwrap_or(i);
-                }
-                h += *height;
+                total += depth + height.sp() as i64;
+                depth = 0;
                 seen_box = true;
             }
             VItem::Glue { spec, .. } => {
-                h += spec.width;
+                total += depth + spec.width.sp() as i64;
+                depth = 0;
+                let o = match spec.stretch_order {
+                    GlueOrder::Normal => 0,
+                    GlueOrder::Fil => 1,
+                    GlueOrder::Fill => 2,
+                    GlueOrder::Filll => 3,
+                };
+                stretch[o] += spec.stretch.sp() as i64;
                 if spec.shrink_order == GlueOrder::Normal {
-                    sh += spec.shrink;
+                    shrink += spec.shrink.sp() as i64;
                 }
             }
             VItem::Penalty(_) => {}
         }
     }
-
-    last_good_break.unwrap_or(items.len())
+    best.unwrap_or(items.len()).max(1)
 }
 
 #[cfg(test)]
