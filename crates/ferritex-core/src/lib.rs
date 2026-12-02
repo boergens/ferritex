@@ -34,4 +34,4 @@ pub use interner::{CsId, SymbolInterner};
 pub use latex_sizes::{latex_size_pt, LatexSize};
 pub use mprand::MpRandom;
 pub use scaled::{GlueOrder, GlueSpec, Scaled};
-pub use span::{FileId, SourceSpan};
+pub use span::{hash_without_span_offsets, FileId, SourceSpan};

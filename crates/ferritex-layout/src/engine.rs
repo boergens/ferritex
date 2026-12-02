@@ -5,7 +5,7 @@ use ferritex_core::{
     det_hash128, det_hash64, latex_size_pt, BoxMaterial, BoxRegData, Checkpoint,
     CheckpointTimeline, CodeTable, CountReg, DimenReg, Eqtb, FontKey, FontStyle, LatexSize,
     FormatSnapshot, GlueOrder, GlueSpec, HyphenationDict, LinkTarget, MacroArena, OutlineEntry,
-    FileId, Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
+    Scaled, SkipReg, SourceSpan, SymbolInterner, VectorOp,
 };
 use ferritex_fonts::FontSystem;
 use ferritex_vfs::VirtualFileSystem;
@@ -620,6 +620,8 @@ impl IncrementalEngine {
         let total_clock = PerfClock::start();
         let (edit_start, byte_delta, line_delta, edit_end_new) =
             compute_byte_diff(&self.current_source, new_source);
+        // End of the edited range in the old source.
+        let old_edit_end = (edit_end_new as isize - byte_delta).max(0) as usize;
 
         // A file read with \input (or a .bbl) changed on disk: the checkpoints do not cover
         // it, so compile from scratch.
@@ -842,7 +844,7 @@ impl IncrementalEngine {
             let page_num_delta = (new_base_page as isize) - (matched_old as isize);
             for mut reused in self.pages[matched_old..].iter().cloned() {
                 pages_reused_after_cutoff += 1;
-                shift_page_spans(&mut reused, byte_delta, line_delta);
+                shift_page_spans(&mut reused, old_edit_end, byte_delta, line_delta);
                 if page_num_delta != 0 {
                     reused.page_number = ((reused.page_number as isize) + page_num_delta) as usize;
                     reused.display_number += page_num_delta as i32;
@@ -862,6 +864,7 @@ impl IncrementalEngine {
         let total_reused = resumed_after_page + pages_reused_after_cutoff;
         self.pages = updated_pages;
 
+        let new_last_page = resumed_after_page + pages_recompiled;
         self.timeline.splice_with_cutoff(
             resumed_after_page,
             new_checkpoints,
@@ -869,6 +872,15 @@ impl IncrementalEngine {
             byte_delta,
             line_delta,
         );
+        // Checkpoints reused after a cutoff carry material typeset before the edit moved the
+        // source: shift its spans like the reused pages'.
+        if cutoff_matched_old_page.is_some() && (byte_delta != 0 || line_delta != 0) {
+            for cp in self.timeline.checkpoints_mut() {
+                if cp.after_page > new_last_page {
+                    shift_carryover_spans(&mut cp.carryover, old_edit_end, byte_delta, line_delta);
+                }
+            }
+        }
 
         let total_compile_us = total_clock.elapsed_us();
         IncrementalUpdate {
@@ -986,25 +998,61 @@ fn compute_byte_diff(old: &[u8], new: &[u8]) -> (usize, isize, i32, usize) {
 }
 
 /// Move the main-file source positions of a reused page by the edit's length and line change.
-fn shift_page_spans(page: &mut ShippedPage, byte_delta: isize, line_delta: i32) {
-    let shift = |span: &mut SourceSpan| {
-        if span.file == FileId::MAIN && (span.start != 0 || span.end != 0) {
-            span.start = (span.start as isize + byte_delta).max(0) as u32;
-            span.end = (span.end as isize + byte_delta).max(0) as u32;
-            if span.line > 0 {
-                span.line = (span.line as i64 + line_delta as i64).max(1) as u32;
-            }
-        }
-    };
+/// Shift the main-file spans on a page reused after an edit: those after the edit (`from`,
+/// in old coordinates) move with it, material from before it (a deferred float) stays.
+fn shift_page_spans(page: &mut ShippedPage, from: usize, byte_delta: isize, line_delta: i32) {
     for el in &mut page.elements {
-        match el {
-            LayoutElement::GlyphRun { span, .. }
-            | LayoutElement::Rule { span, .. }
-            | LayoutElement::Image { span, .. }
-            | LayoutElement::VectorGraphic { span, .. }
-            | LayoutElement::LinkAnnotation { span, .. } => shift(span),
-            LayoutElement::Destination { .. } => {}
+        shift_element_span(el, from, byte_delta, line_delta);
+    }
+}
+
+fn shift_element_span(el: &mut LayoutElement, from: usize, byte_delta: isize, line_delta: i32) {
+    match el {
+        LayoutElement::GlyphRun { span, .. }
+        | LayoutElement::Rule { span, .. }
+        | LayoutElement::Image { span, .. }
+        | LayoutElement::VectorGraphic { span, .. }
+        | LayoutElement::LinkAnnotation { span, .. } => span.shift_after(from, byte_delta, line_delta),
+        LayoutElement::Destination { .. } => {}
+    }
+}
+
+fn shift_line_spans(line: &mut BrokenLine, from: usize, byte_delta: isize, line_delta: i32) {
+    line.span.shift_after(from, byte_delta, line_delta);
+    for el in &mut line.elements {
+        shift_element_span(el, from, byte_delta, line_delta);
+    }
+    for (_, _, span) in &mut line.vadjusts {
+        span.shift_after(from, byte_delta, line_delta);
+    }
+}
+
+fn shift_vitem_spans(items: &mut [VItem], from: usize, byte_delta: isize, line_delta: i32) {
+    for it in items {
+        match it {
+            VItem::Line(line) => shift_line_spans(line, from, byte_delta, line_delta),
+            VItem::Glue { span, .. } | VItem::Rule { span, .. } => span.shift_after(from, byte_delta, line_delta),
+            VItem::Penalty(_) => {}
         }
+    }
+}
+
+/// The same for the material a checkpoint carries over a page break.
+fn shift_carryover_spans(co: &mut EngineCarryover, from: usize, byte_delta: isize, line_delta: i32) {
+    let p = &mut co.page;
+    shift_vitem_spans(&mut p.pending_vitems, from, byte_delta, line_delta);
+    shift_vitem_spans(&mut p.col1_vitems, from, byte_delta, line_delta);
+    shift_vitem_spans(&mut p.top_spanning_vitems, from, byte_delta, line_delta);
+    for l in p.pending_footnotes.iter_mut().chain(p.col1_footnotes.iter_mut()) {
+        shift_line_spans(l, from, byte_delta, line_delta);
+    }
+    for f in p
+        .pending_top_floats
+        .iter_mut()
+        .chain(p.pending_bottom_floats.iter_mut())
+        .chain(p.pending_spanning_floats.iter_mut())
+    {
+        shift_vitem_spans(&mut f.vitems, from, byte_delta, line_delta);
     }
 }
 

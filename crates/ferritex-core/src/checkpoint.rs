@@ -44,9 +44,11 @@ impl<C: Clone + Hash> Checkpoint<C> {
 
     #[inline]
     pub fn compute_hash(eqtb: &Eqtb, carryover: &C) -> u128 {
-        let eq_h = eqtb.state_hash();
-        let co_h = det_hash128(carryover);
-        det_hash128(&(eq_h, co_h))
+        crate::span::hash_without_span_offsets(|| {
+            let eq_h = eqtb.state_hash();
+            let co_h = det_hash128(carryover);
+            det_hash128(&(eq_h, co_h))
+        })
     }
 }
 
@@ -76,6 +78,11 @@ impl<C: Clone + Hash> CheckpointTimeline<C> {
             }
         }
         self.checkpoints.push(cp);
+    }
+
+    /// Mutable access (e.g. to shift source spans in reused checkpoints after an edit).
+    pub fn checkpoints_mut(&mut self) -> &mut [Checkpoint<C>] {
+        &mut self.checkpoints
     }
 
     pub fn checkpoints(&self) -> &[Checkpoint<C>] {
