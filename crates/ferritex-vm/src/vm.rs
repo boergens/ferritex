@@ -432,6 +432,8 @@ pub enum PrimId {
     // LaTeX page-bottom declarations
     FlushBottom,
     RaggedBottom,
+    // TikZ preamble command (the TikZ emulator needs no libraries loaded)
+    UseTikzLibrary,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -442,7 +444,7 @@ pub fn max_primitive_id() -> u16 {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::RaggedBottom;
+    pub const LAST: PrimId = PrimId::UseTikzLibrary;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         if v >= 1 && v <= (Self::LAST as u16) {
@@ -1850,6 +1852,8 @@ impl<'a> TexVm<'a> {
                 ("scalebox", PrimId::ScaleBox),
                 ("resizebox", PrimId::ResizeBox),
                 ("hypersetup", PrimId::HyperSetup),
+                ("usetikzlibrary", PrimId::UseTikzLibrary),
+                ("usepgflibrary", PrimId::UseTikzLibrary),
                 ("href", PrimId::Href),
                 ("url", PrimId::Url),
                 ("nolinkurl", PrimId::Url),
@@ -7621,6 +7625,11 @@ impl<'a> TexVm<'a> {
                     span,
                 ));
                 self.push_tokens(wrapped);
+                None
+            }
+            PrimId::UseTikzLibrary => {
+                // `\usetikzlibrary{positioning,calc}`: the emulator has no library modules.
+                let _ = self.read_braced_or_word_text();
                 None
             }
             PrimId::HyperSetup => {

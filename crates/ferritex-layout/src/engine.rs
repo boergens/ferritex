@@ -338,7 +338,9 @@ impl IncrementalEngine {
                 first_page_us = total_clock.elapsed_us();
             }
 
-            if is_begin_doc {
+            // Material typeset in the preamble (an error in LaTeX) is still on the current
+            // list; a checkpoint here would lose it, so keep the one at the start instead.
+            if is_begin_doc && stomach.at_safe_point() {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     if new_checkpoints.last().map_or(false, |c| c.after_page == 0) {
                         new_checkpoints.pop();
@@ -489,7 +491,9 @@ impl IncrementalEngine {
             if first_page_us == 0 && !stomach.shipped_pages.is_empty() {
                 first_page_us = outer_clock.elapsed_us();
             }
-            if is_begin_doc {
+            // Material typeset in the preamble (an error in LaTeX) is still on the current
+            // list; a checkpoint here would lose it, so keep the one at the start instead.
+            if is_begin_doc && stomach.at_safe_point() {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     if self
                         .timeline
@@ -4207,6 +4211,35 @@ converges rapidly under bounded stretch ratios and exact scaled-point arithmetic
         assert_eq!(inc_engine.pages().len(), oracle3.pages().len());
         for (idx, (p_inc, p_cold)) in inc_engine.pages().iter().zip(oracle3.pages().iter()).enumerate() {
             assert_eq!(p_inc.content_hash, p_cold.content_hash, "page {} diverged!", idx + 1);
+        }
+    }
+
+    #[test]
+    fn incremental_edit_keeps_text_typeset_in_the_preamble() {
+        // Text before \begin{document} is an error, but it is typeset; resuming from a
+        // checkpoint taken at \begin{document} used to drop it.
+        let vfs = MemoryVfs::new();
+        // The edit is on page 1, so the incremental run resumes from the checkpoint at
+        // \begin{document} (if there is one).
+        let doc = |v: &str| {
+            let mut s = String::from(
+                "\\documentclass{article}\nstray preamble words\n\\begin{document}\nFirst paragraph.\n",
+            );
+            s.push_str(&format!("\\vspace{{{v}}}\n"));
+            for i in 0..40 {
+                s.push_str(&format!("Paragraph {i} with enough words to fill a line or two of text.\n\n"));
+            }
+            s.push_str("\\end{document}\n");
+            s
+        };
+        let mut inc = IncrementalEngine::new(&vfs);
+        inc.compile_cold(doc("2mm").as_bytes(), &vfs);
+        inc.compile_incremental(doc("9mm").as_bytes(), &vfs);
+        let mut cold = IncrementalEngine::new(&vfs);
+        cold.compile_cold(doc("9mm").as_bytes(), &vfs);
+        assert_eq!(inc.pages().len(), cold.pages().len());
+        for (i, (a, b)) in inc.pages().iter().zip(cold.pages()).enumerate() {
+            assert_eq!(a.content_hash, b.content_hash, "page {} diverged", i + 1);
         }
     }
 
