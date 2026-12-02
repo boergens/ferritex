@@ -83,31 +83,41 @@ async function ensureDaemonRunning(doc) {
 
   await new Promise((resolve, reject) => {
     let settled = false;
-    daemonProc = cp.spawn(bin, ['serve', doc.uri.fsPath, '--port', String(daemonPort)], {
+    let timer = null;
+    let stdoutText = '';
+    let stderrText = '';
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    };
+    const proc = cp.spawn(bin, ['serve', doc.uri.fsPath, '--port', String(daemonPort)], {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    daemonProc.stdout.on('data', (chunk) => {
-      if (!settled && chunk.toString('utf8').includes('ready on http://')) {
-        settled = true;
-        resolve();
-      }
+    daemonProc = proc;
+    proc.stdout.on('data', (chunk) => {
+      if (settled) return;
+      // The server prints this line only after it has bound its port.
+      stdoutText += chunk.toString('utf8');
+      if (stdoutText.includes('ready on http://')) finish();
     });
-    daemonProc.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
+    proc.stderr.on('data', (chunk) => {
+      // Keep draining stderr so the server never blocks on a full pipe; keep the
+      // tail to explain an early exit (e.g. the port is already in use).
+      stderrText = (stderrText + chunk.toString('utf8')).slice(-2000);
     });
-    daemonProc.on('exit', () => {
-      daemonProc = null;
+    proc.on('error', (err) => finish(err));
+    proc.on('exit', (code, signal) => {
+      if (daemonProc === proc) daemonProc = null;
+      const detail = stderrText.trim() || `exit ${signal || code}`;
+      finish(new Error(`ferritex serve stopped before it was ready: ${detail}`));
     });
-    setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    }, 600);
+    // The port is bound before the initial compile, so once the process has been up
+    // this long, requests simply wait for it even if the ready line is still pending.
+    timer = setTimeout(() => finish(), 15000);
   });
 }
 
@@ -146,6 +156,8 @@ async function pushLiveCompile(doc, cold = false) {
     });
   } catch (err) {
     statusBarItem.text = '$(warning) Ferritex offline';
+    statusBarItem.tooltip = String((err && err.message) || err);
+    statusBarItem.show();
   } finally {
     inflightCompile = false;
     if (queuedDocText) {

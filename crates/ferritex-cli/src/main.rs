@@ -524,19 +524,40 @@ fn cmd_corpus(args: &[String]) {
 }
 
 fn cmd_serve(args: &[String]) {
+    fn usage_error(msg: &str) -> ! {
+        eprintln!("error: {msg}\nusage: ferritex serve [input.tex] [--port 8420]");
+        std::process::exit(2);
+    }
+
     let mut input_file: Option<PathBuf> = None;
     let mut port = 8420u16;
     let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "--port" && i + 1 < args.len() {
-            port = args[i + 1].parse().unwrap_or(8420);
-            i += 2;
-        } else if !args[i].starts_with('-') {
-            input_file = Some(PathBuf::from(&args[i]));
+        let arg = args[i].as_str();
+        let port_value = if arg == "--port" {
             i += 1;
+            match args.get(i) {
+                Some(value) => Some(value.as_str()),
+                None => usage_error("--port needs a value"),
+            }
         } else {
-            i += 1;
+            arg.strip_prefix("--port=")
+        };
+        if let Some(value) = port_value {
+            // 0 asks the system for a free port; the ready line shows which.
+            port = value.parse().unwrap_or_else(|_| {
+                usage_error(&format!(
+                    "invalid --port value '{value}' (expected 0-65535)"
+                ))
+            });
+        } else if arg.starts_with('-') {
+            usage_error(&format!("unknown option '{arg}'"));
+        } else if input_file.is_none() {
+            input_file = Some(PathBuf::from(arg));
+        } else {
+            usage_error(&format!("unexpected extra argument '{arg}'"));
         }
+        i += 1;
     }
 
     let (initial_source, root_dir) = if let Some(path) = input_file {
@@ -544,7 +565,10 @@ fn cmd_serve(args: &[String]) {
             eprintln!("error reading {}: {e}", path.display());
             std::process::exit(1);
         });
-        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
         (s, dir)
     } else {
         (
