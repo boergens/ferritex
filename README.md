@@ -57,8 +57,6 @@ From a review on 2026-12-01; the most important ones:
   - A list item or theorem split by a page break loses text.
   - Forward `\ref`s go stale.
   - Edits to `\input` files are not seen.
-- **`ferritex serve` is a development server only.** It answers any origin and can read local files.
-  Don't run it on a machine with anything you care about until it is locked down (planned).
 
 ## Roadmap
 
@@ -66,7 +64,8 @@ From a review on 2026-12-01; the most important ones:
    - diagnostics, a log file and exit codes;
    - TeX's capacity limits (input stack, expansion depth, memory) instead of unbounded growth;
    - validated format and bundle loading;
-   - a locked-down `serve`.
+   - a locked-down `serve` (done: confined to the document directory and TeX Live, same-origin
+     only, bounded HTTP requests).
 2. **TeX core against pdfTeX:** a differential test suite that runs small documents through both engines.
    Fix the core bugs above until the suite passes.
 3. **Real LaTeX:** `latex.ltx` loads, then article and the common packages run as macros. The native
