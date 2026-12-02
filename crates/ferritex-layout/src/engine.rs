@@ -1595,43 +1595,13 @@ impl StomachBuilder {
             StomachCommand::BeginTheoremLike {
                 header,
                 italic_body: _,
+                proof,
                 span,
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(7.0)), true, span);
-                self.carryover.suppress_next_indent = true;
-                let hdr_font = FontKey::styled(FontStyle::Bold, eqtb.font().size_sp);
-                typeset_text_hitems(&mut self.hlist, &header, hdr_font, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
-                self.hlist.push(HItem::Glue {
-                    spec: GlueSpec::fixed(Scaled::from_pt_f64(5.5)),
-                    span,
-                });
+                self.begin_theorem_like(&header, proof, eqtb, fonts, hyphen, span);
             }
             StomachCommand::EndTheoremLike { qed_box, span } => {
-                if qed_box {
-                    self.hlist.push(HItem::Glue {
-                        spec: GlueSpec::hfill(),
-                        span,
-                    });
-                    let qed = LayoutBox {
-                        width: Scaled::from_pt_f64(5.5),
-                        height: Scaled::from_pt_f64(5.5),
-                        depth: Scaled::ZERO,
-                        elements: vec![LayoutElement::Rule {
-                            x: Scaled::ZERO,
-                            top_y: -Scaled::from_pt_f64(5.5),
-                            width: Scaled::from_pt_f64(5.5),
-                            height: Scaled::from_pt_f64(5.5),
-                            color_rgba: eqtb.color_rgba(),
-                            span,
-                        }],
-                        span,
-                    };
-                    self.hlist.push(HItem::Box(qed));
-                }
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(7.0)), true, span);
-                self.try_ship_pages(eqtb, fonts, false);
+                self.end_theorem_like(qed_box, eqtb, fonts, hyphen, span);
             }
             StomachCommand::ListItem {
                 marker,
@@ -2981,6 +2951,111 @@ impl StomachBuilder {
         eqtb.set_dimen(DimenReg::PARINDENT, indent, false);
     }
 
+    /// amsthm's theorem head (`\@begintheorem`, plain/definition styles): \topsep above, the
+    /// name and number in bold with bold spaces, a note in the normal font, a bold period and
+    /// \thm@headsep (5pt plus 1pt minus 1pt). A proof (`\begin{proof}`): 6pt plus 6pt plus
+    /// \partopsep above, an italic "Proof." and a normal space. Measured against pdflatex's
+    /// \showlists.
+    fn begin_theorem_like(
+        &mut self,
+        header: &str,
+        proof: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        self.flush_paragraph(eqtb, fonts, hyphen);
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let (topsep, proof_sep) = theorem_seps(class_pt);
+        self.addvspace(if proof { proof_sep } else { topsep }, span);
+        self.carryover.suppress_next_indent = true;
+        let size = eqtb.font().size_sp;
+        let color = eqtb.color_rgba();
+        if proof {
+            // \item[\hskip\labelsep\itshape Proof.]: the label ends with \labelsep (.5em of
+            // the normal font, set by the class), and the text follows it directly.
+            let it = FontKey::styled(FontStyle::Italic, size);
+            typeset_text_hitems(&mut self.hlist, header, it, color, span, fonts, true, Some(&*eqtb));
+            let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+            let em = fonts.em_quad(FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)));
+            self.hlist.push(HItem::Kern { width: Scaled::from_sp(em.sp() / 2), explicit: true });
+            return;
+        }
+        let bold = FontKey::styled(FontStyle::Bold, size);
+        let roman = FontKey::styled(FontStyle::Roman, size);
+        // "Title N (note)." → bold "Title N", bold space, normal "(note)", bold ".".
+        let head = header.strip_suffix('.').unwrap_or(header);
+        let (name, note) = match (head.find(" ("), head.ends_with(')')) {
+            (Some(p), true) => (&head[..p], Some(&head[p + 1..])),
+            _ => (head, None),
+        };
+        typeset_text_hitems(&mut self.hlist, name, bold, color, span, fonts, true, Some(&*eqtb));
+        if let Some(note) = note {
+            self.hlist.push(HItem::Glue { spec: fonts.space_glue(bold), span });
+            typeset_text_hitems(&mut self.hlist, note, roman, color, span, fonts, true, Some(&*eqtb));
+        }
+        typeset_text_hitems(&mut self.hlist, ".", bold, color, span, fonts, true, Some(&*eqtb));
+        self.hlist.push(HItem::Glue {
+            spec: GlueSpec::new(Scaled::from_pt_int(5), Scaled::ONE_PT, Scaled::ONE_PT),
+            span,
+        });
+    }
+
+    /// The end of a theorem or proof: amsthm's \qed (\hfill, 1em, \openbox) for proofs, then
+    /// the list's \topsep (the proof's own 6pt plus 6pt plus \partopsep).
+    fn end_theorem_like(
+        &mut self,
+        qed_box: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let (topsep, proof_sep) = theorem_seps(class_pt);
+        if qed_box {
+            let color = eqtb.color_rgba();
+            let em = fonts.em_quad(eqtb.font());
+            let em_f = |f: f64| Scaled::from_sp((em.sp() as f64 * f).round() as i32);
+            self.hlist.push(HItem::Penalty { penalty: 9999 });
+            self.hlist.push(HItem::Penalty { penalty: 10_000 });
+            self.hlist.push(HItem::Glue { spec: GlueSpec::hfill(), span });
+            self.hlist.push(HItem::Glue { spec: GlueSpec::fixed(em), span });
+            // \openbox: \hbox to.77778em{\hfil\vrule\vbox to.675em{\hrule width.6em\vfil
+            // \hrule}\vrule\hfil}, rules 0.4pt.
+            let w = em_f(0.77778);
+            let h = em_f(0.675);
+            let inner = em_f(0.6);
+            let r = Scaled::from_pt_f64(0.4);
+            let side = Scaled::from_sp((w.sp() - inner.sp() - 2 * r.sp()) / 2);
+            let rule = |x: Scaled, top: Scaled, width: Scaled, height: Scaled| LayoutElement::Rule {
+                x,
+                top_y: top,
+                width,
+                height,
+                color_rgba: color,
+                span,
+            };
+            let qed = LayoutBox {
+                width: w,
+                height: h,
+                depth: Scaled::ZERO,
+                elements: vec![
+                    rule(side, -h, r, h),
+                    rule(side + r, -h, inner, r),
+                    rule(side + r, -r, inner, r),
+                    rule(side + r + inner, -h, r, h),
+                ],
+                span,
+            };
+            self.hlist.push(HItem::Box(qed));
+        }
+        self.flush_paragraph(eqtb, fonts, hyphen);
+        self.addvspace(if qed_box { proof_sep } else { topsep }, span);
+        self.try_ship_pages(eqtb, fonts, false);
+    }
+
     /// article.cls's `\@maketitle`: `\null\vskip 2em`, a `center` environment with
     /// `{\LARGE title\par}\vskip 1.5em`, the authors in `\large` tabulars (`\and` between
     /// them: `\hskip 1em plus .17fil`), `\vskip 1em{\large date}`, then `\vskip 1.5em`.
@@ -4196,6 +4271,19 @@ fn abstract_list_seps(class_pt: i32) -> (GlueSpec, GlueSpec) {
         11 => (g(12.0, 4.0, 6.0), g(9.0, 3.0, 3.0)),
         12 => (g(13.0, 6.0, 8.0), g(12.0, 5.0, 7.0)),
         _ => (g(10.0, 3.0, 5.0), g(6.0, 3.0, 3.0)),
+    }
+}
+
+/// amsthm's spacing around theorems (\topsep at normal size) and proofs (\topsep 6pt plus
+/// 6pt, plus \partopsep), per class size.
+fn theorem_seps(class_pt: i32) -> (GlueSpec, GlueSpec) {
+    let g = |w: f64, st: f64, sh: f64| {
+        GlueSpec::new(Scaled::from_pt_f64(w), Scaled::from_pt_f64(st), Scaled::from_pt_f64(sh))
+    };
+    match class_pt {
+        11 => (g(9.0, 3.0, 5.0), g(9.0, 7.0, 1.0)),
+        12 => (g(10.0, 4.0, 6.0), g(9.0, 8.0, 2.0)),
+        _ => (g(8.0, 2.0, 4.0), g(8.0, 7.0, 1.0)),
     }
 }
 

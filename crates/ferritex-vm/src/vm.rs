@@ -1756,6 +1756,8 @@ pub enum StomachCommand {
     BeginTheoremLike {
         header: String,
         italic_body: bool,
+        /// amsthm's proof environment (italic head, QED box at the end).
+        proof: bool,
         span: SourceSpan,
     },
     EndTheoremLike {
@@ -7919,6 +7921,7 @@ impl<'a> TexVm<'a> {
                     return Some(StomachCommand::BeginTheoremLike {
                         header,
                         italic_body: spec.italic_body,
+                        proof: false,
                         span,
                     });
                 }
@@ -8013,6 +8016,7 @@ impl<'a> TexVm<'a> {
                         return Some(StomachCommand::BeginTheoremLike {
                             header,
                             italic_body,
+                            proof: false,
                             span,
                         });
                     }
@@ -8029,6 +8033,7 @@ impl<'a> TexVm<'a> {
                         return Some(StomachCommand::BeginTheoremLike {
                             header,
                             italic_body: false,
+                            proof: true,
                             span,
                         });
                     }
