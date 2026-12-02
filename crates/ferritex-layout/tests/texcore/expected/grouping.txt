@@ -57,3 +57,24 @@
 === group_bgroup
 >> macro:->1,
 >> macro:->1,
+=== futurelet_afterassignment
+>> macro:->AB
+>> macro:#1->\immediate \write 16{>> \meaning #1}
+=== let_undefined_active
+>> undefined
+>> macro:->EQ
+=== group_global_then_local
+>> macro:->2,
+>> macro:->g
+=== group_globaldefs_local_level
+>> macro:->3,
+=== group_save_same_value
+>> macro:->5,
+>> macro:->5,5,
+=== group_toks_box_global
+>> macro:->c
+>> macro:->691772,
+=== group_catcode_lccode_global
+>> macro:->13,0,98,
+=== aftergroup_nested
+>> macro:->Y

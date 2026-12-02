@@ -6150,7 +6150,11 @@ impl<'a> TexVm<'a> {
                                 cat: CatCode::Space,
                                 ..
                             } if !saw_eq => continue,
-                            TokenKind::Char { ch: '=', .. } if !saw_eq => {
+                            // tex.web §1221: only an `=` of category 12 is the optional equals.
+                            TokenKind::Char {
+                                ch: '=',
+                                cat: CatCode::Other,
+                            } if !saw_eq => {
                                 saw_eq = true;
                                 // Optional single space after `=`
                                 if let Some(after_eq) = self.next_raw_token() {
@@ -6178,9 +6182,16 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::FutureLet => {
+                // tex.web §1221: `get_r_token` (skipping spaces), then two tokens that are put
+                // back; the control sequence gets the meaning of the second one.
                 let global = self.take_global_flag();
-                let Some(lhs) = self.next_raw_token() else {
-                    return None;
+                let lhs = loop {
+                    match self.next_raw_token() {
+                        Some(t) if matches!(t.kind, TokenKind::Char { cat: CatCode::Space, .. }) => {
+                        }
+                        Some(t) => break t,
+                        None => return None,
+                    }
                 };
                 let Some(mid_tok) = self.next_raw_token() else {
                     return None;
@@ -6190,8 +6201,9 @@ impl<'a> TexVm<'a> {
                     (self.token_to_definable_cs(lhs), peek_opt)
                 {
                     self.assign_let_target(target_id, peek_tok, global);
-                    self.flush_after_assignment();
                     self.push_tokens(vec![mid_tok, peek_tok]);
+                    // §1269: the `\afterassignment` token comes before the two tokens.
+                    self.flush_after_assignment();
                 } else {
                     self.push_tokens(vec![mid_tok]);
                 }
@@ -9359,14 +9371,11 @@ impl<'a> TexVm<'a> {
                 ch,
                 cat: CatCode::Active,
             } => {
+                // An active character is a control sequence: an undefined one makes the
+                // target undefined too.
                 let aid = self.interner.intern_active(ch);
                 let b = self.eqtb.cs(aid);
-                if matches!(b, CsBinding::Undefined) {
-                    self.eqtb
-                        .set_cs(target_id, CsBinding::LetChar(ch, CatCode::Active), global);
-                } else {
-                    self.eqtb.set_cs(target_id, b, global);
-                }
+                self.eqtb.set_cs(target_id, b, global);
             }
             TokenKind::Char { ch, cat } => {
                 self.eqtb
