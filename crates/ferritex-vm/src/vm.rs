@@ -2362,6 +2362,11 @@ impl<'a> TexVm<'a> {
         self.stop_run(RunStop::Capacity(what, size));
     }
 
+    /// Report a capacity overflow detected by the layout engine and stop the run.
+    pub fn capacity_exceeded(&mut self, what: &'static str, size: usize) {
+        self.overflow(what, size);
+    }
+
     /// Stop the run because a step or time budget ran out.
     fn interrupt(&mut self, why: &'static str) {
         if self.guard.stop.is_some() {

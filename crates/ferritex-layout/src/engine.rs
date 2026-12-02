@@ -340,6 +340,7 @@ impl IncrementalEngine {
                 vm.hyphenation,
                 &mut self.box_memo,
             );
+            stomach.check_memory(&mut vm);
 
             if first_page_us == 0 && !stomach.shipped_pages.is_empty() {
                 first_page_us = total_clock.elapsed_us();
@@ -369,7 +370,11 @@ impl IncrementalEngine {
             }
         }
 
-        stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
+        // After a fatal error (capacity exceeded, budget used up) TeX typesets nothing more:
+        // the pages shipped so far are the result.
+        if vm.run_stop().is_none() {
+            stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
+        }
         if first_page_us == 0 {
             first_page_us = total_clock.elapsed_us();
         }
@@ -496,6 +501,7 @@ impl IncrementalEngine {
                 vm.hyphenation,
                 &mut self.box_memo,
             );
+            stomach.check_memory(&mut vm);
             if first_page_us == 0 && !stomach.shipped_pages.is_empty() {
                 first_page_us = outer_clock.elapsed_us();
             }
@@ -528,7 +534,11 @@ impl IncrementalEngine {
                 break;
             }
         }
-        stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
+        // After a fatal error (capacity exceeded, budget used up) TeX typesets nothing more:
+        // the pages shipped so far are the result.
+        if vm.run_stop().is_none() {
+            stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
+        }
         self.labels = vm.labels.clone();
         self.label_kinds = vm.label_kinds.clone();
         self.label_pages = vm.label_pages.clone();
@@ -704,6 +714,7 @@ impl IncrementalEngine {
                 vm.hyphenation,
                 &mut self.box_memo,
             );
+            stomach.check_memory(&mut vm);
 
             while streamed_local_idx < stomach.shipped_pages.len() {
                 if first_page_ready_us == 0 {
@@ -755,7 +766,7 @@ impl IncrementalEngine {
             }
         }
 
-        if cutoff_matched_old_page.is_none() {
+        if cutoff_matched_old_page.is_none() && vm.run_stop().is_none() {
             stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
             while streamed_local_idx < stomach.shipped_pages.len() {
                 if first_page_ready_us == 0 {
@@ -2454,6 +2465,17 @@ impl StomachBuilder {
                 };
                 self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
             }
+        }
+    }
+
+    /// TeX's "main memory size" for typeset material: a paragraph or list that never ends
+    /// (`\def\a{x\a}\a`) stops the run like TeX's overflow instead of growing without bound.
+    #[inline]
+    fn check_memory(&self, vm: &mut TexVm<'_>) {
+        let used = self.hlist.len() + self.carryover.pending_vitems.len();
+        let cap = vm.limits().main_memory;
+        if used > cap {
+            vm.capacity_exceeded("main memory size", cap);
         }
     }
 

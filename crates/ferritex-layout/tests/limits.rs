@@ -82,6 +82,11 @@ fn growing_token_lists_exhaust_main_memory() {
     // A runaway `\edef` body grows without bound in TeX too.
     let errs = errors_with(&[], "\\def\\b{x\\b}\\edef\\a{\\b}\n".into(), limits);
     assert_stops_with(&errs, "TeX capacity exceeded, sorry [main memory size=100000]");
+    // So does a paragraph that never ends, and a box that is never closed.
+    let errs = errors_with(&[], "\\def\\a{x\\a}\\a\n".into(), limits);
+    assert_stops_with(&errs, "TeX capacity exceeded, sorry [main memory size=100000]");
+    let errs = errors_with(&[], "\\setbox0\\vbox{\\def\\a{\\hbox{}\\a}\\a}\n".into(), limits);
+    assert_stops_with(&errs, "TeX capacity exceeded, sorry [main memory size=100000]");
     assert_stops_with(
         &errors("\\parshape 99999999 \n"),
         "TeX capacity exceeded, sorry [main memory size=5000000]",
