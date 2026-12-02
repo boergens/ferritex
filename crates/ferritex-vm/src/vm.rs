@@ -448,6 +448,8 @@ pub enum PrimId {
     NoOpPrimitive,
     // \pdfcopyfont, \letterspacefont
     CopyFont,
+    // `\-`: a discretionary hyphen (tex.web §1117)
+    DiscHyphen,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -643,7 +645,7 @@ static CORE_PRIMS: &[(&str, PrimId)] = &[
     ("hfilneg", PrimId::HfilNeg),
     ("/", PrimId::ItalicCorr),
     (" ", PrimId::EscapedChar),
-    ("-", PrimId::Relax),
+    ("-", PrimId::DiscHyphen),
     ("noindent", PrimId::NoIndent),
     ("indent", PrimId::Indent),
     ("hrule", PrimId::Hrule),
@@ -1357,7 +1359,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::CopyFont;
+    pub const LAST: PrimId = PrimId::DiscHyphen;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -1565,6 +1567,15 @@ pub enum StomachCommand {
     EndDocument,
     Char {
         ch: char,
+        font: FontKey,
+        color_rgba: u32,
+        span: SourceSpan,
+    },
+    /// Something other than expansion came between two characters (`f{}i`, `f\relax i`,
+    /// a font switch): they are in different ligature/kern runs (tex.web §1038).
+    CharBoundary,
+    /// `\-` (tex.web §1117): a discretionary with the font's hyphen character before the break.
+    DiscretionaryHyphen {
         font: FontKey,
         color_rgba: u32,
         span: SourceSpan,
@@ -1910,7 +1921,8 @@ pub struct TexVm<'a> {
     guard: RunGuard,
     /// Boxes whose group is open, innermost last (TeX's semantic nest for boxes).
     box_nest: Vec<OpenBox>,
-    /// `EndBox` commands for box groups that just closed, returned before reading on.
+    /// `EndBox` commands for box groups that just closed (and a character held back behind
+    /// a `CharBoundary`), returned before reading on.
     pending_box_ends: Vec<StomachCommand>,
     par_cs: CsId,
     /// TeX's `frozen_relax` (tex.web §222): what `insert_relax` puts in front of an early
@@ -7271,6 +7283,30 @@ impl<'a> TexVm<'a> {
 
     /// Execute VM forward until the next `StomachCommand` is produced (or EOF).
     pub fn next_stomach_command(&mut self) -> Option<StomachCommand> {
+        let mut tokens = 0usize;
+        self.next_stomach_command_after(&mut tokens)
+    }
+
+    /// [`Self::next_stomach_command`] for the layout engine, which also needs to know where
+    /// TeX's ligature/kern runs end: a `CharBoundary` comes before a character that
+    /// something other than expansion separates from what came before.
+    pub fn next_layout_command(&mut self) -> Option<StomachCommand> {
+        let mut tokens = 0usize;
+        let cmd = self.next_stomach_command_after(&mut tokens)?;
+        // tex.web §1038: the main loop's look-ahead takes the next character into the same
+        // run only if nothing but expansion came before it. Each token read here is an
+        // unexpandable command, so a character after more than one of them is preceded by
+        // something like `{`, `}` or `\relax`.
+        if tokens > 1 && matches!(cmd, StomachCommand::Char { .. }) {
+            self.pending_box_ends.push(cmd);
+            return Some(StomachCommand::CharBoundary);
+        }
+        Some(cmd)
+    }
+
+    /// The loop of [`Self::next_stomach_command`]; `tokens` counts the unexpandable tokens it
+    /// read.
+    fn next_stomach_command_after(&mut self, tokens: &mut usize) -> Option<StomachCommand> {
         loop {
             if !self.pending_box_ends.is_empty() {
                 return Some(self.pending_box_ends.remove(0));
@@ -7281,6 +7317,7 @@ impl<'a> TexVm<'a> {
                 return None;
             }
             let tok = self.next_expanded_token()?;
+            *tokens += 1;
             if self.dont_expand {
                 continue; // `\noexpand\cs`: \cs means \relax this once (tex.web §358)
             }
@@ -8035,10 +8072,19 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
-            PrimId::ThinSpace | PrimId::ItalicCorr => Some(StomachCommand::HSkip {
+            PrimId::ThinSpace => Some(StomachCommand::HSkip {
                 glue: GlueSpec::fixed(Scaled::from_pt_f64(1.6667)),
                 span,
             }),
+            PrimId::ItalicCorr => Some(StomachCommand::ItalicCorrection),
+            PrimId::DiscHyphen => {
+                self.in_hmode_hint = true;
+                Some(StomachCommand::DiscretionaryHyphen {
+                    font: self.eqtb.font(),
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
             PrimId::MedSpace => Some(StomachCommand::HSkip {
                 glue: GlueSpec::fixed(Scaled::from_pt_f64(2.2222)),
                 span,
@@ -10391,11 +10437,15 @@ impl<'a> TexVm<'a> {
                 let ch = name.chars().next().unwrap_or(' ');
                 self.in_hmode_hint = true;
                 if ch == ' ' {
-                    Some(StomachCommand::Space {
-                        font: self.eqtb.font(),
-                        non_breaking: false,
-                        span,
-                    })
+                    // `\ ` (tex.web §1041 `append_normal_space`): \spaceskip or the font's
+                    // interword glue, whatever the space factor.
+                    let space_skip = self.eqtb.skip(SkipReg::SPACE_SKIP);
+                    let glue = if space_skip == GlueSpec::ZERO {
+                        self.fonts.space_glue(self.eqtb.font())
+                    } else {
+                        space_skip
+                    };
+                    Some(StomachCommand::HSkip { glue, span })
                 } else {
                     Some(StomachCommand::Char {
                         ch,

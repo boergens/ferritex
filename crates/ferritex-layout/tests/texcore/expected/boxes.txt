@@ -48,3 +48,11 @@
 >> macro:->546135,1456358,327681,
 === box_high_registers
 >> macro:->NVN1001247,691771,
+=== box_lig_boundaries
+>> macro:->382295,382295,983042,364090,3972219,
+=== box_italic_correction
+>> macro:->1525536,339876,540851,345886,
+=== box_disc_hyphen
+>> macro:->1474563,2148129,
+=== box_spacefactor
+>> macro:->1165087,1256109,1419950,1092269,1092269,1092269,
