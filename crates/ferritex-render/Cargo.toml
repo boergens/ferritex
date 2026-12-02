@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ferritex-core = { path = "../ferritex-core" }
+ferritex-fonts = { path = "../ferritex-fonts" }
 ferritex-vfs = { path = "../ferritex-vfs" }
 ferritex-layout = { path = "../ferritex-layout" }
 ferritex-vm = { path = "../ferritex-vm" }

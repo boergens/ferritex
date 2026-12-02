@@ -52,6 +52,7 @@ name = "ferritex-render"
 version = "0.1.0"
 dependencies = [
  "ferritex-core",
+ "ferritex-fonts",
  "ferritex-layout",
  "ferritex-vfs",
  "ferritex-vm",

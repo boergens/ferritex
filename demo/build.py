@@ -19,7 +19,10 @@ FONTS = [
     LM / "lm/lmroman10-bolditalic.otf",
     LM / "lm/lmmono10-regular.otf",
     LM / "lm-math/latinmodern-math.otf",
-]
+] + [LM / f"lm/lmroman{n}-regular.otf" for n in (5, 6, 7, 8, 9, 12, 17)] \
+  + [LM / f"lm/lmroman{n}-bold.otf" for n in (5, 6, 7, 8, 9, 12)] \
+  + [LM / f"lm/lmroman{n}-italic.otf" for n in (7, 8, 9, 12)] \
+  + [LM / f"lm/lmmono{n}-regular.otf" for n in (8, 9, 12)]
 
 
 def main() -> None:

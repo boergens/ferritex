@@ -58,34 +58,30 @@ pub fn render_page_svg_with_vfs(
                 let x_bp = x.to_bp_f64();
                 let y_bp = baseline_y.to_bp_f64();
                 let size_bp = font.size_sp.to_bp_f64();
+                // Latin Modern's optical size for the TFM LaTeX uses at this size (cmr17 ->
+                // 'LMR17'); pages that define these families get glyphs of the right widths, others
+                // fall back to the 10pt faces.
+                let optical = ferritex_fonts::latex_design_tfm(font.style, font.size_sp)
+                    .and_then(|t| t.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>().ok());
+                let roman = |n: Option<u32>| match n {
+                    Some(n) => format!("'LMR{n}','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif"),
+                    None => "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif".to_string(),
+                };
                 let (family, weight, style) = match font.style {
-                    FontStyle::Roman => (
-                        "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif",
-                        "400",
-                        "normal",
-                    ),
-                    FontStyle::Bold => (
-                        "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif",
-                        "700",
-                        "normal",
-                    ),
-                    FontStyle::Italic | FontStyle::MathItalic => (
-                        "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif",
-                        "400",
-                        "italic",
-                    ),
-                    FontStyle::BoldItalic => (
-                        "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif",
-                        "700",
-                        "italic",
-                    ),
+                    FontStyle::Roman => (roman(optical), "400", "normal"),
+                    FontStyle::Bold => (roman(optical), "700", "normal"),
+                    FontStyle::Italic | FontStyle::MathItalic => (roman(optical), "400", "italic"),
+                    FontStyle::BoldItalic => (roman(optical), "700", "italic"),
                     FontStyle::Typewriter => (
-                        "'Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace",
+                        match optical {
+                            Some(n) => format!("'LMM{n}','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace"),
+                            None => "'Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace".to_string(),
+                        },
                         "400",
                         "normal",
                     ),
                     FontStyle::MathSymbol | FontStyle::MathExtension => (
-                        "'STIX Two Math','Latin Modern Math','Cambria Math',serif",
+                        "'STIX Two Math','Latin Modern Math','Cambria Math',serif".to_string(),
                         "400",
                         "normal",
                     ),
@@ -100,6 +96,14 @@ pub fn render_page_svg_with_vfs(
                     let _ = write!(
                         svg,
                         r#" textLength="{:.2}" lengthAdjust="spacingAndGlyphs""#,
+                        width.to_bp_f64()
+                    );
+                } else if width.to_bp_f64() > 0.5 && text.chars().count() > 1 {
+                    // The run's width from the TFM: a web font with other metrics adjusts its
+                    // letter spacing to it instead of running into the next word.
+                    let _ = write!(
+                        svg,
+                        r#" textLength="{:.2}" lengthAdjust="spacing""#,
                         width.to_bp_f64()
                     );
                 }

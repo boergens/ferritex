@@ -955,6 +955,17 @@ fn design_size_table(style: FontStyle) -> Option<&'static [(u32, &'static str)]>
     }
 }
 
+/// The TFM LaTeX's size tables give a standard style at `size` (cmr17 for 17.28pt Roman,
+/// cmbx12 for 14.4pt bold, ...), as `FontSystem::resolve` uses it; `None` for one-size fonts.
+pub fn latex_design_tfm(style: FontStyle, size: Scaled) -> Option<&'static str> {
+    let table = design_size_table(style)?;
+    let s = size.sp() as i64;
+    table
+        .iter()
+        .min_by_key(|&&(h, _)| ((h as i64 * 65_536 / 100) - s).abs())
+        .map(|&(_, name)| name)
+}
+
 const STANDARD_STYLES: [FontStyle; 8] = [
     FontStyle::Roman,
     FontStyle::Bold,
