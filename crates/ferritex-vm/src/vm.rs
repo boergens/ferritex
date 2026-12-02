@@ -429,6 +429,25 @@ pub enum PrimId {
     RaggedBottom,
     // TikZ preamble command (the TikZ emulator needs no libraries loaded)
     UseTikzLibrary,
+    // TeX math-mode primitives (\over, \left, \mathchar, ...), handled by name in math
+    MathOnly,
+    // pdfTeX `extension` commands, dispatched by name
+    PdfExtension,
+    // pdfTeX `last_item`s: \pdflastobj, \pdfrandomseed, \parshapelength, ...
+    PdfLastItem,
+    // pdfTeX `convert`s: \pdfuniformdeviate, \pdffontname, ...
+    PdfConvert,
+    // \knbscode-style font/character integers
+    PdfFontCharInt,
+    PdfNoLigatures,
+    // \/ (italic correction)
+    ItalicCorrection,
+    // \pdfprimitive
+    PdfPrimitive,
+    // \beginL..\endR, \pagediscards, \splitdiscards: no effect here
+    NoOpPrimitive,
+    // \pdfcopyfont, \letterspacefont
+    CopyFont,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -710,6 +729,105 @@ static CORE_PRIMS: &[(&str, PrimId)] = &[
     ("input", PrimId::Input),
     ("end", PrimId::EndJob),
     ("dump", PrimId::Dump),
+    // TeX math primitives and pdfTeX extensions completing pdfTeX's primitive set
+    ("above", PrimId::MathOnly),
+    ("abovewithdelims", PrimId::MathOnly),
+    ("atop", PrimId::MathOnly),
+    ("atopwithdelims", PrimId::MathOnly),
+    ("over", PrimId::MathOnly),
+    ("overwithdelims", PrimId::MathOnly),
+    ("delimiter", PrimId::MathOnly),
+    ("eqno", PrimId::MathOnly),
+    ("leqno", PrimId::MathOnly),
+    ("left", PrimId::MathOnly),
+    ("middle", PrimId::MathOnly),
+    ("right", PrimId::MathOnly),
+    ("displaylimits", PrimId::MathOnly),
+    ("limits", PrimId::MathOnly),
+    ("nolimits", PrimId::MathOnly),
+    ("mathaccent", PrimId::MathOnly),
+    ("mathchar", PrimId::MathOnly),
+    ("mathchoice", PrimId::MathOnly),
+    ("mathbin", PrimId::MathOnly),
+    ("mathclose", PrimId::MathOnly),
+    ("mathinner", PrimId::MathOnly),
+    ("mathop", PrimId::MathOnly),
+    ("mathopen", PrimId::MathOnly),
+    ("mathord", PrimId::MathOnly),
+    ("mathpunct", PrimId::MathOnly),
+    ("mathrel", PrimId::MathOnly),
+    ("overline", PrimId::MathOnly),
+    ("underline", PrimId::MathOnly),
+    ("displaystyle", PrimId::MathOnly),
+    ("scriptscriptstyle", PrimId::MathOnly),
+    ("scriptstyle", PrimId::MathOnly),
+    ("textstyle", PrimId::MathOnly),
+    ("nonscript", PrimId::MathOnly),
+    ("radical", PrimId::MathOnly),
+    ("pdfannot", PrimId::PdfExtension),
+    ("pdffakespace", PrimId::PdfExtension),
+    ("pdffontattr", PrimId::PdfExtension),
+    ("pdfglyphtounicode", PrimId::PdfExtension),
+    ("pdfincludechars", PrimId::PdfExtension),
+    ("pdfinterwordspaceoff", PrimId::PdfExtension),
+    ("pdfinterwordspaceon", PrimId::PdfExtension),
+    ("pdfnobuiltintounicode", PrimId::PdfExtension),
+    ("pdfobj", PrimId::PdfExtension),
+    ("pdfrefobj", PrimId::PdfExtension),
+    ("pdfrefxform", PrimId::PdfExtension),
+    ("pdfrunninglinkoff", PrimId::PdfExtension),
+    ("pdfrunninglinkon", PrimId::PdfExtension),
+    ("pdfsetrandomseed", PrimId::PdfExtension),
+    ("pdfsnaprefpoint", PrimId::PdfExtension),
+    ("pdfsnapy", PrimId::PdfExtension),
+    ("pdfsnapycomp", PrimId::PdfExtension),
+    ("pdfspacefont", PrimId::PdfExtension),
+    ("pdfstartthread", PrimId::PdfExtension),
+    ("pdfthread", PrimId::PdfExtension),
+    ("pdfxform", PrimId::PdfExtension),
+    ("setlanguage", PrimId::PdfExtension),
+    ("parshapedimen", PrimId::PdfLastItem),
+    ("parshapeindent", PrimId::PdfLastItem),
+    ("parshapelength", PrimId::PdfLastItem),
+    ("pdflastannot", PrimId::PdfLastItem),
+    ("pdflastlink", PrimId::PdfLastItem),
+    ("pdflastobj", PrimId::PdfLastItem),
+    ("pdflastxform", PrimId::PdfLastItem),
+    ("pdflastximagecolordepth", PrimId::PdfLastItem),
+    ("pdflastxpos", PrimId::PdfLastItem),
+    ("pdflastypos", PrimId::PdfLastItem),
+    ("pdfrandomseed", PrimId::PdfLastItem),
+    ("pdfretval", PrimId::PdfLastItem),
+    ("leftmarginkern", PrimId::PdfConvert),
+    ("rightmarginkern", PrimId::PdfConvert),
+    ("pdffontname", PrimId::PdfConvert),
+    ("pdffontobjnum", PrimId::PdfConvert),
+    ("pdffontsize", PrimId::PdfConvert),
+    ("pdfinsertht", PrimId::PdfConvert),
+    ("pdflastmatch", PrimId::PdfConvert),
+    ("pdfmatch", PrimId::PdfConvert),
+    ("pdfnormaldeviate", PrimId::PdfConvert),
+    ("pdfpageref", PrimId::PdfConvert),
+    ("pdfuniformdeviate", PrimId::PdfConvert),
+    ("pdfxformname", PrimId::PdfConvert),
+    ("pdfximagebbox", PrimId::PdfConvert),
+    ("knaccode", PrimId::PdfFontCharInt),
+    ("knbccode", PrimId::PdfFontCharInt),
+    ("knbscode", PrimId::PdfFontCharInt),
+    ("shbscode", PrimId::PdfFontCharInt),
+    ("stbscode", PrimId::PdfFontCharInt),
+    ("tagcode", PrimId::PdfFontCharInt),
+    ("pdfnoligatures", PrimId::PdfNoLigatures),
+    ("/", PrimId::ItalicCorrection),
+    ("pdfprimitive", PrimId::PdfPrimitive),
+    ("beginL", PrimId::NoOpPrimitive),
+    ("beginR", PrimId::NoOpPrimitive),
+    ("endL", PrimId::NoOpPrimitive),
+    ("endR", PrimId::NoOpPrimitive),
+    ("pagediscards", PrimId::NoOpPrimitive),
+    ("splitdiscards", PrimId::NoOpPrimitive),
+    ("pdfcopyfont", PrimId::CopyFont),
+    ("letterspacefont", PrimId::CopyFont),
 ];
 
 /// LaTeX-layer commands implemented natively (not registered for pure INITEX runs).
@@ -1039,6 +1157,24 @@ static COUNT_PARAMS: &[(&str, usize)] = &[
     ("clubpenalties", CountReg::PDF_MISC_INT),
     ("interlinepenalties", CountReg::PDF_MISC_INT),
     ("displaywidowpenalties", CountReg::PDF_MISC_INT),
+    ("pdfadjustinterwordglue", CountReg::PDF_INT_PARAMS_BASE + 0),
+    ("pdfappendkern", CountReg::PDF_INT_PARAMS_BASE + 1),
+    ("pdfforcepagebox", CountReg::PDF_INT_PARAMS_BASE + 2),
+    ("pdfgamma", CountReg::PDF_INT_PARAMS_BASE + 3),
+    ("pdfimageapplygamma", CountReg::PDF_INT_PARAMS_BASE + 4),
+    ("pdfimagegamma", CountReg::PDF_INT_PARAMS_BASE + 5),
+    ("pdfimagehicolor", CountReg::PDF_INT_PARAMS_BASE + 6),
+    ("pdfimageresolution", CountReg::PDF_INT_PARAMS_BASE + 7),
+    ("pdfmovechars", CountReg::PDF_INT_PARAMS_BASE + 8),
+    ("pdfomitinfodict", CountReg::PDF_INT_PARAMS_BASE + 9),
+    ("pdfomitprocset", CountReg::PDF_INT_PARAMS_BASE + 10),
+    ("pdfoptionalwaysusepdfpagebox", CountReg::PDF_INT_PARAMS_BASE + 11),
+    ("pdfoptionpdfinclusionerrorlevel", CountReg::PDF_INT_PARAMS_BASE + 12),
+    ("pdfoptionpdfminorversion", CountReg::PDF_INT_PARAMS_BASE + 13),
+    ("pdfpagebox", CountReg::PDF_INT_PARAMS_BASE + 14),
+    ("pdfprependkern", CountReg::PDF_INT_PARAMS_BASE + 15),
+    ("pdfptexuseunderscore", CountReg::PDF_INT_PARAMS_BASE + 16),
+    ("pdfuniqueresname", CountReg::PDF_INT_PARAMS_BASE + 17),
 ];
 
 static DIMEN_PARAMS: &[(&str, usize)] = &[
@@ -1082,6 +1218,10 @@ static DIMEN_PARAMS: &[(&str, usize)] = &[
     ("pdflinkmargin", DimenReg::PDF_MISC_DIMEN),
     ("pdfthreadmargin", DimenReg::PDF_MISC_DIMEN),
     ("pdfignoreddimen", DimenReg::PDF_MISC_DIMEN),
+    ("pdfeachlineheight", DimenReg::PDF_EACH_LINE_HEIGHT),
+    ("pdfeachlinedepth", DimenReg::PDF_EACH_LINE_DEPTH),
+    ("pdffirstlineheight", DimenReg::PDF_FIRST_LINE_HEIGHT),
+    ("pdflastlinedepth", DimenReg::PDF_LAST_LINE_DEPTH),
 ];
 
 static SKIP_PARAMS: &[(&str, usize)] = &[
@@ -1217,7 +1357,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::UseTikzLibrary;
+    pub const LAST: PrimId = PrimId::CopyFont;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -1346,6 +1486,9 @@ pub struct JobDate {
     pub day: i32,
     /// Minutes since midnight.
     pub minutes: i32,
+    /// pdfTeX's initial random seed: (microseconds * 1000) + (epoch seconds mod 10^6)
+    /// (pdftex.web §1517); the microseconds are 0 here, so the seed follows the job date.
+    pub random_seed: i32,
 }
 
 impl JobDate {
@@ -1363,7 +1506,8 @@ impl JobDate {
         let day = (doy - (153 * mp + 2) / 5 + 1) as i32;
         let month = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
         let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
-        Self { year, month, day, minutes }
+        let random_seed = secs.rem_euclid(1_000_000) as i32;
+        Self { year, month, day, minutes, random_seed }
     }
 
     /// The current date, or `SOURCE_DATE_EPOCH` when set (reproducible builds).
@@ -1437,6 +1581,8 @@ pub enum StomachCommand {
     HKern {
         width: Scaled,
     },
+    /// `\/`: the italic correction of the preceding character (tex.web §1113).
+    ItalicCorrection,
     HPenalty {
         penalty: i32,
     },
@@ -1796,6 +1942,10 @@ pub struct TexVm<'a> {
     pub base_font_pt: f64,
     /// Format macros the native math parser replaces (see `NATIVE_MATH_NAMES`), built lazily.
     native_math_ids: Option<std::collections::HashSet<CsId>>,
+    /// pdfTeX's random number generator (`\pdfuniformdeviate` & co.), seeded on first use.
+    rng: Option<ferritex_core::MpRandom>,
+    /// `\pdfglyphtounicode` pairs (glyph name, Unicode hex).
+    pub glyph_to_unicode: HashMap<String, String>,
     /// Arena size at which unreachable macro definitions are next collected; `usize::MAX`
     /// when collection is off (document runs: checkpoints hold bindings into the arena).
     macro_gc_at: usize,
@@ -1883,6 +2033,8 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            rng: None,
+            glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
             jobname: String::from("texput"),
             title_text: String::new(),
@@ -1973,6 +2125,8 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            rng: None,
+            glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
             jobname: String::new(),
             title_text: String::new(),
@@ -2075,6 +2229,8 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            rng: None,
+            glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
             jobname: String::from("texput"),
             title_text: String::new(),
@@ -2294,6 +2450,199 @@ impl<'a> TexVm<'a> {
     }
 
     #[inline]
+    /// `\pdfrandomseed`.
+    pub(crate) fn rng_seed(&mut self) -> i32 {
+        self.rng().seed()
+    }
+
+    /// The random number generator, seeded from the job date on first use.
+    fn rng(&mut self) -> &mut ferritex_core::MpRandom {
+        let seed = self.job_date.random_seed;
+        self.rng.get_or_insert_with(|| ferritex_core::MpRandom::new(seed))
+    }
+
+    /// The name of the primitive a control sequence is bound to (for primitives that share
+    /// a `PrimId` and are told apart by name).
+    fn bound_prim_name(&self, cs: CsId) -> &'static str {
+        match self.eqtb.cs(cs) {
+            CsBinding::Primitive(v) => prim_name(v).unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    /// pdfTeX's `scan_pdf_ext_toks`: an expanded general text.
+    fn scan_pdf_ext_toks(&mut self) -> String {
+        let raw = self.read_general_box_group();
+        let exp = self.expand_token_vec(raw);
+        self.tokens_to_write_string(&exp)
+    }
+
+    /// A pdfTeX rule specification `[width d] [height d] [depth d]`.
+    fn scan_pdf_rule_spec(&mut self) {
+        while self.try_consume_keyword("width")
+            || self.try_consume_keyword("height")
+            || self.try_consume_keyword("depth")
+        {
+            let _ = self.read_stream_dimen();
+        }
+    }
+
+    /// pdfTeX `extension` commands (pdftex.web §1524 ff.), by name. Ferritex writes its own
+    /// PDF objects, so the ones that would add raw PDF objects only consume their syntax.
+    fn pdf_extension(&mut self, name: &str) {
+        match name {
+            "pdfglyphtounicode" => {
+                let glyph = self.scan_pdf_ext_toks();
+                let uni = self.scan_pdf_ext_toks();
+                self.glyph_to_unicode.insert(glyph, uni);
+            }
+            "pdfsetrandomseed" => {
+                let seed = self.read_integer();
+                self.rng().init(seed);
+            }
+            "setlanguage" | "pdfsnapycomp" | "pdfrefobj" => {
+                let _ = self.read_integer();
+            }
+            "pdfsnapy" => {
+                let _ = self.read_stream_glue();
+            }
+            "pdfnobuiltintounicode" => {
+                let _ = self.read_font_ident();
+            }
+            "pdfspacefont" => {
+                self.consume_optional_equals();
+                let _ = self.read_font_ident();
+            }
+            "pdffontattr" | "pdfincludechars" => {
+                let _ = self.read_font_ident();
+                let _ = self.scan_pdf_ext_toks();
+            }
+            "pdfannot" => {
+                if self.try_consume_keyword("reserveobjnum") {
+                    return;
+                }
+                if self.try_consume_keyword("useobjnum") {
+                    let _ = self.read_integer();
+                }
+                self.scan_pdf_rule_spec();
+                let _ = self.scan_pdf_ext_toks();
+            }
+            "pdfobj" => {
+                if self.try_consume_keyword("reserveobjnum") {
+                    return;
+                }
+                if self.try_consume_keyword("useobjnum") {
+                    let _ = self.read_integer();
+                }
+                if self.try_consume_keyword("stream") && self.try_consume_keyword("attr") {
+                    let _ = self.scan_pdf_ext_toks();
+                }
+                let _ = self.try_consume_keyword("file");
+                let _ = self.scan_pdf_ext_toks();
+            }
+            "pdfxform" => {
+                if self.try_consume_keyword("attr") {
+                    let _ = self.scan_pdf_ext_toks();
+                }
+                if self.try_consume_keyword("resources") {
+                    let _ = self.scan_pdf_ext_toks();
+                }
+                let _ = self.read_integer();
+            }
+            "pdfrefxform" => {
+                self.scan_pdf_rule_spec();
+                let _ = self.read_integer();
+            }
+            "pdfstartthread" | "pdfthread" => {
+                self.scan_pdf_rule_spec();
+                if self.try_consume_keyword("attr") {
+                    let _ = self.scan_pdf_ext_toks();
+                }
+                if self.try_consume_keyword("num") {
+                    let _ = self.read_integer();
+                } else if self.try_consume_keyword("name") {
+                    let _ = self.scan_pdf_ext_toks();
+                }
+            }
+            // \pdffakespace, \pdfinterwordspaceon/off, \pdfrunninglinkon/off,
+            // \pdfsnaprefpoint: whatsits without arguments that do not change the layout.
+            _ => {}
+        }
+    }
+
+    /// pdfTeX `convert` commands (§494–§498), as the text they expand to.
+    fn pdf_convert(&mut self, name: &str, span: SourceSpan) -> String {
+        match name {
+            "pdfuniformdeviate" => {
+                let n = self.read_integer();
+                self.rng().unif_rand(n).to_string()
+            }
+            "pdfnormaldeviate" => self.rng().norm_rand().to_string(),
+            "leftmarginkern" | "rightmarginkern" | "pdfinsertht" => {
+                let _ = self.read_integer();
+                "0.0pt".to_string()
+            }
+            "pdffontname" => {
+                let fk = self.read_font_ident();
+                format!("F{}", fk.tfm_id + 1)
+            }
+            "pdffontobjnum" => {
+                let _ = self.read_font_ident();
+                "0".to_string()
+            }
+            "pdffontsize" => {
+                let fk = self.read_font_ident();
+                format!("{}", fk.size_sp)
+            }
+            "pdflastmatch" => {
+                let _ = self.read_integer();
+                "-1->".to_string()
+            }
+            "pdfmatch" => {
+                let _ = self.try_consume_keyword("icase");
+                if self.try_consume_keyword("subcount") {
+                    let _ = self.read_integer();
+                }
+                let _ = self.scan_pdf_ext_toks();
+                let _ = self.scan_pdf_ext_toks();
+                self.report(
+                    Severity::Warning,
+                    span,
+                    "\\pdfmatch (regular expressions) is not supported; it gives -1".to_string(),
+                );
+                "-1".to_string()
+            }
+            "pdfpageref" => {
+                let _ = self.read_integer();
+                "0".to_string()
+            }
+            "pdfxformname" => {
+                let n = self.read_integer();
+                format!("Fm{n}")
+            }
+            "pdfximagebbox" => {
+                let _ = self.read_integer();
+                let _ = self.read_integer();
+                "0.0pt".to_string()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// tex.web §579: "Font \x has only k fontdimen parameters".
+    pub(crate) fn font_dimen_error(&mut self, fk: FontKey, k: usize, span: SourceSpan) {
+        let esc = self.escape_prefix_str();
+        let name = self
+            .fonts
+            .id_text(fk.tfm_id)
+            .map_or_else(|| format!("__fontslot_{}", fk.tfm_id), str::to_string);
+        self.report(
+            Severity::Error,
+            span,
+            format!("Font {esc}{name} has only {k} fontdimen parameters"),
+        );
+    }
+
     /// Whether the VM is in outer vertical mode (not in a paragraph, box or formula), where
     /// a checkpoint can capture everything: a resumed run starts in exactly this mode.
     pub fn in_outer_vertical_mode(&self) -> bool {
@@ -2979,7 +3328,9 @@ impl<'a> TexVm<'a> {
     fn prim_is_expandable(prim: PrimId) -> bool {
         matches!(
             prim,
-            PrimId::Expandafter
+            PrimId::PdfConvert
+                | PrimId::PdfPrimitive
+                | PrimId::Expandafter
                 | PrimId::Noexpand
                 | PrimId::Csname
                 | PrimId::StringPrim
@@ -3174,6 +3525,35 @@ impl<'a> TexVm<'a> {
             }
             CsBinding::LetChar(ch, cat) => Err(Token::new(TokenKind::Char { ch, cat }, tok.span)),
             CsBinding::Primitive(p) => match PrimId::from_u16(p) {
+                Some(PrimId::PdfConvert) => {
+                    let name = prim_name(p).unwrap_or("");
+                    let text = self.pdf_convert(name, tok.span);
+                    Ok(Self::str_to_other_tokens(&text, tok.span))
+                }
+                Some(PrimId::PdfPrimitive) => {
+                    // pdftex.web §1767: the primitive meaning of the next control sequence,
+                    // even if it has been redefined.
+                    let Some(next) = self.next_raw_token() else {
+                        return Ok(Vec::new());
+                    };
+                    let TokenKind::ControlSeq(id) = next.kind else {
+                        return Ok(vec![next]);
+                    };
+                    let name = self.interner.resolve(id).to_string();
+                    let found = CORE_PRIMS
+                        .iter()
+                        .zip(prim_values())
+                        .find(|((n, _), _)| *n == name)
+                        .map(|(_, &v)| v);
+                    match found {
+                        Some(v) => {
+                            let frozen = self.interner.intern(&format!("\x01primitive:{name}"));
+                            self.eqtb.set_cs(frozen, CsBinding::Primitive(v), true);
+                            Ok(vec![Token::new(TokenKind::ControlSeq(frozen), next.span)])
+                        }
+                        None => Ok(vec![next]),
+                    }
+                }
                 Some(PrimId::Expandafter) => {
                     let Some(first) = self.next_raw_token() else {
                         return Ok(Vec::new());
@@ -6865,6 +7245,16 @@ impl<'a> TexVm<'a> {
                             );
                             return None;
                         }
+                        if let CsBinding::Primitive(p) = self.eqtb.cs(id) {
+                            if PrimId::from_u16(p) == Some(PrimId::MathOnly) {
+                                self.report(
+                                    Severity::Warning,
+                                    span,
+                                    format!("\\{name} is not supported in math yet; ignored"),
+                                );
+                                return None;
+                            }
+                        }
                         MathAtomKind::OperatorName(name)
                     }
                 };
@@ -7400,7 +7790,14 @@ impl<'a> TexVm<'a> {
                 let (slot, _) =
                     self.fonts
                         .declare_font(&tfm_name, at_size_opt, scaled_opt, self.vfs);
+                // §576: a new font gets \defaulthyphenchar and \defaultskewchar.
+                let hc = self.eqtb.count(CountReg::DEFAULT_HYPHEN_CHAR);
+                let sc = self.eqtb.count(CountReg::DEFAULT_SKEW_CHAR);
+                self.fonts.set_hyphenchar(slot, hc);
+                self.fonts.set_skewchar(slot, sc);
                 if let Some(id) = target_cs {
+                    let name = self.interner.resolve(id).to_string();
+                    self.fonts.set_id_text(slot, &name);
                     self.eqtb.set_cs(id, CsBinding::FontDef(slot), global);
                 }
                 self.flush_after_assignment();
@@ -7415,20 +7812,25 @@ impl<'a> TexVm<'a> {
                 self.flush_after_assignment();
                 None
             }
+            // §1253: font assignments are always global.
             PrimId::HyphenChar => {
                 let _ = self.take_global_flag();
-                let _fk = self.read_font_ident();
+                let fk = self.read_font_ident();
                 self.consume_optional_equals();
-                let _hc = self.read_integer();
+                let hc = self.read_integer();
+                self.fonts.set_hyphenchar(fk.tfm_id, hc);
                 self.flush_after_assignment();
                 None
             }
             PrimId::FontDimen => {
                 let _ = self.take_global_flag();
-                let _param = self.read_integer();
-                let _fk = self.read_font_ident();
+                let param = self.read_integer();
+                let fk = self.read_font_ident();
                 self.consume_optional_equals();
-                let _val = self.read_stream_dimen();
+                let val = self.read_stream_dimen();
+                if let Err(k) = self.fonts.set_font_dimen(fk.tfm_id, param.max(0) as usize, val) {
+                    self.font_dimen_error(fk, k, span);
+                }
                 self.flush_after_assignment();
                 None
             }
@@ -7903,6 +8305,61 @@ impl<'a> TexVm<'a> {
                 let text = self.read_expanded_general_string();
                 let text = self.printable_for_output(&text);
                 self.report(Severity::Error, span, text);
+                None
+            }
+            PrimId::MathOnly => {
+                // tex.web §1046 insert_dollar_sign: a math-only command outside math.
+                let esc = self.escape_prefix_str();
+                let name = self.bound_prim_name(cs_id);
+                self.report(Severity::Error, span, format!("Missing $ inserted (before {esc}{name})"));
+                None
+            }
+            PrimId::PdfExtension => {
+                let name = self.bound_prim_name(cs_id);
+                self.pdf_extension(name);
+                None
+            }
+            PrimId::PdfLastItem => {
+                // §1049 report_illegal_case
+                let esc = self.escape_prefix_str();
+                let name = self.bound_prim_name(cs_id);
+                self.report(Severity::Error, span, format!("You can't use `{esc}{name}' here"));
+                None
+            }
+            PrimId::PdfFontCharInt => {
+                let _ = self.take_global_flag();
+                let _ = self.read_font_ident();
+                let _ = self.scan_char_num();
+                self.consume_optional_equals();
+                let _ = self.read_integer();
+                self.flush_after_assignment();
+                None
+            }
+            PrimId::PdfNoLigatures => {
+                let _ = self.read_font_ident();
+                None
+            }
+            PrimId::ItalicCorrection => Some(StomachCommand::ItalicCorrection),
+            PrimId::NoOpPrimitive | PrimId::PdfConvert | PrimId::PdfPrimitive => None,
+            PrimId::CopyFont => {
+                // \pdfcopyfont\cs\font, \letterspacefont\cs\font n: the copy shares the font.
+                let global = self.take_global_flag();
+                let name = self.bound_prim_name(cs_id);
+                let mut target = None;
+                while let Some(t) = self.next_raw_token() {
+                    if !matches!(t.kind, TokenKind::Char { cat: CatCode::Space, .. }) {
+                        target = self.token_to_definable_cs(t);
+                        break;
+                    }
+                }
+                let fk = self.read_font_ident();
+                if name == "letterspacefont" {
+                    let _ = self.read_integer();
+                }
+                if let Some(id) = target {
+                    self.eqtb.set_cs(id, CsBinding::FontDef(fk.tfm_id), global);
+                }
+                self.flush_after_assignment();
                 None
             }
             PrimId::FlushBottom | PrimId::RaggedBottom => {

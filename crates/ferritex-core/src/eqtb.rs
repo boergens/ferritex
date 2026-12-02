@@ -468,7 +468,10 @@ impl CountReg {
     pub const FLUSH_BOTTOM: usize = 4231;
     /// The class's size option in pt (10, 11, 12), which selects LaTeX's size tables.
     pub const CLASS_PT: usize = 4232;
-    pub const TOTAL_SLOTS: usize = 4240;
+    /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
+    /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
+    pub const PDF_INT_PARAMS_BASE: usize = 4240;
+    pub const TOTAL_SLOTS: usize = 4272;
 }
 
 /// Well-known dimension register slots (`0..4096` e-TeX user `\dimen0..4095`, `4096..` internal parameters).
@@ -515,6 +518,11 @@ impl DimenReg {
     pub const COLUMN_SEP: usize = 4133;
     pub const COLUMN_SEP_RULE: usize = 4134;
     pub const FULL_TEXTWIDTH: usize = 4135;
+    /// \pdfeachlineheight, \pdfeachlinedepth, \pdffirstlineheight, \pdflastlinedepth.
+    pub const PDF_EACH_LINE_HEIGHT: usize = 4136;
+    pub const PDF_EACH_LINE_DEPTH: usize = 4137;
+    pub const PDF_FIRST_LINE_HEIGHT: usize = 4138;
+    pub const PDF_LAST_LINE_DEPTH: usize = 4139;
     pub const TOTAL_SLOTS: usize = 4160;
 }
 

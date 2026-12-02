@@ -465,6 +465,14 @@ impl<'a> TexVm<'a> {
 
     /// A control sequence that `\the` turns into the font identifier of font `slot`.
     fn font_ident_token(&mut self, slot: u16, span: SourceSpan) -> Token {
+        // The identifier the font was declared with (§1257 font_id_text), when it still
+        // names this font; else an internal name.
+        if let Some(name) = self.fonts.id_text(slot) {
+            let id = self.interner.intern(name);
+            if self.eqtb.cs(id) == CsBinding::FontDef(slot) {
+                return Token::new(TokenKind::ControlSeq(id), span);
+            }
+        }
         let fid = self.interner.intern(&format!("__fontslot_{slot}"));
         self.eqtb.set_cs(fid, CsBinding::FontDef(slot), true);
         Token::new(TokenKind::ControlSeq(fid), span)
@@ -551,6 +559,24 @@ impl<'a> TexVm<'a> {
                         let c = self.scan_char_num();
                         Val::Int(self.read_code_table_val(prim, c))
                     }
+                    // pdfTeX last_items (§1584 ff.); Ferritex creates no raw PDF objects.
+                    PrimId::PdfLastItem => match prim_name(p).unwrap_or("") {
+                        "pdfrandomseed" => Val::Int(self.rng_seed()),
+                        "parshapelength" => {
+                            let _ = self.scan_int();
+                            Val::Int(0)
+                        }
+                        "parshapeindent" | "parshapedimen" => {
+                            let _ = self.scan_int();
+                            Val::Dimen(0)
+                        }
+                        _ => Val::Int(0),
+                    },
+                    PrimId::PdfFontCharInt => {
+                        let _ = self.read_font_ident();
+                        let _ = self.scan_char_num();
+                        Val::Int(0)
+                    }
                     PrimId::LpCode | PrimId::RpCode | PrimId::EfCode => {
                         let _fk = self.read_font_ident();
                         let c = self.scan_char_num();
@@ -590,17 +616,19 @@ impl<'a> TexVm<'a> {
                     PrimId::FontDimen => {
                         let n = self.scan_int();
                         let fk = self.read_font_ident();
-                        let d = if n <= 0 {
-                            Scaled::ZERO
-                        } else {
-                            self.fonts.tfm_for_key(fk).font_dimen(n as usize, fk.size_sp)
+                        let d = match self.fonts.read_font_dimen(fk.tfm_id, n.max(0) as usize) {
+                            Ok(d) => d,
+                            Err(k) => {
+                                self.font_dimen_error(fk, k, tok.span);
+                                Scaled::ZERO
+                            }
                         };
                         Val::Dimen(d.0)
                     }
                     // §426: fetch a font integer
                     PrimId::HyphenChar => {
-                        let _fk = self.read_font_ident();
-                        Val::Int(b'-' as i32)
+                        let fk = self.read_font_ident();
+                        Val::Int(self.fonts.hyphenchar(fk.tfm_id))
                     }
                     PrimId::SkewChar => {
                         let fk = self.read_font_ident();

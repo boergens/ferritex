@@ -22,8 +22,8 @@ use crate::span::{FileId, SourceSpan};
 ///
 /// Version 5: muskips hold mu units (not sp), registers above 4095 moved to their own slots
 /// (`eqtb::reg_slot`), and dimensions are computed with TeX's exact arithmetic.
-pub const FORMAT_VERSION: u32 = 5;
-const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT05";
+pub const FORMAT_VERSION: u32 = 6;
+const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT06";
 const FORMAT_MAGIC_FAMILY: &[u8; 6] = b"FTXFMT";
 /// Magic, `u64` payload length, `u64` payload checksum.
 const FORMAT_HEADER_LEN: usize = 8 + 8 + 8;
@@ -61,6 +61,14 @@ pub struct FontSlotDescriptor {
     pub style: FontStyle,
     pub at_size: Scaled,
     pub skewchar: i32,
+    /// `\hyphenchar` (tex.web §576: `\defaulthyphenchar` when the font is loaded).
+    pub hyphenchar: i32,
+    /// `\fontdimen` values in sp once one was assigned (or the array grown, §578–580);
+    /// empty while the font still has its TFM parameters.
+    pub params: Vec<i32>,
+    /// The control sequence name the font was declared with (`font_id_text`, §1257), which
+    /// `\the\font` and messages print; empty for built-in slots.
+    pub id_text: String,
 }
 
 /// Complete `--ini` Format Dump (`plain.rtexfmt` / `pdflatex.rtexfmt`) capturing
@@ -157,6 +165,12 @@ impl FormatSnapshot {
             out.push(fs.style as u8);
             write_i32(&mut out, fs.at_size.sp());
             write_i32(&mut out, fs.skewchar);
+            write_i32(&mut out, fs.hyphenchar);
+            write_u32(&mut out, fs.params.len() as u32);
+            for &p in &fs.params {
+                write_i32(&mut out, p);
+            }
+            write_str(&mut out, &fs.id_text);
         }
 
         // 4. Eqtb sparse/dense tables
@@ -457,19 +471,30 @@ impl FormatSnapshot {
         macros.mark_format_boundary();
 
         let raw = r.u32_le()?;
-        // name length + style + size + skewchar
-        let font_count = r.count(raw as u64, 13, MAX_FONT_SLOTS, "font slot")?;
+        // name length + style + size + skewchar + hyphenchar + parameter count + id length
+        let font_count = r.count(raw as u64, 25, MAX_FONT_SLOTS, "font slot")?;
         let mut font_slots = Vec::with_capacity(font_count);
         for _ in 0..font_count {
             let tfm_name = read_str(r)?;
             let style = decode_font_style(r)?;
             let at_size = Scaled::from_sp(r.i32_le()?);
             let skewchar = r.i32_le()?;
+            let hyphenchar = r.i32_le()?;
+            let raw = r.u32_le()?;
+            let n = r.count(raw as u64, 4, MAX_FORMAT_ITEMS, "font parameter")?;
+            let mut params = Vec::with_capacity(n);
+            for _ in 0..n {
+                params.push(r.i32_le()?);
+            }
+            let id_text = read_str(r)?;
             font_slots.push(FontSlotDescriptor {
                 tfm_name,
                 style,
                 at_size,
                 skewchar,
+                hyphenchar,
+                params,
+                id_text,
             });
         }
 
@@ -891,6 +916,9 @@ mod tests {
                 style: FontStyle::from_u8(i % 8),
                 at_size: Scaled::from_pt_int(10),
                 skewchar: -1,
+                hyphenchar: 45,
+                params: Vec::new(),
+                id_text: String::new(),
             });
         }
         FormatSnapshot {

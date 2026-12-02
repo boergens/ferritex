@@ -1184,6 +1184,17 @@ impl StomachBuilder {
                 self.last_glyph = None;
                 self.hlist.push(HItem::Glue { spec: glue, span });
             }
+            StomachCommand::ItalicCorrection => {
+                // tex.web §1113 append_italic_correction: the italic correction of the last
+                // character in the list, as a kern.
+                if let Some(HItem::Glyph { font, tfm_code, .. }) = self.hlist.last() {
+                    let ic = fonts.glyph(*font, *tfm_code).italic;
+                    if ic.sp() != 0 {
+                        self.hlist.push(HItem::Kern { width: ic });
+                    }
+                }
+                self.last_glyph = None;
+            }
             StomachCommand::HKern { width } => {
                 self.last_glyph = None;
                 self.hlist.push(HItem::Kern { width });
@@ -5055,33 +5066,16 @@ $$
         let ini_src = vfs.read_file("pdflatex.ini").expect("pdflatex.ini");
         let (snap, diags) =
             IncrementalEngine::dump_initex_format("pdflatex", &ini_src, &vfs).unwrap();
-        // expl3-code.tex is still not loaded cleanly: after the \endcsname fix the
-        // boot gets into the variant generator, where a \gdef inside a group is undone at
-        // the group's end because the save stack does not retain global values (texcore
-        // case `group_global_after_local`), and \fontdimen-based intarrays do not work. Its
-        // diagnostics, and those of expl3.ltx that follow from it (a runaway argument now
-        // stops at the end of expl3-code.tex as in TeX, so expl3.ltx runs without expl3),
-        // are tolerated here until then; any other file must be clean.
-        //
-        // With the save stack fixed, the boot gets past expl3 into files that need what is not
-        // there yet, tolerated below until each is done:
-        // - glyphtounicode.tex, fontmath.ltx: pdfTeX/TeX primitives Ferritex does not register
-        //   (\pdfglyphtounicode, \delimiter, \mathaccent; the native \sqrtsign clashes);
-        // - loadhyph-grc/-el-*.tex: Ferritex's lexer reads UTF-8 as characters, so these
-        //   loaders take their Unicode-engine branch (pdfTeX reads bytes);
-        // - latex.ltx: one "Invalid code (21)" at the end of expl3's setup.
+        // The boot is clean except for the Greek hyphenation loaders: Ferritex's lexer reads
+        // UTF-8 as characters, so `loadhyph-grc/-el-*.tex` take their Unicode-engine branch
+        // (pdfTeX reads bytes) and set \lccode of code points above 255.
         const TOLERATED: &[&str] = &[
-            "expl3-code.tex",
-            "expl3.ltx",
-            "glyphtounicode.tex",
-            "fontmath.ltx",
             "loadhyph-grc.tex",
             "loadhyph-el-monoton.tex",
             "loadhyph-el-polyton.tex",
         ];
         let diags: Vec<_> = diags.iter()
             .filter(|d| !TOLERATED.contains(&d.file.as_str()))
-            .filter(|d| !(d.file == "latex.ltx" && d.message.starts_with("Invalid code (21)")))
             .collect();
         assert!(diags.is_empty(), "pdflatex.ini diags: {diags:?}");
 

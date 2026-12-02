@@ -662,6 +662,11 @@ impl TfmFont {
         Scaled::from_sp((self.design_size_fix as i64 * 65_536 / (1 << 20)) as i32)
     }
 
+    /// Number of `\fontdimen` parameters TeX gives the font: at least 7 (tex.web §575).
+    pub fn param_count(&self) -> usize {
+        self.params.len().max(7)
+    }
+
     /// 1-based `\fontdimen` parameter (`1` = slant, `2` = space, `3` = stretch, `4` = shrink, `5` = x_height, `6` = quad).
     #[inline]
     pub fn font_dimen(&self, one_based_idx: usize, at_size: Scaled) -> Scaled {
@@ -850,6 +855,9 @@ impl FontSystem {
                 style,
                 at_size: ds,
                 skewchar: -1,
+                hyphenchar: 45,
+                params: Vec::new(),
+                id_text: String::new(),
             });
             dynamic_tfms.push(Arc::clone(&arc));
             arc
@@ -908,6 +916,9 @@ impl FontSystem {
             style,
             at_size: tfm.design_size(),
             skewchar: -1,
+            hyphenchar: 45,
+            params: Vec::new(),
+            id_text: String::new(),
         });
         self.dynamic_tfms.push(Arc::new(tfm));
         Some(id)
@@ -996,6 +1007,9 @@ impl FontSystem {
             style,
             at_size,
             skewchar: -1,
+            hyphenchar: 45,
+            params: Vec::new(),
+            id_text: String::new(),
         });
         self.dynamic_tfms.push(tfm_arc);
         (
@@ -1030,6 +1044,87 @@ impl FontSystem {
         if let Some(desc) = self.slots.get_mut(slot_id as usize) {
             desc.skewchar = skew;
         }
+    }
+
+    pub fn set_hyphenchar(&mut self, slot_id: u16, c: i32) {
+        if let Some(desc) = self.slots.get_mut(slot_id as usize) {
+            desc.hyphenchar = c;
+        }
+    }
+
+    pub fn set_id_text(&mut self, slot_id: u16, name: &str) {
+        if let Some(desc) = self.slots.get_mut(slot_id as usize) {
+            desc.id_text = name.to_string();
+        }
+    }
+
+    /// The name the font was declared with (`\font\tenrm` gives "tenrm"), if any.
+    pub fn id_text(&self, slot_id: u16) -> Option<&str> {
+        self.slots.get(slot_id as usize).map(|d| d.id_text.as_str()).filter(|s| !s.is_empty())
+    }
+
+    pub fn hyphenchar(&self, slot_id: u16) -> i32 {
+        self.slots.get(slot_id as usize).map_or(-1, |d| d.hyphenchar)
+    }
+
+    /// tex.web §578 find_font_dimen: the `n`th parameter of font `slot_id` (1-based), growing
+    /// the array when the font is the most recently loaded one (§580); `None` is TeX's
+    /// "Font x has only k fontdimen parameters" (`Err(k)`).
+    fn font_dimen_slot(&mut self, slot_id: u16, n: usize) -> Result<&mut i32, usize> {
+        let last = self.slots.len().saturating_sub(1) == slot_id as usize;
+        let tfm = self.dynamic_tfms.get(slot_id as usize).cloned();
+        let Some(desc) = self.slots.get_mut(slot_id as usize) else {
+            return Err(0);
+        };
+        if desc.params.is_empty() {
+            if let Some(tfm) = &tfm {
+                let k = tfm.param_count();
+                desc.params = (1..=k).map(|i| tfm.font_dimen(i, desc.at_size).sp()).collect();
+            }
+        }
+        if n == 0 {
+            return Err(desc.params.len());
+        }
+        if n > desc.params.len() {
+            if !last {
+                return Err(desc.params.len());
+            }
+            desc.params.resize(n, 0);
+        }
+        Ok(&mut desc.params[n - 1])
+    }
+
+    /// `\fontdimen n f` (reading may grow the last font's array, as in TeX).
+    pub fn read_font_dimen(&mut self, slot_id: u16, n: usize) -> Result<Scaled, usize> {
+        if let Some(desc) = self.slots.get(slot_id as usize) {
+            if desc.params.is_empty() || n > desc.params.len() {
+                let last = self.slots.len() - 1 == slot_id as usize;
+                if !last && n >= 1 {
+                    // Untouched font: answer from the TFM without materialising the array.
+                    if let Some(tfm) = self.dynamic_tfms.get(slot_id as usize) {
+                        if n <= tfm.param_count() && desc.params.is_empty() {
+                            return Ok(tfm.font_dimen(n, desc.at_size));
+                        }
+                    }
+                }
+            } else if n >= 1 {
+                return Ok(Scaled::from_sp(desc.params[n - 1]));
+            }
+        }
+        self.font_dimen_slot(slot_id, n).map(|v| Scaled::from_sp(*v))
+    }
+
+    /// `\fontdimen n f = d`.
+    pub fn set_font_dimen(&mut self, slot_id: u16, n: usize, d: Scaled) -> Result<(), usize> {
+        *self.font_dimen_slot(slot_id, n)? = d.sp();
+        Ok(())
+    }
+
+    /// The assigned value of parameter `n` of slot `slot_id`, if its array was touched.
+    #[inline]
+    fn param_override(&self, slot_id: u16, n: usize) -> Option<Scaled> {
+        let d = self.slots.get(slot_id as usize)?;
+        d.params.get(n.checked_sub(1)?).map(|&v| Scaled::from_sp(v))
     }
 
     pub fn skewchar(&self, slot_id: u16) -> i32 {
@@ -1096,19 +1191,30 @@ impl FontSystem {
         self.tfm_for_key(key).glyph_metrics(code, key.size_sp)
     }
 
+    /// Interword glue (`\fontdimen` 2–4, as assigned if they were).
     #[inline]
     pub fn space_glue(&self, key: FontKey) -> GlueSpec {
-        self.tfm_for_key(key).space_glue(key.size_sp)
+        let g = self.tfm_for_key(key).space_glue(key.size_sp);
+        if self.slots.get(key.tfm_id as usize).is_some_and(|d| d.params.is_empty()) {
+            return g;
+        }
+        GlueSpec::new(
+            self.param_override(key.tfm_id, 2).unwrap_or(g.width),
+            self.param_override(key.tfm_id, 3).unwrap_or(g.stretch),
+            self.param_override(key.tfm_id, 4).unwrap_or(g.shrink),
+        )
     }
 
     #[inline]
     pub fn em_quad(&self, key: FontKey) -> Scaled {
-        self.tfm_for_key(key).quad(key.size_sp)
+        self.param_override(key.tfm_id, 6)
+            .unwrap_or_else(|| self.tfm_for_key(key).quad(key.size_sp))
     }
 
     #[inline]
     pub fn ex_height(&self, key: FontKey) -> Scaled {
-        self.tfm_for_key(key).x_height(key.size_sp)
+        self.param_override(key.tfm_id, 5)
+            .unwrap_or_else(|| self.tfm_for_key(key).x_height(key.size_sp))
     }
 }
 
