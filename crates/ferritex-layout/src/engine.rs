@@ -1222,30 +1222,22 @@ impl StomachBuilder {
                     replace_count: 0,
                 });
             }
-            StomachCommand::ItalicCorrection => {
-                // tex.web §1113: after a character or ligature, a kern of its italic
-                // correction (explicit, so it ends a word for hyphenation).
-                if let Some(HItem::Glyph {
-                    font,
-                    tfm_code,
-                    ch,
-                    lig,
-                    ..
-                }) = self.hlist.last()
-                {
-                    // An accented letter set from Unicode has the base letter's correction.
-                    let code = if ch.is_ascii() || lig.is_some() {
-                        Some(*tfm_code)
-                    } else {
-                        unicode_accent_base_ascii(*ch)
-                    };
-                    let italic = code.map_or(Scaled::ZERO, |c| fonts.glyph(*font, c).italic);
-                    self.hlist.push(HItem::Kern {
-                        width: italic,
-                        explicit: true,
-                    });
+            StomachCommand::MaybeItalicCorrection => {
+                // latex.ltx \sw@slant / \fix@penalty: \unskip, \unpenalty, \/, then put the
+                // penalty and the skip back.
+                let mut tail = Vec::new();
+                if matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                    tail.push(self.hlist.pop().unwrap());
+                }
+                if matches!(self.hlist.last(), Some(HItem::Penalty { .. })) {
+                    tail.push(self.hlist.pop().unwrap());
+                }
+                self.push_italic_correction(fonts);
+                while let Some(it) = tail.pop() {
+                    self.hlist.push(it);
                 }
             }
+            StomachCommand::ItalicCorrection => self.push_italic_correction(fonts),
             StomachCommand::Space {
                 font,
                 non_breaking,
@@ -2784,6 +2776,31 @@ impl StomachBuilder {
     /// Add a character to the current ligature/kern run (tex.web §1034). A character outside
     /// the font's 7-bit range (an accented letter from Unicode input) stands for TeX's
     /// `\accent` construction: it is set on its own, without ligatures or kerns.
+    /// tex.web §1113: after a character or ligature, a kern of its italic correction
+    /// (explicit, so it ends a word for hyphenation).
+    fn push_italic_correction(&mut self, fonts: &FontSystem) {
+        if let Some(HItem::Glyph {
+            font,
+            tfm_code,
+            ch,
+            lig,
+            ..
+        }) = self.hlist.last()
+        {
+            // An accented letter set from Unicode has the base letter's correction.
+            let code = if ch.is_ascii() || lig.is_some() {
+                Some(*tfm_code)
+            } else {
+                unicode_accent_base_ascii(*ch)
+            };
+            let italic = code.map_or(Scaled::ZERO, |c| fonts.glyph(*font, c).italic);
+            self.hlist.push(HItem::Kern {
+                width: italic,
+                explicit: true,
+            });
+        }
+    }
+
     fn push_char_with_lig_kern(
         &mut self,
         ch: char,

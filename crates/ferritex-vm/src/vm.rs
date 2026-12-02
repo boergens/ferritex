@@ -450,6 +450,14 @@ pub enum PrimId {
     CopyFont,
     // `\-`: a discretionary hyphen (tex.web §1117)
     DiscHyphen,
+    // LaTeX: \frenchspacing, \nonfrenchspacing, \@, \raggedright, \raggedleft
+    FrenchSpacing,
+    NonFrenchSpacing,
+    AtSpaceFactor,
+    RaggedRight,
+    RaggedLeft,
+    // LaTeX's \maybe@ic after/inside \textit{..} & co. (internal)
+    MaybeItalicCorrection,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -922,6 +930,12 @@ static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("bibitem", PrimId::BibItem),
     ("textbf", PrimId::TextBf),
     ("textit", PrimId::TextIt),
+    ("frenchspacing", PrimId::FrenchSpacing),
+    ("nonfrenchspacing", PrimId::NonFrenchSpacing),
+    ("@", PrimId::AtSpaceFactor),
+    ("raggedright", PrimId::RaggedRight),
+    ("raggedleft", PrimId::RaggedLeft),
+    ("__ferritex_maybe_ic", PrimId::MaybeItalicCorrection),
     ("emph", PrimId::Emph),
     ("texttt", PrimId::TextTt),
     ("textrm", PrimId::TextRm),
@@ -1359,7 +1373,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::DiscHyphen;
+    pub const LAST: PrimId = PrimId::MaybeItalicCorrection;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -1594,6 +1608,9 @@ pub enum StomachCommand {
     },
     /// `\/`: the italic correction of the preceding character (tex.web §1113).
     ItalicCorrection,
+    /// LaTeX's `\maybe@ic` → `\sw@slant`: the italic correction of the last character, put
+    /// before a trailing skip and penalty.
+    MaybeItalicCorrection,
     HPenalty {
         penalty: i32,
     },
@@ -8413,6 +8430,52 @@ impl<'a> TexVm<'a> {
                 self.flush_after_assignment();
                 None
             }
+            PrimId::FrenchSpacing | PrimId::NonFrenchSpacing => {
+                // latex.ltx: \frenchspacing sets these \sfcode's to 1000; \nonfrenchspacing to
+                // 3000 (.?!), 2000 (:), 1500 (;), 1250 (,).
+                let french = prim == PrimId::FrenchSpacing;
+                for (c, sf) in [('.', 3000), ('?', 3000), ('!', 3000), (':', 2000), (';', 1500), (',', 1250)] {
+                    let v = if french { 1000 } else { sf };
+                    self.eqtb.set_code(CodeTable::SfCode, c as usize, v, false);
+                }
+                None
+            }
+            PrimId::AtSpaceFactor => {
+                // latex.ltx: \def\@{\spacefactor\@m{}}
+                if self.in_hmode_hint {
+                    self.eqtb.set_count(CountReg::SPACE_FACTOR, 1000, false);
+                }
+                Some(StomachCommand::CharBoundary)
+            }
+            PrimId::RaggedRight | PrimId::RaggedLeft => {
+                // latex.ltx \raggedright: \rightskip 0pt plus 1fil, \leftskip 0pt,
+                // \finalhyphendemerits 0, \parindent 0pt (\raggedleft swaps the skips).
+                let fil = GlueSpec { width: Scaled::ZERO, stretch: Scaled::ONE_PT, stretch_order: GlueOrder::Fil, shrink: Scaled::ZERO, shrink_order: GlueOrder::Normal };
+                let (l, r) = if prim == PrimId::RaggedRight { (GlueSpec::ZERO, fil) } else { (fil, GlueSpec::ZERO) };
+                self.eqtb.set_skip(SkipReg::LEFT_SKIP, l, false);
+                self.eqtb.set_skip(SkipReg::RIGHT_SKIP, r, false);
+                self.eqtb.set_count(CountReg::FINAL_HYPHEN_DEMERITS, 0, false);
+                self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
+                None
+            }
+            PrimId::MaybeItalicCorrection => {
+                // latex.ltx \maybe@ic: if the current font is upright and the next token is
+                // not in \nocorrlist (`,` and `.`), add the italic correction of the last
+                // character (\sw@slant moves a trailing skip and penalty after it).
+                let fk = self.eqtb.font();
+                let slant = self.fonts.tfm_for_key(fk).font_dimen(1, fk.size_sp);
+                if slant.sp() > 0 || !self.in_hmode_hint {
+                    return None;
+                }
+                let next = self.next_raw_token();
+                if let Some(t) = next {
+                    self.push_tokens(vec![t]);
+                    if matches!(t.kind, TokenKind::Char { ch: ',' | '.', .. }) {
+                        return None;
+                    }
+                }
+                Some(StomachCommand::MaybeItalicCorrection)
+            }
             PrimId::FlushBottom | PrimId::RaggedBottom => {
                 let v = i32::from(prim == PrimId::FlushBottom);
                 let global = core::mem::take(&mut self.pending_global);
@@ -9439,11 +9502,41 @@ impl<'a> TexVm<'a> {
                     _ => "rmfamily",
                 };
                 let sw_id = self.interner.intern(switch_name);
-                let mut seq = Vec::with_capacity(body.len() + 3);
+                // latex.ltx \DeclareTextFontCommand: {\switch \check@icl #1 \check@icr}, where
+                // both checks are \maybe@ic (the right one after the group); \text@command
+                // drops them for an empty or blank argument and \nocorr at either end.
+                let blank = body.iter().all(|t| {
+                    matches!(t.kind, TokenKind::Char { cat: CatCode::Space, .. })
+                });
+                let nocorr_id = self.interner.intern("nocorr");
+                let is_nocorr = |t: Option<&Token>| {
+                    t.is_some_and(|t| t.kind == TokenKind::ControlSeq(nocorr_id))
+                };
+                let (left_ic, right_ic) = if blank {
+                    (false, false)
+                } else {
+                    let first = is_nocorr(body.first());
+                    let last = body.len() > 1 && is_nocorr(body.last());
+                    match (first, last) {
+                        (true, false) => (false, true),
+                        (true, true) => (false, false),
+                        (false, true) => (true, false),
+                        (false, false) => (true, true),
+                    }
+                };
+                let ic_id = self.interner.intern("__ferritex_maybe_ic");
+                let ic = Token::new(TokenKind::ControlSeq(ic_id), span);
+                let mut seq = Vec::with_capacity(body.len() + 5);
                 seq.push(lbrace);
                 seq.push(Token::new(TokenKind::ControlSeq(sw_id), span));
+                if left_ic {
+                    seq.push(ic);
+                }
                 seq.extend(body);
                 seq.push(rbrace);
+                if right_ic && self.in_hmode_hint {
+                    seq.push(ic);
+                }
                 self.push_tokens(seq);
                 None
             }
