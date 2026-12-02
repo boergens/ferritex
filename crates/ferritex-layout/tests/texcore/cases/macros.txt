@@ -54,3 +54,9 @@
 {\gdef\a}\S\a
 === tail_recursion_depth
 \count1=0 \def\l{\advance\count1 by1 \ifnum\count1<100000 \expandafter\l\fi}\l \edef\r{\the\count1}\S\r
+=== outer_in_skipped_text
+\outer\def\o{}\def\r{x}\iffalse \o \def\r{y}\fi \S\r
+=== outer_in_definition
+\outer\def\o{}\def\r{a\o b}\S\r
+=== outer_in_edef_noexpand
+\outer\def\o{}\edef\r{a\noexpand\o b}\S\r \def\q{\ifx\o\relax T\else F\fi}\S\q

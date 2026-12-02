@@ -21,3 +21,14 @@
 === write_deferred
 === jobname
 >> macro:->case
+=== scantokens_file_ended
+>> macro:->abc
+=== scantokens_everyeof
+>> macro:->abc
+=== read_unmatched_brace
+>> macro:->a
+>> macro:->{x}
+>> macro:->N
+=== input_everyeof
+>> macro:->b
+>> undefined

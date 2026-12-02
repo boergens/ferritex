@@ -87,3 +87,10 @@
 >> macro:->
 === tail_recursion_depth
 >> macro:->100000
+=== outer_in_skipped_text
+>> macro:->y
+=== outer_in_definition
+>> macro:->a
+=== outer_in_edef_noexpand
+>> macro:->a\o b
+>> macro:->\ifx

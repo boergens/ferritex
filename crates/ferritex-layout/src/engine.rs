@@ -4317,8 +4317,12 @@ $$
         // boot gets into the variant generator, where a \gdef inside a group is undone at
         // the group's end because the save stack does not retain global values (texcore
         // case `group_global_after_local`), and \fontdimen-based intarrays do not work. Its
-        // diagnostics are tolerated here until then; any other file must be clean.
-        let diags: Vec<_> = diags.iter().filter(|d| d.file != "expl3-code.tex").collect();
+        // diagnostics, and those of expl3.ltx that follow from it (a runaway argument now
+        // stops at the end of expl3-code.tex as in TeX, so expl3.ltx runs without expl3),
+        // are tolerated here until then; any other file must be clean.
+        let diags: Vec<_> = diags.iter()
+            .filter(|d| d.file != "expl3-code.tex" && d.file != "expl3.ltx")
+            .collect();
         assert!(diags.is_empty(), "pdflatex.ini diags: {diags:?}");
 
         let paper_src =

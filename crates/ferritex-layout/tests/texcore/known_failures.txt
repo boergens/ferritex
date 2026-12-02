@@ -10,10 +10,6 @@ group_gdef_after_local
 group_global_after_local
 group_global_let
 group_nested_global
-input_braces
-input_noeol
 lccode_tables
-mac_meaning_long
 param_char_other
-read_file
 write_deferred
