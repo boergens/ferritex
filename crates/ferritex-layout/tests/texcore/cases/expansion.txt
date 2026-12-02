@@ -60,3 +60,9 @@
 \toks0{#}\edef\r{\the\toks0,}\S\r
 === csname_alias
 \let\bcs\csname \def\foo{F}\edef\r{\bcs foo\endcsname.}\S\r
+=== csname_missing_endcsname
+\edef\r{\expandafter\string\csname ab\relax cd\endcsname}\S\r
+=== csname_nested_string
+\edef\r{\expandafter\string\csname a\expandafter\string\csname b\endcsname\endcsname}\S\r
+=== ifcsname_missing_endcsname
+\def\ab{}\edef\r{\ifcsname ab\relax T\else F\fi}\S\r

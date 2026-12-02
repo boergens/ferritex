@@ -69,3 +69,9 @@
 >> macro:->##,
 === csname_alias
 >> macro:->F.
+=== csname_missing_endcsname
+>> macro:->\ab\relax cd\endcsname
+=== csname_nested_string
+>> macro:->\a\b
+=== ifcsname_missing_endcsname
+>> macro:->\relax T

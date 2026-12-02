@@ -827,7 +827,6 @@ pub struct TexVm<'a> {
     pub vfs: &'a dyn VirtualFileSystem,
     input_stack: Vec<InputFrame>,
     par_cs: CsId,
-    endcsname_cs: CsId,
     or_cs: CsId,
     else_cs: CsId,
     fi_cs: CsId,
@@ -891,7 +890,6 @@ impl<'a> TexVm<'a> {
         vfs: &'a dyn VirtualFileSystem,
     ) -> Self {
         let par_cs = interner.intern("par");
-        let endcsname_cs = interner.intern("endcsname");
         let or_cs = interner.intern("or");
         let else_cs = interner.intern("else");
         let fi_cs = interner.intern("fi");
@@ -908,7 +906,6 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             par_cs,
-            endcsname_cs,
             or_cs,
             else_cs,
             fi_cs,
@@ -991,7 +988,6 @@ impl<'a> TexVm<'a> {
             vfs: &dummy_vfs,
             input_stack: Vec::new(),
             par_cs: CsId(0),
-            endcsname_cs: CsId(0),
             or_cs: CsId(0),
             else_cs: CsId(0),
             fi_cs: CsId(0),
@@ -1072,7 +1068,6 @@ impl<'a> TexVm<'a> {
         }
 
         let par_cs = interner.intern("par");
-        let endcsname_cs = interner.intern("endcsname");
         let or_cs = interner.intern("or");
         let else_cs = interner.intern("else");
         let fi_cs = interner.intern("fi");
@@ -1089,7 +1084,6 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             par_cs,
-            endcsname_cs,
             or_cs,
             else_cs,
             fi_cs,
@@ -3370,13 +3364,44 @@ impl<'a> TexVm<'a> {
         String::new()
     }
 
+    /// The primitive a token currently means, if it is a control sequence (or active
+    /// character) bound to a primitive.
+    fn token_prim(&mut self, tok: Token) -> Option<PrimId> {
+        let id = match tok.kind {
+            TokenKind::ControlSeq(id) => id,
+            TokenKind::Char {
+                ch,
+                cat: CatCode::Active,
+            } => self.interner.intern_active(ch),
+            _ => return None,
+        };
+        match self.eqtb.cs(id) {
+            CsBinding::Primitive(p) => PrimId::from_u16(p),
+            _ => None,
+        }
+    }
+
+    /// Collects the name of `\csname`/`\ifcsname` (tex.web §372, e-TeX §1767): expand with
+    /// `get_x_token` while character tokens arrive; the first non-character token must *mean*
+    /// `\endcsname` (so `\let\cs_end:\endcsname` works), otherwise TeX complains "Missing
+    /// \endcsname inserted" (§373) and backs the offending token up.
     fn read_until_endcsname(&mut self) -> String {
         let mut out = String::new();
         while let Some(tok) = self.next_expanded_token() {
             match tok.kind {
-                TokenKind::ControlSeq(id) if id == self.endcsname_cs => break,
                 TokenKind::Char { ch, .. } => out.push(ch),
-                _ => {}
+                _ => {
+                    if self.token_prim(tok) != Some(PrimId::Endcsname) {
+                        let esc = self.escape_prefix_str();
+                        self.report(
+                            Severity::Error,
+                            tok.span,
+                            format!("Missing {esc}endcsname inserted"),
+                        );
+                        self.push_tokens(vec![tok]);
+                    }
+                    break;
+                }
             }
         }
         out
@@ -11204,11 +11229,11 @@ Wrong
             &vfs,
         );
         let snap = vm.build_format_snapshot("pdflatex", ini_bytes);
-        // Loading expl3-code.tex still goes wrong early: `\cs:w ... \cs_end:` (`\cs_end:` is
-        // `\let` to `\endcsname`) is not recognised, so a `\csname` runs on through the source
-        // (texcore case `endcsname_alias`). The scanners now report the resulting TeX errors
-        // ("Missing number", "You can't use ... after \the") instead of silently using 0, so
-        // those diagnostics are tolerated here until that is fixed; any other file must be clean.
+        // expl3-code.tex is still not loaded cleanly: after the \endcsname fix the
+        // boot gets into the variant generator, where a \gdef inside a group is undone at
+        // the group's end because the save stack does not retain global values (texcore
+        // case `group_global_after_local`), and \fontdimen-based intarrays do not work. Its
+        // diagnostics are tolerated here until then; any other file must be clean.
         let diags: Vec<_> = vm.diagnostics.iter().filter(|d| d.file != "expl3-code.tex").collect();
         assert_eq!(
             diags.len(),

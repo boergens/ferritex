@@ -76,12 +76,18 @@ fn cmd_initex(args: &[String]) {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("plain");
-    let (snap, diags) =
-        IncrementalEngine::dump_initex_format(format_label, &format_src, &vfs).unwrap_or_else(|e| {
-            eprintln!("initex error: {e}");
-            std::process::exit(1);
-        });
+    let (snap, diags, log) =
+        IncrementalEngine::dump_initex_format_with_log(format_label, &format_src, &vfs)
+            .unwrap_or_else(|e| {
+                eprintln!("initex error: {e}");
+                std::process::exit(1);
+            });
     let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Like `tex -ini`, keep the transcript next to the format (`latex.rtexfmt` -> `latex.log`).
+    let log_path = output_path.with_extension("log");
+    if let Err(e) = std::fs::write(&log_path, log.as_bytes()) {
+        eprintln!("warning: could not write {}: {e}", log_path.display());
+    }
 
     let ser_t0 = Instant::now();
     let bytes = snap.to_bytes();

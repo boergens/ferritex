@@ -10,7 +10,6 @@ csname_basic
 edef_iffalse_brace
 edef_long
 edef_string_brace
-endcsname_alias
 exp_chain_long
 exp_noexpand_toplevel
 exp_the_toks_edef
@@ -31,7 +30,6 @@ if_number_brace_trick
 if_number_fi
 ifcase_or_nospace
 ifcat_basic
-ifcsname_alias
 ifnum_else_nospace
 ifnum_fi_nospace
 ifnum_true_else_nospace
