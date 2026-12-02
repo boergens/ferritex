@@ -58,3 +58,5 @@
 \let\a=a \edef\r{\ifx\a a T\else F\fi\ifx ab T\else F\fi\ifx aa T\else F\fi\ifx\bgroup\egroup T\else F\fi}\S\r
 === ifcsname_alias
 \let\ecs\endcsname \def\foo{F}\edef\r{\ifcsname foo\ecs T\else F\fi.}\def\q{Q}\S\r \S\q
+=== ifx_let_same_prim
+\let\a\cleaders \let\b\cleaders \edef\r{\ifx\a\b T\else F\fi\ifx\a\leaders T\else F\fi\ifx\a\cleaders T\else F\fi}\S\r

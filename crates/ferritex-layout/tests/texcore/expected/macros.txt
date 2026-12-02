@@ -65,3 +65,15 @@
 >> macro:->\a \b c\d 1\,e
 === global_prefix_macro
 >> macro:->5,
+=== mac_meaning_aliases
+>> \cleaders
+>> \unpenalty
+>> \valign
+>> \-
+>> \showthe
+>> \splitbotmark:
+=== mac_meaning_escapechar
+>> macro:->!long macro:->x!tolerance
+=== mac_meaning_font_scaled
+>> select font cmr10 at 12.0pt
+>> select font cmr10 at 10.5pt

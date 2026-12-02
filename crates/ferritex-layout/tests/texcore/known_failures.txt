@@ -6,7 +6,6 @@ box_wd_font
 box_wd_kern
 box_wd_kernlig
 box_wd_text
-csname_basic
 edef_iffalse_brace
 edef_long
 edef_string_brace
@@ -15,7 +14,6 @@ exp_noexpand_toplevel
 exp_the_toks_edef
 exp_the_toks_hash
 exp_unexpanded_def
-futurelet
 group_gdef_after_local
 group_global_after_local
 group_global_let
@@ -23,7 +21,6 @@ group_nested_global
 idiom_def_in_arg
 idiom_edef_noexpand_list
 idiom_gaddto_toks
-idiom_newif
 idiom_strip_pt
 if_else_stray
 if_number_brace_trick
@@ -34,22 +31,16 @@ ifnum_else_nospace
 ifnum_fi_nospace
 ifnum_true_else_nospace
 ifx_chars
-ifx_delims
-ifx_prims
 input_braces
 input_endinput
 input_noeol
 lccode_tables
-let_active
 lex_backslash_eol
 lex_ctrlM_inline
 lex_ctrl_space_eol
 lex_endlinechar_timing
 mac_meaning_chars
-mac_meaning_font
-mac_meaning_let_prim
 mac_meaning_long
-mac_meaning_param
 message_bgroup
 num_basic
 num_big

@@ -60,3 +60,5 @@
 === ifcsname_alias
 >> macro:->T.
 >> macro:->Q
+=== ifx_let_same_prim
+>> macro:->TFT

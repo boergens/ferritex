@@ -40,3 +40,9 @@
 \def\a#1 #2{x #1}\S\a \def\b{\a\b c\d1\,e}\S\b
 === global_prefix_macro
 \count1=1 \def\x{\count1=5 }{\global\x}\edef\r{\the\count1,}\S\r
+=== mac_meaning_aliases
+\let\a\cleaders \S\a \let\a\unpenalty \S\a \let\a\valign \S\a \let\a\- \S\a \S\showthe \S\splitbotmark
+=== mac_meaning_escapechar
+\escapechar=`! \long\def\a{x}\edef\r{\meaning\a\meaning\tolerance}\escapechar=`\\ \S\r
+=== mac_meaning_font_scaled
+\font\c=cmr10 scaled 1200 \S\c \font\d=cmr10 at 10.5pt \S\d
