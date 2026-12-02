@@ -6,6 +6,10 @@ use ferritex_render::{
     synctex_inverse_json, write_synctex,
 };
 use ferritex_vfs::MemoryVfs;
+use ferritex_vm::ResourceLimits;
+
+/// Stack of the wasm32-unknown-unknown target (Rust's default `-z stack-size`).
+const WASM_STACK: usize = 1 << 20;
 
 /// Self-contained pure-WASM (`wasm32-unknown-unknown`) / WebWorker incremental compilation session.
 /// Zero `wasm-bindgen` or external crate dependencies: communicates over a clean linear-memory C-ABI.
@@ -17,6 +21,7 @@ pub struct WasmCompilerSession {
     last_aux_json: String,
     last_pdf: Vec<u8>,
     last_synctex: Vec<u8>,
+    limits: ResourceLimits,
 }
 
 impl Default for WasmCompilerSession {
@@ -28,7 +33,9 @@ impl Default for WasmCompilerSession {
 impl WasmCompilerSession {
     pub fn new() -> Self {
         let vfs = MemoryVfs::new();
-        let engine = IncrementalEngine::new(&vfs);
+        let mut engine = IncrementalEngine::new(&vfs);
+        let limits = ResourceLimits::default().with_thread_stack(WASM_STACK);
+        engine.limits = limits;
         vfs.clear_missing_assets();
         Self {
             vfs,
@@ -38,6 +45,7 @@ impl WasmCompilerSession {
             last_aux_json: String::new(),
             last_pdf: Vec::new(),
             last_synctex: Vec::new(),
+            limits,
         }
     }
 
@@ -46,7 +54,15 @@ impl WasmCompilerSession {
             Some(snap) => IncrementalEngine::from_format(snap.clone(), &self.vfs),
             None => IncrementalEngine::new(&self.vfs),
         };
+        self.engine.limits = self.limits;
         self.vfs.clear_missing_assets();
+    }
+
+    /// Step budget per compile (`None`: unlimited); a runaway document then stops with
+    /// "interrupted: step limit reached" instead of blocking the worker.
+    pub fn set_step_limit(&mut self, max_steps: Option<u64>) {
+        self.limits.max_steps = max_steps;
+        self.engine.limits = self.limits;
     }
 
     /// Hydrate a Tectonic-style `FTXBND01` asset bundle (`.tfm`, `.vf`, `.pfb`, `hyphen.tex`)
@@ -231,6 +247,19 @@ pub unsafe extern "C" fn ferritex_session_load_format(
 #[no_mangle]
 pub unsafe extern "C" fn ferritex_session_clear_format(session: *mut WasmCompilerSession) {
     (*session).clear_format();
+}
+
+/// Step budget per compile; `0` (or a negative or non-finite value) means unlimited.
+///
+/// # Safety
+/// `session` must be a valid pointer from `ferritex_session_new`.
+#[no_mangle]
+pub unsafe extern "C" fn ferritex_session_set_step_limit(
+    session: *mut WasmCompilerSession,
+    max_steps: f64,
+) {
+    let limit = (max_steps.is_finite() && max_steps >= 1.0).then_some(max_steps as u64);
+    (*session).set_step_limit(limit);
 }
 
 /// # Safety

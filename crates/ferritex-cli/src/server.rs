@@ -29,6 +29,7 @@ use ferritex_render::{
     synctex_inverse_json, write_synctex,
 };
 use ferritex_vfs::native::NativeVfs;
+use ferritex_vm::{ResourceLimits, ENGINE_THREAD_STACK};
 
 const EMBEDDED_STUDIO_HTML: &str = include_str!("../../../web/index.html");
 const EMBEDDED_WORKER_JS: &str = include_str!("../../../web/worker.js");
@@ -63,7 +64,12 @@ struct Studio {
     port: u16,
 }
 
-pub fn run_live_server(initial_source: String, root_dir: &Path, port: u16) -> io::Result<()> {
+pub fn run_live_server(
+    initial_source: String,
+    root_dir: &Path,
+    port: u16,
+    limits: ResourceLimits,
+) -> io::Result<()> {
     // Bind before anything else: the ready line below must only appear once the port
     // is ours, because the VS Code extension takes it as the signal to connect.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -73,6 +79,7 @@ pub fn run_live_server(initial_source: String, root_dir: &Path, port: u16) -> io
     let vfs = NativeVfs::new_confined(root_dir);
     let examples_vfs = NativeVfs::new_confined("examples");
     let mut engine = IncrementalEngine::new(&vfs);
+    engine.limits = limits;
     vfs.refresh();
     let cold_upd = engine.compile_cold(initial_source.as_bytes(), &vfs);
     println!(
@@ -118,8 +125,10 @@ pub fn run_live_server(initial_source: String, root_dir: &Path, port: u16) -> io
         let studio = Arc::clone(&studio);
         // If the thread cannot be spawned, the closure is dropped, and with it the
         // slot and the stream.
+        // Connections compile documents: give them the engine's stack (see `ResourceLimits`).
         let _ = std::thread::Builder::new()
             .name(String::from("ferritex-http"))
+            .stack_size(ENGINE_THREAD_STACK)
             .spawn(move || {
                 let _slot = slot;
                 serve_connection(&stream, &studio);
@@ -534,7 +543,9 @@ fn lock_state(studio: &Studio) -> MutexGuard<'_, SharedStudioState> {
             let mut guard = poisoned.into_inner();
             studio.state.clear_poison();
             let st = &mut *guard;
+            let limits = st.engine.limits;
             st.engine = IncrementalEngine::new(&st.vfs);
+            st.engine.limits = limits;
             st.cached_bundle = None;
             guard
         }

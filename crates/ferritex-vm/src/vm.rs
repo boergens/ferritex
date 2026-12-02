@@ -12,6 +12,7 @@ use ferritex_vfs::VirtualFileSystem;
 
 use crate::color::{parse_pdf_color_cmd, ColorPalette};
 use crate::lexer::{InputFrame, ScannerState};
+use crate::limits::{ResourceLimits, RunGuard, RunStop};
 use crate::math_ast::{decode_knuth_mathchar, MathAccentKind, MathAtom, MathAtomKind, MathNode};
 use crate::tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzLabelSpec};
 use crate::transcript::{Selector, Transcript};
@@ -826,6 +827,8 @@ pub struct TexVm<'a> {
     pub hyphenation: &'a mut HyphenationDict,
     pub vfs: &'a dyn VirtualFileSystem,
     input_stack: Vec<InputFrame>,
+    /// Capacity limits, budgets and input-stack bookkeeping (`limits.rs`).
+    guard: RunGuard,
     par_cs: CsId,
     endcsname_cs: CsId,
     or_cs: CsId,
@@ -907,6 +910,7 @@ impl<'a> TexVm<'a> {
             hyphenation,
             vfs,
             input_stack: Vec::with_capacity(8),
+            guard: RunGuard::new(),
             par_cs,
             endcsname_cs,
             or_cs,
@@ -990,6 +994,7 @@ impl<'a> TexVm<'a> {
             hyphenation: &mut hyph,
             vfs: &dummy_vfs,
             input_stack: Vec::new(),
+            guard: RunGuard::new(),
             par_cs: CsId(0),
             endcsname_cs: CsId(0),
             or_cs: CsId(0),
@@ -1088,6 +1093,7 @@ impl<'a> TexVm<'a> {
             hyphenation,
             vfs,
             input_stack: Vec::with_capacity(8),
+            guard: RunGuard::new(),
             par_cs,
             endcsname_cs,
             or_cs,
@@ -1977,6 +1983,7 @@ impl<'a> TexVm<'a> {
         state: ScannerState,
     ) {
         self.input_stack.clear();
+        self.guard.input_tokens = 0;
         self.outer_main_offset = start_offset;
         self.outer_main_line = start_line.max(1);
         self.input_stack.push(InputFrame::Source {
@@ -2033,7 +2040,9 @@ impl<'a> TexVm<'a> {
 
     #[inline]
     fn open_group(&mut self) {
-        self.eqtb.begin_group();
+        if !self.eqtb.begin_group() {
+            self.overflow("grouping levels", ferritex_core::eqtb::MAX_GROUP_LEVEL as usize + 1);
+        }
     }
 
     #[inline]
@@ -2044,7 +2053,174 @@ impl<'a> TexVm<'a> {
         }
     }
 
+    /// Set the capacity limits and budgets of this run (TeX Live's defaults otherwise). Call it
+    /// on the thread that will drive the VM: the native stack guard is measured from here.
+    pub fn set_limits(&mut self, limits: ResourceLimits) {
+        self.guard.limits = limits;
+        self.guard.stack_base = crate::limits::stack_address();
+        self.eqtb.save_size = limits.save_size;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.guard.deadline = limits.max_millis.map(|ms| {
+                std::time::Instant::now() + std::time::Duration::from_millis(ms)
+            });
+        }
+    }
+
+    pub fn limits(&self) -> &ResourceLimits {
+        &self.guard.limits
+    }
+
+    /// Why the run stopped early (capacity exceeded or budget used up), if it did.
+    pub fn run_stop(&self) -> Option<&RunStop> {
+        self.guard.stop.as_ref()
+    }
+
+    /// tex.web §94 `overflow`: "TeX capacity exceeded, sorry [<what>=<size>]". This is a fatal
+    /// error: the VM reads no more input, so every caller unwinds and the engine finishes with
+    /// what it has.
+    fn overflow(&mut self, what: &'static str, size: usize) {
+        if self.guard.stop.is_some() {
+            return;
+        }
+        let span = self.current_error_span();
+        self.report(
+            Severity::Error,
+            span,
+            format!("TeX capacity exceeded, sorry [{what}={size}]"),
+        );
+        self.stop_run(RunStop::Capacity(what, size));
+    }
+
+    /// Stop the run because a step or time budget ran out.
+    fn interrupt(&mut self, why: &'static str) {
+        if self.guard.stop.is_some() {
+            return;
+        }
+        let span = self.current_error_span();
+        self.report(Severity::Error, span, format!("interrupted: {why}"));
+        self.stop_run(RunStop::Interrupted(why));
+    }
+
+    fn stop_run(&mut self, stop: RunStop) {
+        self.guard.stop = Some(stop);
+        // Free the input (it may be what exhausted memory); `next_raw_token` returns `None`
+        // from now on.
+        self.input_stack.clear();
+        self.guard.input_tokens = 0;
+    }
+
+    /// Location for an error message: the innermost file being read.
+    fn current_error_span(&self) -> SourceSpan {
+        for frame in self.input_stack.iter().rev() {
+            if let InputFrame::Source { file_id, pos, line, .. } = frame {
+                return SourceSpan::new(*file_id, *pos as u32, *pos as u32, *line);
+            }
+        }
+        SourceSpan::new(FileId::MAIN, self.outer_main_offset, self.outer_main_offset, self.outer_main_line)
+    }
+
+    /// Count one step of the run (a token list or file pushed onto the input stack) against
+    /// the step and time budgets. Returns `false` when the run has been stopped.
+    #[inline]
+    fn count_step(&mut self) -> bool {
+        let g = &mut self.guard;
+        g.steps += 1;
+        if let Some(max) = g.limits.max_steps {
+            if g.steps > max {
+                self.interrupt("step limit reached");
+                return false;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if g.steps & 0x3fff == 0 {
+            if let Some(deadline) = g.deadline {
+                if std::time::Instant::now() >= deadline {
+                    self.interrupt("time limit reached");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Pop the top input frame (TeX's `pop_input` / `end_token_list`), keeping the token count
+    /// of the input stack up to date.
+    #[inline]
+    fn pop_frame(&mut self) -> Option<InputFrame> {
+        let frame = self.input_stack.pop();
+        if let Some(InputFrame::Tokens { tokens, .. }) = &frame {
+            self.guard.input_tokens = self.guard.input_tokens.saturating_sub(tokens.len());
+        }
+        frame
+    }
+
+    /// Pop finished token lists off the top of the input stack ("conserve stack space",
+    /// tex.web §325 `back_input`, §390 `macro_call`), so that tail calls such as
+    /// `\def\a{\a}\a` run in constant space.
+    #[inline]
+    fn pop_finished_token_frames(&mut self) {
+        while let Some(InputFrame::Tokens { tokens, cursor }) = self.input_stack.last() {
+            if *cursor < tokens.len() {
+                break;
+            }
+            self.pop_frame();
+        }
+    }
+
+    /// Push a token list or file onto the input stack (`push_input`, tex.web §321), enforcing
+    /// TeX's `stack_size`, `max_in_open` and (approximately) `main_memory`.
+    fn push_frame(&mut self, frame: InputFrame) {
+        if self.guard.stop.is_some() || !self.count_step() {
+            return;
+        }
+        self.pop_finished_token_frames();
+        if self.input_stack.len() >= self.guard.limits.stack_size {
+            self.overflow("input stack size", self.guard.limits.stack_size);
+            return;
+        }
+        match &frame {
+            InputFrame::Tokens { tokens, .. } => {
+                let n = tokens.len();
+                self.guard.input_tokens += n;
+                if self.guard.input_tokens > self.guard.limits.main_memory {
+                    // The running count may over-estimate; recount before failing.
+                    let exact: usize = self
+                        .input_stack
+                        .iter()
+                        .map(|f| match f {
+                            InputFrame::Tokens { tokens, .. } => tokens.len(),
+                            InputFrame::Source { .. } => 0,
+                        })
+                        .sum::<usize>()
+                        + n;
+                    self.guard.input_tokens = exact;
+                    if exact > self.guard.limits.main_memory {
+                        self.overflow("main memory size", self.guard.limits.main_memory);
+                        return;
+                    }
+                }
+            }
+            InputFrame::Source { .. } => {
+                // tex.web §328 `begin_file_reading`: "text input levels".
+                let open = self
+                    .input_stack
+                    .iter()
+                    .filter(|f| matches!(f, InputFrame::Source { .. }))
+                    .count();
+                if open >= self.guard.limits.max_in_open {
+                    self.overflow("text input levels", self.guard.limits.max_in_open);
+                    return;
+                }
+            }
+        }
+        self.input_stack.push(frame);
+    }
+
     fn next_raw_token(&mut self) -> Option<Token> {
+        if self.guard.stop.is_some() {
+            return None;
+        }
         loop {
             if self.input_stack.len() == 1 {
                 if let InputFrame::Source {
@@ -2062,7 +2238,7 @@ impl<'a> TexVm<'a> {
             if let Some(tok) = top.next_raw_token(&self.eqtb, self.interner, self.par_cs) {
                 return Some(tok);
             }
-            let popped = self.input_stack.pop();
+            let popped = self.pop_frame();
             // e-TeX `\everyeof`: inject token list when an `\input` file or `\scantokens` frame reaches EOF
             if !self.input_stack.is_empty() && matches!(popped, Some(InputFrame::Source { .. })) {
                 if let Some(eof_toks) = self.eqtb.toks(ToksReg::EVERY_EOF).cloned() {
@@ -2074,9 +2250,10 @@ impl<'a> TexVm<'a> {
         }
     }
 
+    /// Insert a token list into the input (TeX's `back_list` / `begin_token_list`).
     fn push_tokens(&mut self, tokens: Vec<Token>) {
         if !tokens.is_empty() {
-            self.input_stack.push(InputFrame::Tokens { tokens, cursor: 0 });
+            self.push_frame(InputFrame::Tokens { tokens, cursor: 0 });
         }
     }
 
@@ -2092,8 +2269,43 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    /// Single-step expansion (`\expandafter` semantics: expands `tok` at most ONE step).
+    /// `expand_token_once` with TeX Live's expansion depth limit (`expand_depth`, checked in
+    /// tex.ch's `expand`; pdfTeX §1782 shares the counter with `\numexpr`): recursive expansion
+    /// (`\expandafter`, `\number`, `\csname`, conditionals ...) stops with "TeX capacity
+    /// exceeded, sorry [expansion depth=10000]" instead of overflowing the native stack.
+    #[inline]
     fn expand_token_once(&mut self, tok: Token) -> Result<Vec<Token>, Token> {
+        if !self.enter_expansion() {
+            return Ok(Vec::new());
+        }
+        let r = self.expand_token_once_unguarded(tok);
+        self.leave_expansion();
+        r
+    }
+
+    /// TeX Live's `incr(expand_depth_count); if expand_depth_count>=expand_depth then
+    /// overflow(...)`, plus the native stack guard. Returns `false` when the run stopped.
+    #[inline]
+    pub(crate) fn enter_expansion(&mut self) -> bool {
+        if self.guard.expand_depth + 1 >= self.guard.limits.expand_depth {
+            self.overflow("expansion depth", self.guard.limits.expand_depth);
+            return false;
+        }
+        if self.guard.native_stack_exhausted() {
+            self.overflow("native stack size", self.guard.limits.native_stack_bytes);
+            return false;
+        }
+        self.guard.expand_depth += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn leave_expansion(&mut self) {
+        self.guard.expand_depth -= 1;
+    }
+
+    /// Single-step expansion (`\expandafter` semantics: expands `tok` at most ONE step).
+    fn expand_token_once_unguarded(&mut self, tok: Token) -> Result<Vec<Token>, Token> {
         let cs_id = match tok.kind {
             TokenKind::ControlSeq(id) if id == self.noexpand_marker_cs => {
                 // Unwrap `\noexpand`ed token without expanding it
@@ -2251,7 +2463,7 @@ impl<'a> TexVm<'a> {
                 Some(PrimId::ScanTokens) => {
                     let raw = self.read_general_box_group();
                     let txt = self.tokens_to_serialized_tex(&raw);
-                    self.input_stack.push(InputFrame::from_scantokens(
+                    self.push_frame(InputFrame::from_scantokens(
                         Arc::from(txt.as_bytes()),
                         tok.span.line.max(1),
                     ));
@@ -2492,8 +2704,7 @@ impl<'a> TexVm<'a> {
                         let has_ext = name.rsplit('/').next().map_or(false, |b| b.contains('.'));
                         let shown = if has_ext { name.clone() } else { format!("{name}.tex") };
                         let fid = self.register_input_file(&shown);
-                        self.input_stack
-                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                        self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                     } else {
                         self.report(
                             Severity::Error,
@@ -2511,18 +2722,11 @@ impl<'a> TexVm<'a> {
 
     /// Pull next fully expanded non-expandable token.
     fn next_expanded_token(&mut self) -> Option<Token> {
-        let mut budget = 0usize;
+        // No cap on the number of expansions in a row: TeX has none (`\def\a{\a}\a` loops
+        // forever in constant space). Runaway input ends at TeX's capacity limits or the
+        // run's step/time budget (`ResourceLimits`).
         loop {
             let tok = self.next_raw_token()?;
-            budget += 1;
-            if budget > 32_768 {
-                self.report(
-                    Severity::Error,
-                    tok.span,
-                    "macro expansion depth limit exceeded",
-                );
-                return Some(tok);
-            }
             match self.expand_token_once(tok) {
                 Ok(repl) => {
                     self.push_tokens(repl);
@@ -2604,6 +2808,11 @@ impl<'a> TexVm<'a> {
 
     /// Record an error or warning and print it to the terminal and log like TeX does.
     pub fn report(&mut self, severity: Severity, span: SourceSpan, message: impl Into<String>) {
+        if self.guard.stop.is_some() {
+            // After a fatal error TeX says nothing more (tex.web §93 `succumb`); code that
+            // is unwinding may still notice "missing" input.
+            return;
+        }
         let message = message.into();
         let file = self.file_name_of(span.file);
         match severity {
@@ -3196,6 +3405,9 @@ impl<'a> TexVm<'a> {
     fn expand_token_vec(&mut self, raw_tokens: Vec<Token>) -> Vec<Token> {
         let prev_sup = self.suppress_protected;
         self.suppress_protected = true;
+        // `push_tokens` pops finished token lists first; do that now so that the frames
+        // below `saved_stack_len` stay put while the list is expanded.
+        self.pop_finished_token_frames();
         let saved_stack_len = self.input_stack.len();
         self.push_tokens(raw_tokens);
         let mut expanded = Vec::new();
@@ -3206,7 +3418,7 @@ impl<'a> TexVm<'a> {
                 break;
             };
             let Some(tok) = top.next_raw_token(&self.eqtb, self.interner, self.par_cs) else {
-                self.input_stack.pop();
+                self.pop_frame();
                 continue;
             };
             match self.expand_token_once(tok) {
@@ -3215,7 +3427,7 @@ impl<'a> TexVm<'a> {
             }
         }
         while self.input_stack.len() > saved_stack_len {
-            self.input_stack.pop();
+            self.pop_frame();
         }
         self.suppress_protected = prev_sup;
         expanded
@@ -4189,7 +4401,33 @@ impl<'a> TexVm<'a> {
 
     /// Parses math mode (`$...$`, `$$...$$`, `\[...\]`, `\begin{equation}...\end{equation}`),
     /// including Plain TeX infix `\over`, `\atop`, `\choose` (`\atopwithdelims()`), matrices, and 15-bit `\mathchardef`!
+    /// Enter a nested math list or braced math group. In TeX these are groups (`math_group`,
+    /// `math_left_group`, ...), so their nesting counts against "grouping levels" (tex.web
+    /// §274); the native stack is checked too. Returns `false` (run stopped) when too deep.
+    fn enter_math_nesting(&mut self) -> bool {
+        let depth = self.eqtb.group_level() + self.guard.math_depth;
+        if depth >= ferritex_core::eqtb::MAX_GROUP_LEVEL {
+            self.overflow("grouping levels", ferritex_core::eqtb::MAX_GROUP_LEVEL as usize + 1);
+            return false;
+        }
+        if self.guard.native_stack_exhausted() {
+            self.overflow("native stack size", self.guard.limits.native_stack_bytes);
+            return false;
+        }
+        self.guard.math_depth += 1;
+        true
+    }
+
     fn parse_math_list(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
+        if !self.enter_math_nesting() {
+            return vec![Vec::new()];
+        }
+        let rows = self.parse_math_list_inner(closing);
+        self.guard.math_depth -= 1;
+        rows
+    }
+
+    fn parse_math_list_inner(&mut self, closing: MathDelimiterEnd) -> Vec<Vec<MathNode>> {
         let prev_math = self.in_math;
         self.in_math = true;
         let mut rows: Vec<Vec<MathNode>> = vec![Vec::new()];
@@ -4424,6 +4662,15 @@ impl<'a> TexVm<'a> {
     }
 
     fn parse_math_braced_group_already_opened(&mut self) -> Vec<MathNode> {
+        if !self.enter_math_nesting() {
+            return Vec::new();
+        }
+        let nodes = self.parse_math_braced_group_inner();
+        self.guard.math_depth -= 1;
+        nodes
+    }
+
+    fn parse_math_braced_group_inner(&mut self) -> Vec<MathNode> {
         let mut nodes: Vec<MathNode> = Vec::new();
         let mut pending_infix: Option<(bool, Option<char>, Option<char>, Vec<MathNode>, SourceSpan)> =
             None;
@@ -5352,6 +5599,11 @@ impl<'a> TexVm<'a> {
     /// Execute VM forward until the next `StomachCommand` is produced (or EOF).
     pub fn next_stomach_command(&mut self) -> Option<StomachCommand> {
         loop {
+            if self.eqtb.save_overflowed() {
+                // tex.web §273 `check_full_save_stack`.
+                self.overflow("save size", self.eqtb.save_size);
+                return None;
+            }
             let tok = self.next_expanded_token()?;
             let span = tok.span;
 
@@ -8121,7 +8373,12 @@ impl<'a> TexVm<'a> {
             PrimId::ParShape => {
                 let _ = self.take_global_flag();
                 self.consume_optional_equals();
-                let n = self.read_integer().max(0);
+                let n = self.read_integer().max(0) as usize;
+                // tex.web §1248: `get_node(2n+1)` for the shape overflows main memory first.
+                if n.saturating_mul(2).saturating_add(1) > self.guard.limits.main_memory {
+                    self.overflow("main memory size", self.guard.limits.main_memory);
+                    return None;
+                }
                 for _ in 0..(n * 2) {
                     let _ = self.read_stream_dimen();
                 }
@@ -8314,8 +8571,7 @@ impl<'a> TexVm<'a> {
                 for cand in &candidates {
                     if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(cand) {
                         let fid = self.register_input_file(cand);
-                        self.input_stack
-                            .push(InputFrame::from_source(fid, bytes, 0, 1));
+                        self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                         loaded = true;
                         break;
                     }
@@ -8554,8 +8810,7 @@ impl<'a> TexVm<'a> {
                     });
                 if let Some((fname, bytes)) = found {
                     let fid = self.register_input_file(&fname);
-                    self.input_stack
-                        .push(InputFrame::from_source(fid, bytes, 0, 1));
+                    self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
                 } else {
                     self.report(
                         Severity::Error,
@@ -9975,7 +10230,7 @@ impl<'a> TexVm<'a> {
 
     fn eval_tex_snippet_to_cell(&mut self, snippet: &str) -> TableCell {
         let saved_stack = core::mem::take(&mut self.input_stack);
-        self.input_stack.push(InputFrame::from_scantokens(
+        self.push_frame(InputFrame::from_scantokens(
             Arc::from(snippet.as_bytes()),
             1,
         ));
@@ -10606,7 +10861,7 @@ impl<'a> TexVm<'a> {
 
     fn push_scantokens_str(&mut self, snippet: &str, span: SourceSpan) {
         if !snippet.is_empty() {
-            self.input_stack.push(InputFrame::from_scantokens(
+            self.push_frame(InputFrame::from_scantokens(
                 Arc::from(snippet.as_bytes()),
                 span.line.max(1),
             ));

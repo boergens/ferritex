@@ -9,7 +9,7 @@ use ferritex_core::{
 use ferritex_fonts::{FontSystem, ResolvedLigKern};
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
-    ColAlign, ColorPalette, HyperrefConfig, JobDate, ScannerState, StomachCommand, TableCell,
+    ColAlign, ColorPalette, HyperrefConfig, JobDate, ResourceLimits, ScannerState, StomachCommand, TableCell,
     TableCellSegment, TableRow, TexVm, TheoremEnvSpec, TikzAnchor, Transcript, VmDiagnostic,
 };
 
@@ -127,6 +127,8 @@ pub struct IncrementalEngine {
     /// Names of the files read besides the main file; entry `i` is `FileId(i + 1)` in the
     /// pages' source spans. Kept across incremental runs so ids stay stable.
     file_table: Vec<String>,
+    /// TeX's capacity limits and the run's step/time budget (TeX Live's defaults, no budget).
+    pub limits: ResourceLimits,
 }
 
 /// Apply the job's name and date to a fresh VM (TeX's `fix_date_and_time` at job start).
@@ -186,6 +188,7 @@ impl IncrementalEngine {
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
             input_deps: Vec::new(),
             file_table: Vec::new(),
+            limits: ResourceLimits::default(),
         }
     }
 
@@ -220,6 +223,7 @@ impl IncrementalEngine {
             max_print_line: ferritex_vm::MAX_PRINT_LINE,
             input_deps: Vec::new(),
             file_table: Vec::new(),
+            limits: ResourceLimits::default(),
         }
     }
 
@@ -306,6 +310,7 @@ impl IncrementalEngine {
             vfs,
         );
         start_job(&mut vm, &job.0, &job.1, job.2, job.3, true);
+        vm.set_limits(self.limits);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -462,6 +467,7 @@ impl IncrementalEngine {
             vfs,
         );
         start_job(&mut vm, &job.0, &job.1, job.2, job.3, true);
+        vm.set_limits(self.limits);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -653,6 +659,7 @@ impl IncrementalEngine {
         );
         start_job(&mut vm, &job.0, &job.1, job.2, job.3, false);
         vm.input_files = self.file_table.clone();
+        vm.set_limits(self.limits);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();

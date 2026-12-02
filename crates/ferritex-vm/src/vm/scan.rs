@@ -1002,10 +1002,26 @@ impl<'a> TexVm<'a> {
         g
     }
 
+    /// `scan_expr_body` counted against the expansion depth, as pdfTeX §1782 does: nested
+    /// `\numexpr\numexpr...` recurse through `scan_int`, not through `expand`.
+    pub(crate) fn scan_expr(&mut self, level: Level) -> Val {
+        if !self.enter_expansion() {
+            return match level {
+                Level::Int => Val::Int(0),
+                Level::Dimen => Val::Dimen(0),
+                Level::Glue => Val::Glue(GlueSpec::ZERO),
+                _ => Val::Mu(GlueSpec::ZERO),
+            };
+        }
+        let v = self.scan_expr_body(level);
+        self.leave_expansion();
+        v
+    }
+
     /// e-TeX `scan_expr`: evaluates an expression of type `level` (`\numexpr`, `\dimexpr`,
     /// `\glueexpr`, `\muexpr`) up to an optional `\relax`. Integers and dimensions are kept
     /// in the `width` field of a `GlueSpec`.
-    pub(crate) fn scan_expr(&mut self, level: Level) -> Val {
+    fn scan_expr_body(&mut self, level: Level) -> Val {
         const NONE: u8 = 0; // `(` seen, or `( <expr> )` seen
         const ADD: u8 = 1;
         const SUB: u8 = 2;

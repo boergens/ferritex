@@ -11,9 +11,32 @@ use ferritex_layout::IncrementalEngine;
 use ferritex_pdf::write_pdf_report;
 use ferritex_render::write_synctex_files;
 use ferritex_vfs::{native::NativeVfs, AssetBundle, VirtualFileSystem};
-use ferritex_vm::Severity;
+use ferritex_vm::{ResourceLimits, Severity, ENGINE_THREAD_STACK};
 
 fn main() {
+    // The engine recurses (nested expansion, boxes, math lists); give it a stack that holds
+    // TeX Live's limits (expansion depth 10000, 255 grouping levels). See `ResourceLimits`.
+    let worker = std::thread::Builder::new()
+        .name(String::from("ferritex"))
+        .stack_size(ENGINE_THREAD_STACK)
+        .spawn(run_cli)
+        .expect("spawn engine thread");
+    if worker.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+/// Limits for engines driven by the CLI: TeX Live's capacities on an `ENGINE_THREAD_STACK`
+/// thread, plus the optional budgets given on the command line.
+fn cli_limits(max_steps: Option<u64>, max_millis: Option<u64>) -> ResourceLimits {
+    ResourceLimits {
+        max_steps,
+        max_millis,
+        ..ResourceLimits::default().with_thread_stack(ENGINE_THREAD_STACK)
+    }
+}
+
+fn run_cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let subcmd = args.first().map(|s| s.as_str()).unwrap_or("help");
 
@@ -34,10 +57,11 @@ fn print_usage() {
          USAGE:\n  \
            ferritex initex [plain.tex] [-o plain.rtexfmt]\n  \
            ferritex build <input.tex> [--fmt plain.rtexfmt] [--jobname name] [--synctex] [-o output.pdf]\n  \
+                          [--step-limit N] [--time-limit-ms N]\n  \
            ferritex bundle [-o web/texlive-core.ftxbundle] [--no-pfb]\n  \
            ferritex bench [--sections 40] [--runs 3] [--out-dir DIR]\n  \
            ferritex corpus [--count 30] [--with-pdflatex] [--out-dir DIR]\n  \
-           ferritex serve [input.tex] [--port 8420]"
+           ferritex serve [input.tex] [--port 8420] [--step-limit N] [--time-limit-ms N]"
     );
 }
 
@@ -121,6 +145,8 @@ fn cmd_build(args: &[String]) {
     let mut fmt_path: Option<PathBuf> = None;
     let mut jobname: Option<String> = None;
     let mut emit_synctex = false;
+    let mut max_steps: Option<u64> = None;
+    let mut max_millis: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -147,6 +173,19 @@ fn cmd_build(args: &[String]) {
             "--synctex" | "-synctex=1" => {
                 emit_synctex = true;
                 i += 1;
+            }
+            "--step-limit" | "--time-limit-ms" => {
+                let v = value(i);
+                let Ok(n) = v.parse::<u64>() else {
+                    eprintln!("error: {a} needs a number, got {v}");
+                    std::process::exit(2);
+                };
+                if a == "--step-limit" {
+                    max_steps = Some(n);
+                } else {
+                    max_millis = Some(n);
+                }
+                i += 2;
             }
             _ if a.starts_with('-') => {
                 eprintln!("error: unknown option {a}");
@@ -208,6 +247,7 @@ fn cmd_build(args: &[String]) {
         IncrementalEngine::new(&vfs)
     };
     engine.jobname = jobname.clone();
+    engine.limits = cli_limits(max_steps, max_millis);
     if let Some(n) = std::env::var("max_print_line")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1000,15 +1040,35 @@ fn cmd_corpus(args: &[String]) {
 
 fn cmd_serve(args: &[String]) {
     fn usage_error(msg: &str) -> ! {
-        eprintln!("error: {msg}\nusage: ferritex serve [input.tex] [--port 8420]");
+        eprintln!(
+            "error: {msg}\nusage: ferritex serve [input.tex] [--port 8420] [--step-limit N] \
+             [--time-limit-ms N]"
+        );
         std::process::exit(2);
     }
 
     let mut input_file: Option<PathBuf> = None;
     let mut port = 8420u16;
+    // A runaway document must not hang the server: 30 s per compile unless told otherwise.
+    let mut max_steps: Option<u64> = None;
+    let mut max_millis: Option<u64> = Some(30_000);
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--step-limit" || arg == "--time-limit-ms" {
+            i += 1;
+            let Some(n) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
+                usage_error(&format!("{arg} needs a number"));
+            };
+            if arg == "--step-limit" {
+                max_steps = Some(n);
+            } else {
+                // 0 turns the time limit off.
+                max_millis = (n > 0).then_some(n);
+            }
+            i += 1;
+            continue;
+        }
         let port_value = if arg == "--port" {
             i += 1;
             match args.get(i) {
@@ -1052,7 +1112,8 @@ fn cmd_serve(args: &[String]) {
         )
     };
 
-    if let Err(e) = server::run_live_server(initial_source, &root_dir, port) {
+    let limits = cli_limits(max_steps, max_millis);
+    if let Err(e) = server::run_live_server(initial_source, &root_dir, port, limits) {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
