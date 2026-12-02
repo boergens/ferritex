@@ -1478,95 +1478,60 @@ impl StomachBuilder {
                 span,
                 ..
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
-                // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
-                // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
-                // font's at the heading.
-                let class_pt = eqtb.count(CountReg::CLASS_PT);
-                let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
-                let ex = fonts.ex_height(FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)));
-                let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
-                let (pre_ex, post_ex, size) = match level {
-                    1 => (3.5, 2.3, LatexSize::Large2),
-                    2 => (3.25, 1.5, LatexSize::Large),
-                    _ => (3.25, 1.5, LatexSize::Normal),
-                };
-                let (pt_size, heading_bls) = latex_size_pt(class_pt, size);
-                let post_glue = GlueSpec::new(ex_f(post_ex), ex_f(0.2), Scaled::ZERO);
-                self.push_vertical_glue(
-                    GlueSpec::new(ex_f(pre_ex), ex_f(1.0), ex_f(0.2)),
-                    true,
-                    span,
-                );
-                let sec_dest = format!(
-                    "sec:{}",
-                    number.as_deref().unwrap_or(title.as_str())
-                );
-                let bm_title = match number {
-                    Some(ref n) => format!("{n} {title}"),
-                    None => title.clone(),
-                };
-                if level <= 2 {
-                    self.pending_outlines.push(OutlineEntry {
-                        level,
-                        title: bm_title,
-                        dest: sec_dest.clone(),
-                        page_index: 0,
-                    });
-                }
-                let heading_str = match number {
-                    Some(n) => format!("{n}\u{2003}{title}"),
-                    None => title,
-                };
-                self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
-                    &heading_str,
-                    FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size)),
-                    Scaled::from_pt_f64(heading_bls),
-                    false,
-                    eqtb,
-                    fonts,
-                    hyphen,
-                    span,
-                );
-                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
-                self.push_vertical_glue(post_glue, false, span);
-                self.carryover.suppress_next_indent = true;
-                self.try_ship_pages(eqtb, fonts, false);
+                self.layout_section_heading(level, number, title, true, eqtb, fonts, hyphen, span);
             }
             StomachCommand::BeginAbstract { span } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
-                self.typeset_standalone_block(
-                    "Abstract",
-                    FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(9.5)),
-                    Scaled::from_pt_f64(11.5),
-                    true,
-                    eqtb,
-                    fonts,
-                    hyphen,
-                    span,
-                );
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.5)), false, span);
-                self.carryover.left_margin_extra = Scaled::from_pt_f64(28.0);
-                self.carryover.right_margin_extra = Scaled::from_pt_f64(28.0);
-                self.carryover.suppress_next_indent = true;
-                let mut fk = eqtb.font();
-                fk.size_sp = Scaled::from_pt_f64(9.0);
-                eqtb.set_font(fk, false);
-                eqtb.set_skip(
-                    SkipReg::BASELINESKIP,
-                    GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
-                    false,
-                );
+                let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
+                if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                    // article.cls, two columns: \section*{\abstractname}.
+                    self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
+                } else if standard {
+                    self.begin_standard_abstract(eqtb, fonts, hyphen, span);
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                    self.typeset_standalone_block(
+                        "Abstract",
+                        FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(9.5)),
+                        Scaled::from_pt_f64(11.5),
+                        true,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.5)), false, span);
+                    self.carryover.left_margin_extra = Scaled::from_pt_f64(28.0);
+                    self.carryover.right_margin_extra = Scaled::from_pt_f64(28.0);
+                    self.carryover.suppress_next_indent = true;
+                    let mut fk = eqtb.font();
+                    fk.size_sp = Scaled::from_pt_f64(9.0);
+                    eqtb.set_font(fk, false);
+                    eqtb.set_skip(
+                        SkipReg::BASELINESKIP,
+                        GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                        false,
+                    );
+                }
             }
             StomachCommand::EndAbstract { span } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.carryover.left_margin_extra = Scaled::ZERO;
-                self.carryover.right_margin_extra = Scaled::ZERO;
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
-                self.try_ship_pages(eqtb, fonts, false);
+                let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
+                if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                } else if standard {
+                    // \endquotation: \@endparenv adds \topsep + \partopsep of \small.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.carryover.left_margin_extra = Scaled::ZERO;
+                    self.carryover.right_margin_extra = Scaled::ZERO;
+                    let (_, small_t) = abstract_list_seps(eqtb.count(CountReg::CLASS_PT));
+                    self.addvspace(small_t, span);
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.carryover.left_margin_extra = Scaled::ZERO;
+                    self.carryover.right_margin_extra = Scaled::ZERO;
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
+                    self.try_ship_pages(eqtb, fonts, false);
+                }
             }
             StomachCommand::BeginTheoremLike {
                 header,
@@ -2383,12 +2348,13 @@ impl StomachBuilder {
             StomachCommand::EndSpanningHeader => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 self.in_spanning_header = false;
-                self.push_vertical_glue(
-                    GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
-                    false,
-                    SourceSpan::default(),
-                );
+                // latex.ltx \@topnewpage: the header's \vbox ends with \vskip -\dbltextfloatsep and
+                // is placed like a top float followed by \dbltextfloatsep, so nothing is added
+                // between the header (with its own trailing glue) and the columns.
                 let hdr_items = core::mem::take(&mut self.carryover.pending_vitems);
+                // The columns start fresh: their first line gets \topskip.
+                self.carryover.has_boxes_on_page = false;
+                self.carryover.prev_depth = Scaled::ZERO;
                 self.carryover.top_spanning_height += vlist_natural_height(&hdr_items);
                 self.carryover.top_spanning_vitems.extend(hdr_items);
                 self.recompute_carryover_totals();
@@ -2894,6 +2860,134 @@ impl StomachBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// `\section` & co. as article.cls's `\@startsection` (`outline`: add a bookmark).
+    #[allow(clippy::too_many_arguments)]
+    fn layout_section_heading(
+        &mut self,
+        level: u8,
+        number: Option<String>,
+        title: String,
+        outline: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+            self.flush_paragraph(eqtb, fonts, hyphen);
+            // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
+            // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
+            // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
+            // font's at the heading.
+            let class_pt = eqtb.count(CountReg::CLASS_PT);
+            let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+            let ex = fonts.ex_height(FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)));
+            let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
+            let (pre_ex, post_ex, size) = match level {
+                1 => (3.5, 2.3, LatexSize::Large2),
+                2 => (3.25, 1.5, LatexSize::Large),
+                _ => (3.25, 1.5, LatexSize::Normal),
+            };
+            let (pt_size, heading_bls) = latex_size_pt(class_pt, size);
+            let post_glue = GlueSpec::new(ex_f(post_ex), ex_f(0.2), Scaled::ZERO);
+            self.addvspace(GlueSpec::new(ex_f(pre_ex), ex_f(1.0), ex_f(0.2)), span);
+            let sec_dest = format!(
+                "sec:{}",
+                number.as_deref().unwrap_or(title.as_str())
+            );
+            let bm_title = match number {
+                Some(ref n) => format!("{n} {title}"),
+                None => title.clone(),
+            };
+            if outline && level <= 2 {
+                self.pending_outlines.push(OutlineEntry {
+                    level,
+                    title: bm_title,
+                    dest: sec_dest.clone(),
+                    page_index: 0,
+                });
+            }
+            let heading_str = match number {
+                Some(n) => format!("{n}\u{2003}{title}"),
+                None => title,
+            };
+            self.emit_destination(sec_dest);
+            self.typeset_standalone_block(
+                &heading_str,
+                FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size)),
+                Scaled::from_pt_f64(heading_bls),
+                false,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+            self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+            self.push_vertical_glue(post_glue, false, span);
+            self.carryover.suppress_next_indent = true;
+            self.try_ship_pages(eqtb, fonts, false);
+    }
+
+    /// LaTeX's `\addvspace`: after glue of nonzero natural width keep the larger of the two
+    /// (`\@xaddvskip`), else add the glue.
+    fn addvspace(&mut self, spec: GlueSpec, span: SourceSpan) {
+        if let Some(VItem::Glue { spec: last, .. }) = self.carryover.pending_vitems.last() {
+            if last.width.sp() > 0 {
+                if spec.width > last.width {
+                    let last = *last;
+                    self.carryover.pending_vitems.pop();
+                    self.carryover.natural_height -= last.width;
+                    self.push_vertical_glue(spec, true, span);
+                }
+                return;
+            }
+        }
+        self.push_vertical_glue(spec, true, span);
+    }
+
+    /// article.cls's one-column abstract: `\small`, `\begin{center}{\bfseries
+    /// \abstractname\vspace{-.5em}\vspace{\z@}}\end{center}`, then a `quotation` (margins
+    /// `\leftmargini` on both sides, first lines indented by `\listparindent` = 1.5em).
+    fn begin_standard_abstract(
+        &mut self,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        self.flush_paragraph(eqtb, fonts, hyphen);
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let pt = Scaled::from_pt_f64;
+        let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+        let (small_pt, small_bls) = latex_size_pt(class_pt, LatexSize::Small);
+        let (normal_t, small_t) = abstract_list_seps(class_pt);
+        // TeX's 2.5em and 1.5em: n·em + em/2, truncated (scan_dimen with a fraction).
+        let em_times = |q: Scaled, whole: i32| Scaled::from_sp(q.sp() * whole + q.sp() / 2);
+        let normal_em = fonts.em_quad(FontKey::styled(FontStyle::Roman, pt(normal_pt)));
+        let small_em = fonts.em_quad(FontKey::styled(FontStyle::Roman, pt(small_pt)));
+        let left = em_times(normal_em, 2);
+        let indent = em_times(small_em, 1);
+        // center: \addvspace{\topsep+\partopsep} (normal size: \small has not run \@listi).
+        self.addvspace(normal_t, span);
+        let bold = FontKey::styled(FontStyle::Bold, pt(small_pt));
+        self.typeset_standalone_block("Abstract", bold, pt(small_bls), true, eqtb, fonts, hyphen, span);
+        // \vspace{-.5em}\vspace{\z@}: -.5em of the bold font, then zero skips, so that
+        // \end{center}'s \addvspace adds its whole \topsep+\partopsep.
+        let half_em = Scaled::from_sp(fonts.em_quad(bold).sp() / 2);
+        self.push_vertical_glue(GlueSpec::fixed(-half_em), false, span);
+        self.push_vertical_glue(GlueSpec::ZERO, false, span);
+        self.addvspace(normal_t, span);
+        // quotation: \addvspace with \small's list \topsep+\partopsep.
+        self.addvspace(small_t, span);
+        self.carryover.left_margin_extra = left;
+        self.carryover.right_margin_extra = left;
+        self.carryover.suppress_next_indent = false;
+        let mut fk = eqtb.font();
+        fk.size_sp = pt(small_pt);
+        eqtb.set_font(fk, false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(small_bls)), false);
+        eqtb.set_dimen(DimenReg::PARINDENT, indent, false);
+    }
+
     /// article.cls's `\@maketitle`: `\null\vskip 2em`, a `center` environment with
     /// `{\LARGE title\par}\vskip 1.5em`, the authors in `\large` tabulars (`\and` between
     /// them: `\hskip 1em plus .17fil`), `\vskip 1em{\large date}`, then `\vskip 1.5em`.
@@ -2924,8 +3018,11 @@ impl StomachBuilder {
 
         // \null on the (new) page: an empty box, so \topskip glue goes above it.
         if !self.carryover.has_boxes_on_page {
-            let top = eqtb.skip(SkipReg::TOPSKIP).width;
-            self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+            // On the page \null gets \topskip glue; in \twocolumn[...]'s \vbox it does not.
+            if !self.in_spanning_header {
+                let top = eqtb.skip(SkipReg::TOPSKIP).width;
+                self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+            }
             self.carryover.has_boxes_on_page = true;
             self.carryover.prev_depth = Scaled::ZERO;
             eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
@@ -3688,21 +3785,20 @@ impl StomachBuilder {
                 || !self.carryover.col1_footnotes.is_empty();
 
             if has_visible {
+                // \end{document} is \clearpage, whose \newpage ends the column with \vfil:
+                // the last column is not stretched to the bottom, and columns are not
+                // balanced (LaTeX needs the balance or flushend package for that).
+                rem.push(VItem::Glue {
+                    spec: GlueSpec::hfil(),
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
                 if is_twocol {
                     if self.carryover.active_column == 1 {
                         let col1 = core::mem::take(&mut self.carryover.col1_vitems);
                         self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
                     } else {
-                        // Balance final two-column page when enough lines exist!
-                        let tot_h = vlist_natural_height(&rem);
-                        if tot_h > Scaled::from_pt_int(120) && rem.len() >= 4 {
-                            let half_h = Scaled::from_sp((tot_h.sp() as f64 * 0.53) as i32);
-                            let split = find_best_page_break(&rem, half_h, eqtb.dimen(DimenReg::MAX_DEPTH));
-                            let col1: Vec<VItem> = rem.drain(..split).collect();
-                            self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
-                        } else {
-                            self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
-                        }
+                        self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
                     }
                     self.carryover.active_column = 0;
                 } else {
@@ -3928,6 +4024,19 @@ fn vlist_natural_height(items: &[VItem]) -> Scaled {
         }
     }
     h
+}
+
+/// `\topsep + \partopsep` at normal size and in `\small`'s first-level lists
+/// (size10/11/12.clo), as used around article.cls's abstract.
+fn abstract_list_seps(class_pt: i32) -> (GlueSpec, GlueSpec) {
+    let g = |w: f64, st: f64, sh: f64| {
+        GlueSpec::new(Scaled::from_pt_f64(w), Scaled::from_pt_f64(st), Scaled::from_pt_f64(sh))
+    };
+    match class_pt {
+        11 => (g(12.0, 4.0, 6.0), g(9.0, 3.0, 3.0)),
+        12 => (g(13.0, 6.0, 8.0), g(12.0, 5.0, 7.0)),
+        _ => (g(10.0, 3.0, 5.0), g(6.0, 3.0, 3.0)),
+    }
 }
 
 fn render_vitems_at(

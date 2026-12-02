@@ -458,6 +458,8 @@ pub enum PrimId {
     RaggedLeft,
     // LaTeX's \maybe@ic after/inside \textit{..} & co. (internal)
     MaybeItalicCorrection,
+    // The \endgroup of \end{env}, run after the environment's end code (internal)
+    DeferredEndGroup,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -936,6 +938,7 @@ static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("raggedright", PrimId::RaggedRight),
     ("raggedleft", PrimId::RaggedLeft),
     ("__ferritex_maybe_ic", PrimId::MaybeItalicCorrection),
+    ("__ferritex_endgroup", PrimId::DeferredEndGroup),
     ("emph", PrimId::Emph),
     ("texttt", PrimId::TextTt),
     ("textrm", PrimId::TextRm),
@@ -988,6 +991,7 @@ static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("onecolumn", PrimId::OneColumn),
     ("columnbreak", PrimId::ColumnBreak),
     ("__ferritex_endspanhdr", PrimId::EndSpanningHeader),
+    ("__ferritex_maketitle", PrimId::MakeTitle),
     ("__ferritex_endlink", PrimId::EndLinkInternal),
     ("__ferritex_endtextls", PrimId::EndTextLsInternal),
     ("tikz", PrimId::TikzInline),
@@ -1373,7 +1377,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::MaybeItalicCorrection;
+    pub const LAST: PrimId = PrimId::DeferredEndGroup;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -8458,6 +8462,10 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
                 None
             }
+            PrimId::DeferredEndGroup => {
+                self.close_group();
+                None
+            }
             PrimId::MaybeItalicCorrection => {
                 // latex.ltx \maybe@ic: if the current font is upright and the next token is
                 // not in \nocorrlist (`,` and `.`), add the italic correction of the last
@@ -8669,6 +8677,8 @@ impl<'a> TexVm<'a> {
                     cls_lower.as_str(),
                     "ieeetran" | "acmart" | "revtex4-2" | "revtex4" | "sigconf"
                 );
+                let standard = matches!(cls_lower.as_str(), "article" | "report" | "book");
+                self.eqtb.set_count(CountReg::STANDARD_CLASS, i32::from(standard), true);
                 if conference && want_twocol {
                     self.apply_conference_twocolumn_geometry();
                     return Some(StomachCommand::SetColumns {
@@ -8795,6 +8805,27 @@ impl<'a> TexVm<'a> {
             PrimId::Date => {
                 self.date_text = self.read_braced_or_word_text();
                 None
+            }
+            PrimId::MakeTitle
+                if self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+                    && self.eqtb.count(CountReg::COLUMN_COUNT) >= 2
+                    && self.interner.resolve(cs_id) == "maketitle" =>
+            {
+                // article.cls in two-column mode: \twocolumn[\@maketitle], the title block
+                // set across the full text width above both columns.
+                self.open_group();
+                let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+                self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
+                let inner = self.interner.intern("__ferritex_maketitle");
+                let end_id = self.interner.intern("__ferritex_endspanhdr");
+                self.push_tokens(vec![
+                    Token::new(TokenKind::ControlSeq(inner), span),
+                    Token::new(TokenKind::ControlSeq(end_id), span),
+                ]);
+                Some(StomachCommand::SetColumns {
+                    columns: 2,
+                    spanning_header: true,
+                })
             }
             PrimId::MakeTitle => Some(StomachCommand::MakeTitle {
                 title: self.title_text.clone(),
@@ -9197,6 +9228,13 @@ impl<'a> TexVm<'a> {
                 }
                 if let Some(pos) = self.env_stack.iter().rposition(|e| e == &env) {
                     self.env_stack.remove(pos);
+                }
+                if env == "abstract" {
+                    // latex.ltx \end: the environment's end code (\endquotation's \par) runs
+                    // inside the group; the \endgroup follows.
+                    let eg = self.interner.intern("__ferritex_endgroup");
+                    self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
+                    return Some(StomachCommand::EndAbstract { span });
                 }
                 self.close_group();
                 if self.theorem_defs.contains_key(&env) {

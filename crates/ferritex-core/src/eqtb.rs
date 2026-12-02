@@ -468,6 +468,9 @@ impl CountReg {
     pub const FLUSH_BOTTOM: usize = 4231;
     /// The class's size option in pt (10, 11, 12), which selects LaTeX's size tables.
     pub const CLASS_PT: usize = 4232;
+    /// 1 when the document class is article, report or book (whose layouts the engine
+    /// follows exactly); 0 for others, which get the engine's approximations.
+    pub const STANDARD_CLASS: usize = 4233;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
     /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
     pub const PDF_INT_PARAMS_BASE: usize = 4240;
