@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use ferritex_core::SourceSpan;
 use ferritex_layout::{IncrementalEngine, IncrementalUpdate, LayoutElement, ShippedPage};
-use ferritex_pdf::write_pdf_with_fonts;
+use ferritex_pdf::write_pdf_report;
 use ferritex_render::serialize_live_delta_json_with_vfs;
 use ferritex_vfs::native::NativeVfs;
 use ferritex_vfs::{MemoryVfs, VirtualFileSystem};
@@ -64,6 +64,13 @@ impl DiagnosticCounts {
             }
         }
         c
+    }
+
+    /// Count a warning from outside the VM (e.g. the PDF writer's missing glyphs), as
+    /// `ferritex build` does.
+    pub fn add_warning(&mut self, text: String) {
+        self.warnings += 1;
+        self.first_warning.get_or_insert(text);
     }
 }
 
@@ -1207,11 +1214,15 @@ fn eval_in_process(spec: &CorpusPaperSpec, vfs: &dyn VirtualFileSystem) -> Paper
     let cold_upd = engine.compile_cold(spec.main_tex.as_bytes(), vfs);
     let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
     let pages = engine.pages().len();
-    let diagnostics = DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
+    let mut diagnostics = DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
 
     let pdf_t0 = Instant::now();
-    let pdf_bytes = write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(vfs));
+    let (pdf_bytes, pdf_warnings) =
+        write_pdf_report(engine.pages(), Some(&engine.fonts), Some(vfs));
     let pdf_write_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
+    for w in pdf_warnings {
+        diagnostics.add_warning(format!("PDF: {w}"));
+    }
     let pdf_well_formed =
         pdf_bytes.starts_with(b"%PDF-") && pdf_bytes.trim_ascii_end().ends_with(b"%%EOF");
     let glyph_runs = engine

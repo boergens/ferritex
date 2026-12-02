@@ -579,15 +579,18 @@ fn cmd_bench(args: &[String]) {
     let cold_ms = cold_upd.stats.timings.total_compile_us as f64 / 1000.0;
     let ftx_pages = engine.pages().len();
     let pdf_t0 = Instant::now();
-    let pdf_bytes =
-        ferritex_pdf::write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(&vfs));
+    let (pdf_bytes, pdf_warnings) =
+        write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
     let pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
     let svg_t0 = Instant::now();
     for p in engine.pages() {
         let _svg = ferritex_render::render_page_svg_with_vfs(p, Some(&vfs));
     }
     let svg_all_ms = svg_t0.elapsed().as_secs_f64() * 1000.0;
-    let diags = corpus::DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
+    let mut diags = corpus::DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
+    for w in pdf_warnings {
+        diags.add_warning(format!("PDF: {w}"));
+    }
     println!(
         "    {:<60}: {index_ms:>8.2} ms",
         "TeX Live file index from ls-R (first lookup, once per process)"
@@ -620,13 +623,18 @@ fn cmd_bench(args: &[String]) {
         format!("(not in the sum) SVG of all {ftx_pages} pages")
     );
     println!(
-        "    Ferritex diagnostics: {} error(s), {} warning(s){}",
+        "    Ferritex diagnostics: {} error(s), {} warning(s){}{}",
         diags.errors,
         diags.warnings,
         diags
             .first_error
             .as_deref()
             .map(|e| format!("; first error {e}"))
+            .unwrap_or_default(),
+        diags
+            .first_warning
+            .as_deref()
+            .map(|w| format!("; first warning {w}"))
             .unwrap_or_default()
     );
     checks.push(Check::new(
