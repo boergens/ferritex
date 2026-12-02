@@ -29,9 +29,9 @@ browser while a slider changes one `\vspace`.
   (`crates/ferritex-layout/tests/texcore/`); 140 match today and the rest are tracked as known failures.
 - **Incremental recompiles:** a checkpoint is taken at every page; an edit resumes from the last
   checkpoint before it. In the 21-page document of `ferritex bench`, a one-`\vspace` change
-  recompiles in 1–14 ms, plus up to 9 ms to render the changed pages as SVG. Early cutoff (stopping
-  once the pages after the edit come out unchanged) rarely fires yet, so an edit on page 1 costs as
-  much as a cold compile (about 13 ms).
+  recompiles in about 1–16 ms, plus up to about 14 ms to render the changed pages as SVG. Early
+  cutoff (stopping once the pages after the edit come out unchanged) rarely fires yet, so an edit on
+  page 1 costs as much as a cold compile (about 14 ms) or more.
 - **Web:** the WebAssembly build has no dependencies and talks over a small C ABI (`crates/ferritex-wasm`).
 
 ## Known gaps
