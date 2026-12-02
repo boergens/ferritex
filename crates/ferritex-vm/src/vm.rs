@@ -7666,7 +7666,9 @@ impl<'a> TexVm<'a> {
                         self.fonts.activate_times_virtual_fonts(self.vfs);
                     }
                     let math_bits = match single_pkg {
-                        "amsmath" | "mathtools" | "physics" => math::MATH_PKG_AMSMATH,
+                        "amsmath" | "mathtools" => math::MATH_PKG_AMSMATH,
+                        // physics loads amsmath.
+                        "physics" => math::MATH_PKG_AMSMATH | math::MATH_PKG_PHYSICS,
                         "amssymb" | "amsfonts" => math::MATH_PKG_AMSFONTS,
                         _ => 0,
                     };
@@ -9846,7 +9848,7 @@ impl<'a> TexVm<'a> {
                     let s = if u_s.is_empty() {
                         format!("{v1} to {v2}")
                     } else {
-                        format!("{v1}~{u_s} to {v2}~{u_s}")
+                        format!("{v1}\\,{u_s} to {v2}\\,{u_s}")
                     };
                     self.push_scantokens_str(&s, span);
                 } else {
@@ -9861,7 +9863,7 @@ impl<'a> TexVm<'a> {
                     } else if u_s == "\u{00b0}" {
                         format!("{v_s}{u_s}")
                     } else {
-                        format!("{v_s}~{u_s}")
+                        format!("{v_s}\\,{u_s}")
                     };
                     self.push_scantokens_str(&s, span);
                 }

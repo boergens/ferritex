@@ -16,6 +16,7 @@ use crate::math_symbols::{lookup, AMS_MATH_SYMBOLS, MATH_ACCENTS, MATH_DELIMITER
 /// Bits of `\count` `CountReg::MATH_PACKAGES`: which math packages the document loaded.
 pub(crate) const MATH_PKG_AMSMATH: i32 = 1;
 pub(crate) const MATH_PKG_AMSFONTS: i32 = 2;
+pub(crate) const MATH_PKG_PHYSICS: i32 = 4;
 
 /// What ended a scanned math list.
 #[derive(Clone, Debug, PartialEq)]
@@ -1688,6 +1689,9 @@ impl<'a> TexVm<'a> {
                     l,
                     span,
                 );
+                if self.math_packages() & MATH_PKG_PHYSICS != 0 {
+                    self.physics_operator_braces(n, l, st, span);
+                }
             }
             "bmod" => {
                 // latex.ltx / amsmath `\bmod`.
@@ -2093,7 +2097,8 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let u = self.read_macro_arg();
                 let text = self.format_si_unit_tokens(&u);
-                l.push(self.text_item_from(text, span));
+                let item = self.si_unit_item(text, span);
+                l.push(item);
             }
             "SI" => {
                 let _ = self.try_read_bracket_tokens();
@@ -2106,7 +2111,8 @@ impl<'a> TexVm<'a> {
                     if unit != "%" && unit != "\u{00b0}" {
                         l.push(mu_glue(MathEnv::default().thin_mu_skip));
                     }
-                    l.push(self.text_item_from(unit, span));
+                    let item = self.si_unit_item(unit, span);
+                    l.push(item);
                 }
             }
             "ang" => {
@@ -2220,6 +2226,26 @@ impl<'a> TexVm<'a> {
             }
         }
         d
+    }
+
+    /// A siunitx unit in math mode: `\mathrm{...}` characters, units separated by `\,`
+    /// (`inter-unit-product`); characters the roman font lacks stay text.
+    fn si_unit_item(&self, unit: String, span: SourceSpan) -> MathItem {
+        if !unit.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            return self.text_item_from(unit, span);
+        }
+        let mut items = Vec::with_capacity(unit.len());
+        for c in unit.chars() {
+            if c == ' ' {
+                items.push(MathItem::Glue {
+                    spec: MathEnv::default().thin_mu_skip,
+                    kind: MathGlueKind::Mu,
+                });
+            } else {
+                items.push(MathItem::ord_char(MathChar::new(fam::RM, c as u8), span));
+            }
+        }
+        self.group_item(items, span)
     }
 
     fn text_item_from(&self, text: String, span: SourceSpan) -> MathItem {
@@ -2442,6 +2468,88 @@ impl<'a> TexVm<'a> {
             }
             _ => {}
         }
+    }
+
+    /// physics.sty's `\trigbraces` (`\sin`, `\log`, ...: `m o d()`) and `\opbraces`
+    /// (`\exp`, `\det`, `\Pr`: `m g o d()`): an argument right after the operator becomes an
+    /// auto-sized `\argopen ... \argclose` group (`\mathopen{}\mathclose\bgroup\left`...).
+    fn physics_operator_braces(&mut self, name: &str, l: &mut MList, st: &mut MathState, span: SourceSpan) {
+        let trig = matches!(
+            name,
+            "sin" | "cos" | "tan" | "csc" | "sec" | "cot" | "arcsin" | "arccos" | "arctan"
+                | "sinh" | "cosh" | "tanh" | "coth" | "log" | "ln"
+        );
+        let op = matches!(name, "exp" | "det" | "Pr");
+        if !trig && !op {
+            return;
+        }
+        let d = |code: u32| Delimiter::from_code(code);
+        let group = |me: &mut Self, l: &mut MList, open: Delimiter, close: Delimiter, items: Vec<MathItem>, braced: bool| {
+            let body = if braced {
+                // `{#9}` in `\fbraces`.
+                vec![me.group_item(items, span)]
+            } else {
+                items
+            };
+            let mut inner = vec![MathItem::noad(NoadKind::Left(open), MathField::Empty, span)];
+            inner.extend(body);
+            inner.push(MathItem::noad(NoadKind::Right(close), MathField::Empty, span));
+            l.noad(NoadKind::Open, MathField::List(Vec::new()), span);
+            l.noad(
+                NoadKind::Close,
+                MathField::List(vec![MathItem::noad(NoadKind::Inner, MathField::List(inner), span)]),
+                span,
+            );
+        };
+        let Some(t) = self.next_raw_token() else { return };
+        match t.kind {
+            TokenKind::Char { ch: '(', .. } => {
+                let items = self.scan_until_char(')', st);
+                group(self, l, d(0x028300), d(0x029301), items, op);
+            }
+            TokenKind::Char { ch: '[', .. } => {
+                let opt = self.scan_until_char(']', st);
+                if op {
+                    group(self, l, d(0x05B302), d(0x05D303), opt, true);
+                    return;
+                }
+                // `\trigbraces`: `#1^{#2}\argopen(#3\argclose)`, or `#1 [#2]` without `(`.
+                let Some(t2) = self.next_raw_token() else { return };
+                if matches!(t2.kind, TokenKind::Char { ch: '(', .. }) {
+                    if let Some(MathItem::Noad(n)) = l.items.last_mut() {
+                        n.sup = collapse_field(opt);
+                    }
+                    let items = self.scan_until_char(')', st);
+                    group(self, l, d(0x028300), d(0x029301), items, false);
+                } else {
+                    self.back_input(t2);
+                    l.noad(NoadKind::Open, char_field(fam::RM, b'['), span);
+                    l.items.extend(opt);
+                    l.noad(NoadKind::Close, char_field(fam::RM, b']'), span);
+                }
+            }
+            TokenKind::Char { cat: CatCode::BeginGroup, .. } if op => {
+                let items = self.scan_math_group(st);
+                let lb = lookup(MATH_DELIMITERS, "lbrace").map_or(Delimiter::NULL, |v| d(v & 0xFF_FFFF));
+                let rb = lookup(MATH_DELIMITERS, "rbrace").map_or(Delimiter::NULL, |v| d(v & 0xFF_FFFF));
+                group(self, l, lb, rb, items, true);
+            }
+            _ => self.back_input(t),
+        }
+    }
+
+    /// `{...}` around `items` as a math list item (§1186: a lone Ord stays itself).
+    fn group_item(&self, mut items: Vec<MathItem>, span: SourceSpan) -> MathItem {
+        if items.len() == 1 {
+            if let MathItem::Noad(n) = &items[0] {
+                if (n.kind == NoadKind::Ord && n.sup.is_empty() && n.sub.is_empty())
+                    || matches!(n.kind, NoadKind::Accent(_))
+                {
+                    return items.pop().unwrap_or_else(|| empty_ord(span));
+                }
+            }
+        }
+        MathItem::noad(NoadKind::Ord, MathField::List(items), span)
     }
 
     fn digits_items(s: &str, span: SourceSpan) -> Vec<MathItem> {
