@@ -14,3 +14,6 @@
 /examples/*.synctex
 /.wrangler/
 /demo/.wrangler/
+
+# Local agent/editor state
+/.claude/
