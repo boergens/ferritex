@@ -17,10 +17,6 @@ exp_the_toks_edef
 exp_the_toks_hash
 exp_unexpanded_def
 futurelet
-group_gdef_after_local
-group_global_after_local
-group_global_let
-group_nested_global
 idiom_def_in_arg
 idiom_edef_noexpand_list
 idiom_gaddto_toks

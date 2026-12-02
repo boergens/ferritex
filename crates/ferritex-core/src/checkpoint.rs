@@ -180,8 +180,8 @@ mod tests {
         eqtb.set_dimen(DimenReg::HSIZE, Scaled::from_pt_int(420), false);
         assert_ne!(eqtb.state_hash(), snap0.state_hash());
         let (shared_dirty, _) = eqtb.shared_cow_blocks(&snap0);
-        // Only 1 block in `dimens` was mutated!
-        assert_eq!(shared_dirty, total - 1);
+        // Only 1 block in `dimens` and 1 block of its level table were mutated.
+        assert_eq!(shared_dirty, total - 2);
 
         assert!(eqtb.end_group());
         assert_eq!(eqtb.dimen(DimenReg::HSIZE), snap0.dimen(DimenReg::HSIZE));
