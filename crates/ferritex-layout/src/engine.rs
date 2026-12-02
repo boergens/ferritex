@@ -2775,7 +2775,12 @@ impl StomachBuilder {
         span: SourceSpan,
         fonts: &FontSystem,
     ) {
-        if !ch.is_ascii() {
+        // Non-ASCII characters, and characters in the math fonts (text symbols taken from
+        // cmsy/cmmi as \ensuremath does), are set on their own with their font's slot.
+        if !ch.is_ascii()
+            || matches!(font.style, FontStyle::MathSymbol | FontStyle::MathItalic | FontStyle::MathExtension)
+            || fonts.slot_tfm_name(font.tfm_id).starts_with("tc")
+        {
             self.flush_char_run(fonts);
             self.hlist.push(isolated_glyph(ch, font, color_rgba, span, fonts));
             return;
@@ -4780,7 +4785,95 @@ fn interword_glue(font: FontKey, sf: i32, eqtb: &Eqtb, fonts: &FontSystem) -> Gl
 
 /// A character outside the font's 7-bit range (an accented letter from Unicode input, set
 /// like TeX's `\accent` construction): no ligatures or kerns; the base letter's metrics.
+/// The TFM slot of `ch` in a Computer Modern font of `style` (OT1 for text fonts, OMS for
+/// cmsy, OML for cmmi), for the characters LaTeX's text symbols use.
+fn cm_symbol_code(ch: char, style: FontStyle) -> Option<u8> {
+    match style {
+        FontStyle::MathSymbol => Some(match ch {
+            '\\' => 0x6e,
+            '|' => 0x6a,
+            '{' => 0x66,
+            '}' => 0x67,
+            '\u{2022}' => 0x0f,
+            '\u{00b7}' => 0x01,
+            '\u{2217}' => 0x03,
+            '\u{00a7}' => 0x78,
+            '\u{00b6}' => 0x7b,
+            '\u{2020}' => 0x79,
+            '\u{2021}' => 0x7a,
+            _ => return None,
+        }),
+        FontStyle::MathItalic => Some(match ch {
+            '<' => 0x3c,
+            '>' => 0x3e,
+            _ => return None,
+        }),
+        FontStyle::Typewriter | FontStyle::MathExtension => None,
+        _ => Some(match ch {
+            '\u{2013}' => 0x7b,
+            '\u{2014}' => 0x7c,
+            '\u{2018}' => 0x60,
+            '\u{2019}' => 0x27,
+            '\u{201c}' => 0x5c,
+            '\u{201d}' => 0x22,
+            '\u{00a1}' => 0x3c,
+            '\u{00bf}' => 0x3e,
+            '\u{0131}' => 0x10,
+            '\u{0237}' => 0x11,
+            '\u{00df}' => 0x19,
+            '\u{00e6}' => 0x1a,
+            '\u{0153}' => 0x1b,
+            '\u{00f8}' => 0x1c,
+            '\u{00c6}' => 0x1d,
+            '\u{0152}' => 0x1e,
+            '\u{00d8}' => 0x1f,
+            '\u{02c6}' => 0x5e,
+            '\u{02dc}' => 0x7e,
+            // Only emitted in italic fonts (cmti, cmu), where slot 0x24 is the sterling sign.
+            '\u{00a3}' => 0x24,
+            _ => return None,
+        }),
+    }
+}
+
+/// The TS1 (ts1enc.def) slot of `ch`, for the text companion fonts (tcrm1000 & co.).
+fn ts1_symbol_code(ch: char) -> Option<u8> {
+    Some(match ch {
+        '$' => 36,
+        '\u{00a3}' => 163,
+        '\u{2022}' => 136,
+        '\u{2021}' => 133,
+        '\u{2020}' => 132,
+        '\u{00b6}' => 182,
+        '\u{00b7}' => 183,
+        '\u{00a7}' => 167,
+        '\u{00a9}' => 169,
+        '\u{00ae}' => 174,
+        '\u{2122}' => 151,
+        _ => return None,
+    })
+}
+
 fn isolated_glyph(ch: char, font: FontKey, color_rgba: u32, span: SourceSpan, fonts: &FontSystem) -> HItem {
+    let code = if fonts.slot_tfm_name(font.tfm_id).starts_with("tc") {
+        ts1_symbol_code(ch)
+    } else {
+        cm_symbol_code(ch, font.style)
+    };
+    if let Some(code) = code {
+        let gm = fonts.glyph(font, code);
+        return HItem::Glyph {
+            ch,
+            tfm_code: code,
+            font,
+            width: gm.width,
+            height: gm.height,
+            depth: gm.depth,
+            color_rgba,
+            span,
+            lig: None,
+        };
+    }
     let gm = if let Some(base_ascii) = unicode_accent_base_ascii(ch) {
         fonts.glyph(font, base_ascii)
     } else {

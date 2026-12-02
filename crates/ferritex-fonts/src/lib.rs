@@ -1115,6 +1115,19 @@ impl FontSystem {
         )
     }
 
+    /// The slot of `tfm_name` at `size`, loading it if it is not loaded yet (TeX shares a
+    /// font loaded twice at the same size, tex.web §1260).
+    pub fn shared_font(&mut self, tfm_name: &str, size: Scaled, vfs: &dyn VirtualFileSystem) -> FontKey {
+        if let Some(i) = self
+            .slots
+            .iter()
+            .position(|d| d.tfm_name == tfm_name && d.at_size == size)
+        {
+            return self.slot_font_key(i as u16);
+        }
+        self.declare_font(tfm_name, Some(size), None, vfs).1
+    }
+
     pub fn virtual_font(&self, slot_id: u16) -> Option<&VirtualFont> {
         self.virtual_fonts.get(&slot_id).map(|a| a.as_ref())
     }

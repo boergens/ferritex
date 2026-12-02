@@ -460,6 +460,8 @@ pub enum PrimId {
     MaybeItalicCorrection,
     // The \endgroup of \end{env}, run after the environment's end code (internal)
     DeferredEndGroup,
+    // LaTeX text symbols (\textbackslash, \textendash, \ldots, ...), dispatched by name
+    TextSymbol,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -939,6 +941,54 @@ static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("raggedleft", PrimId::RaggedLeft),
     ("__ferritex_maybe_ic", PrimId::MaybeItalicCorrection),
     ("__ferritex_endgroup", PrimId::DeferredEndGroup),
+    // LaTeX's text symbols (OT1/OMS/OML definitions of latex.ltx and ot1enc.def)
+    ("textbackslash", PrimId::TextSymbol),
+    ("textbar", PrimId::TextSymbol),
+    ("textless", PrimId::TextSymbol),
+    ("textgreater", PrimId::TextSymbol),
+    ("textbraceleft", PrimId::TextSymbol),
+    ("textbraceright", PrimId::TextSymbol),
+    ("textbullet", PrimId::TextSymbol),
+    ("textperiodcentered", PrimId::TextSymbol),
+    ("textasteriskcentered", PrimId::TextSymbol),
+    ("textdagger", PrimId::TextSymbol),
+    ("textdaggerdbl", PrimId::TextSymbol),
+    ("textsection", PrimId::TextSymbol),
+    ("textparagraph", PrimId::TextSymbol),
+    ("textasciicircum", PrimId::TextSymbol),
+    ("textasciitilde", PrimId::TextSymbol),
+    ("textunderscore", PrimId::TextSymbol),
+    ("textdollar", PrimId::TextSymbol),
+    ("textendash", PrimId::TextSymbol),
+    ("textemdash", PrimId::TextSymbol),
+    ("textquoteleft", PrimId::TextSymbol),
+    ("textquoteright", PrimId::TextSymbol),
+    ("textquotedblleft", PrimId::TextSymbol),
+    ("textquotedblright", PrimId::TextSymbol),
+    ("textexclamdown", PrimId::TextSymbol),
+    ("textquestiondown", PrimId::TextSymbol),
+    ("i", PrimId::TextSymbol),
+    ("j", PrimId::TextSymbol),
+    ("pounds", PrimId::TextSymbol),
+    ("textsterling", PrimId::TextSymbol),
+    ("dots", PrimId::TextSymbol),
+    ("ldots", PrimId::TextSymbol),
+    ("textellipsis", PrimId::TextSymbol),
+    ("slash", PrimId::TextSymbol),
+    ("SS", PrimId::TextSymbol),
+    ("LaTeXe", PrimId::TextSymbol),
+    ("copyright", PrimId::TextSymbol),
+    ("textcopyright", PrimId::TextSymbol),
+    ("textregistered", PrimId::TextSymbol),
+    ("texttrademark", PrimId::TextSymbol),
+    ("textvisiblespace", PrimId::TextSymbol),
+    ("textcompwordmark", PrimId::TextSymbol),
+    ("guillemotleft", PrimId::TextSymbol),
+    ("guillemotright", PrimId::TextSymbol),
+    ("guilsinglleft", PrimId::TextSymbol),
+    ("guilsinglright", PrimId::TextSymbol),
+    ("quotedblbase", PrimId::TextSymbol),
+    ("quotesinglbase", PrimId::TextSymbol),
     ("emph", PrimId::Emph),
     ("texttt", PrimId::TextTt),
     ("textrm", PrimId::TextRm),
@@ -1377,7 +1427,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::DeferredEndGroup;
+    pub const LAST: PrimId = PrimId::TextSymbol;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -2483,6 +2533,25 @@ impl<'a> TexVm<'a> {
     }
 
     #[inline]
+    /// The TS1 (text companion) font LaTeX takes `\textsterling`, `\textsection` & co. from
+    /// since 2020 (latex.ltx \DeclareTextSymbolDefault{..}{TS1}): tcrm/tcti/tcbx/tcbi/tctt
+    /// by the current shape, at the nearest size ts1cmr.fd offers.
+    fn ts1_font(&mut self) -> FontKey {
+        let cur = self.eqtb.font();
+        let family = match cur.style {
+            FontStyle::Italic => "tcti",
+            FontStyle::Bold => "tcbx",
+            FontStyle::BoldItalic => "tcbi",
+            FontStyle::Typewriter => "tctt",
+            _ => "tcrm",
+        };
+        const SIZES: [i64; 14] = [500, 600, 700, 800, 900, 1000, 1095, 1200, 1440, 1728, 2074, 2488, 2986, 3583];
+        let hundredths = (cur.size_sp.sp() as i64 * 100 + 32768) / 65536;
+        let nearest = *SIZES.iter().min_by_key(|&&s| (s - hundredths).abs()).unwrap();
+        let name = format!("{family}{nearest:04}");
+        self.fonts.shared_font(&name, cur.size_sp, self.vfs)
+    }
+
     /// `\pdfrandomseed`.
     pub(crate) fn rng_seed(&mut self) -> i32 {
         self.rng().seed()
@@ -8462,6 +8531,74 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
                 None
             }
+            PrimId::TextSymbol => {
+                let name = self.bound_prim_name(cs_id);
+                let snippet = match name {
+                    "textunderscore" => Some("\\kern.06em\\vbox{\\hrule width.3em}"),
+                    "dots" | "ldots" | "textellipsis" => {
+                        Some(".\\kern\\fontdimen3\\font.\\kern\\fontdimen3\\font.\\kern\\fontdimen3\\font")
+                    }
+                    "slash" => Some("/\\penalty\\exhyphenpenalty"),
+                    "SS" => Some("SS"),
+                    "LaTeXe" => Some("\\LaTeX\\kern.15em2$_{\\textstyle\\varepsilon}$"),
+                    "textcompwordmark" => Some("\\kern0pt"),
+                    _ => None,
+                };
+                self.in_hmode_hint = true;
+                if let Some(snip) = snippet {
+                    self.push_scantokens_str(snip, span);
+                    return None;
+                }
+                // OT1 text font characters; OMS (cmsy) and OML (cmmi) ones as \ensuremath does.
+                let cur = self.eqtb.font();
+                let in_style = |style: FontStyle| FontKey::styled(style, cur.size_sp);
+                let (ch, font) = match name {
+                    "textbackslash" => ('\\', in_style(FontStyle::MathSymbol)),
+                    "textbar" => ('|', in_style(FontStyle::MathSymbol)),
+                    "textbraceleft" => ('{', in_style(FontStyle::MathSymbol)),
+                    "textbraceright" => ('}', in_style(FontStyle::MathSymbol)),
+                    "textbullet" => ('\u{2022}', self.ts1_font()),
+                    "textperiodcentered" => ('\u{00b7}', self.ts1_font()),
+                    "textasteriskcentered" => ('\u{2217}', in_style(FontStyle::MathSymbol)),
+                    "textdagger" => ('\u{2020}', self.ts1_font()),
+                    "textdaggerdbl" => ('\u{2021}', self.ts1_font()),
+                    "textsection" => ('\u{00a7}', self.ts1_font()),
+                    "textparagraph" => ('\u{00b6}', self.ts1_font()),
+                    "textless" => ('<', in_style(FontStyle::MathItalic)),
+                    "textgreater" => ('>', in_style(FontStyle::MathItalic)),
+                    "pounds" | "textsterling" => ('\u{00a3}', self.ts1_font()),
+                    "textasciicircum" => ('\u{02c6}', cur),
+                    "textasciitilde" => ('\u{02dc}', cur),
+                    "textdollar" => ('$', self.ts1_font()),
+                    "textendash" => ('\u{2013}', cur),
+                    "textemdash" => ('\u{2014}', cur),
+                    "textquoteleft" => ('\u{2018}', cur),
+                    "textquoteright" => ('\u{2019}', cur),
+                    "textquotedblleft" => ('\u{201c}', cur),
+                    "textquotedblright" => ('\u{201d}', cur),
+                    "textexclamdown" => ('\u{00a1}', cur),
+                    "textquestiondown" => ('\u{00bf}', cur),
+                    "i" => ('\u{0131}', cur),
+                    "j" => ('\u{0237}', cur),
+                    "copyright" | "textcopyright" => ('\u{00a9}', self.ts1_font()),
+                    "textregistered" => ('\u{00ae}', self.ts1_font()),
+                    "texttrademark" => ('\u{2122}', self.ts1_font()),
+                    "textvisiblespace" => ('\u{2423}', cur),
+                    "guillemotleft" => ('\u{00ab}', cur),
+                    "guillemotright" => ('\u{00bb}', cur),
+                    "guilsinglleft" => ('\u{2039}', cur),
+                    "guilsinglright" => ('\u{203a}', cur),
+                    "quotedblbase" => ('\u{201e}', cur),
+                    "quotesinglbase" => ('\u{201a}', cur),
+                    _ => return None,
+                };
+                Some(StomachCommand::Char {
+                    ch,
+                    font,
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
             PrimId::DeferredEndGroup => {
                 self.close_group();
                 None
@@ -10492,7 +10629,12 @@ impl<'a> TexVm<'a> {
                 let base_toks = self.read_macro_arg();
                 let base_str = self.tokens_to_plain_text(&base_toks);
                 let base_ch = base_str.chars().next().unwrap_or(' ');
-                let combined = apply_latex_accent(&acc_name, base_ch);
+                // An accent over nothing (`\^{}`) is the accent character alone.
+                let combined = match (acc_name.as_str(), base_str.trim().is_empty()) {
+                    ("^", true) => '\u{02c6}',
+                    ("~", true) => '\u{02dc}',
+                    _ => apply_latex_accent(&acc_name, base_ch),
+                };
                 self.in_hmode_hint = true;
                 Some(StomachCommand::Char {
                     ch: combined,
@@ -10523,9 +10665,15 @@ impl<'a> TexVm<'a> {
                 };
                 if let Some(ch) = s.chars().next() {
                     self.in_hmode_hint = true;
+                    // \dag, \ddag, \S, \P are \textdagger & co.: TS1 since LaTeX 2020.
+                    let font = if matches!(gname, "dag" | "ddag" | "S" | "P") {
+                        self.ts1_font()
+                    } else {
+                        self.eqtb.font()
+                    };
                     return Some(StomachCommand::Char {
                         ch,
-                        font: self.eqtb.font(),
+                        font,
                         color_rgba: self.eqtb.color_rgba(),
                         span,
                     });
@@ -10563,6 +10711,23 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
+            PrimId::EscapedChar if self.interner.resolve(cs_id) == "_" => {
+                // \_ is \textunderscore: \leavevmode\kern.06em\vbox{\hrule\@width.3em}.
+                self.in_hmode_hint = true;
+                self.push_scantokens_str("\\kern.06em\\vbox{\\hrule width.3em}", span);
+                None
+            }
+            PrimId::EscapedChar if self.interner.resolve(cs_id) == "$" => {
+                // \$ is \textdollar, from TS1 since LaTeX 2020.
+                self.in_hmode_hint = true;
+                let font = self.ts1_font();
+                Some(StomachCommand::Char {
+                    ch: '$',
+                    font,
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
             PrimId::EscapedChar => {
                 let name = self.interner.resolve(cs_id);
                 let ch = name.chars().next().unwrap_or(' ');
@@ -10587,7 +10752,9 @@ impl<'a> TexVm<'a> {
                 }
             }
             PrimId::TexLogo => {
-                self.push_tokens(Self::str_to_tokens("TeX", span));
+                // latex.ltx: \TeX = T\kern-.1667em\lower.5ex\hbox{E}\kern-.125emX\@
+                self.in_hmode_hint = true;
+                self.push_scantokens_str("T\\kern-.1667em\\lower.5ex\\hbox{E}\\kern-.125emX\\@", span);
                 None
             }
             PrimId::MakeAtLetter => {
@@ -10616,7 +10783,13 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::LatexLogo => {
-                self.push_tokens(Self::str_to_tokens("LaTeX", span));
+                // latex.ltx: L\kern-.36em{\sbox\z@ T\vbox to\ht\z@{\hbox{<\sf@size> A}\vss}}
+                // \kern-.15em\TeX, with \sf@size the script size (\scriptsize).
+                self.in_hmode_hint = true;
+                self.push_scantokens_str(
+                    "L\\kern-.36em{\\setbox0\\hbox{T}\\vbox to\\ht0{\\hbox{\\scriptsize A}\\vss}}\\kern-.15em\\TeX",
+                    span,
+                );
                 None
             }
             PrimId::MicrotypeSetup => {
