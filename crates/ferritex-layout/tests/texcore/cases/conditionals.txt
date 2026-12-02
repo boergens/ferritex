@@ -58,3 +58,21 @@
 \let\a=a \edef\r{\ifx\a a T\else F\fi\ifx ab T\else F\fi\ifx aa T\else F\fi\ifx\bgroup\egroup T\else F\fi}\S\r
 === ifcsname_alias
 \let\ecs\endcsname \def\foo{F}\edef\r{\ifcsname foo\ecs T\else F\fi.}\def\q{Q}\S\r \S\q
+=== ifx_let_same_prim
+\let\a\cleaders \let\b\cleaders \edef\r{\ifx\a\b T\else F\fi\ifx\a\leaders T\else F\fi\ifx\a\cleaders T\else F\fi}\S\r
+=== unless_basic
+\def\a{x}\def\b{x}\edef\r{\unless\ifx\a\b T\else F\fi\unless\ifnum1>2 T\else F\fi\unless\iffalse T\fi}\S\r
+=== ifx_noexpand_expandafter
+\def\foo{x}\edef\r{\expandafter\ifx\noexpand\foo\relax T\else F\fi\expandafter\ifx\noexpand\undefinedfoo\relax T\else F\fi\expandafter\ifx\noexpand\hbox\hbox T\else F\fi}\S\r
+=== if_skip_let_fi
+\let\myfi\fi \let\myelse\else \edef\r{\iffalse \iftrue A\myfi B\myelse C\fi D}\S\r
+=== ifcase_else
+\edef\r{\ifcase 5 a\or b\else c\fi\ifcase 1 a\or b\else c\fi\ifcase -1 a\or b\else c\fi}\S\r
+=== if_nested_in_test
+\edef\r{\if\iftrue ab\else cd\fi T\else F\fi.\if\iftrue aa\else cd\fi T\else F\fi}\S\r
+=== ifnum_missing_relation
+\edef\r{\ifnum 1 1 T\else F\fi\ifnum 1 2 T\else F\fi}\S\r
+=== extra_fi_or
+\edef\r{a\fi b\or c\iftrue d\or e\fi}\S\r
+=== currentiflevel
+\edef\r{\the\currentiflevel\iftrue\the\currentiflevel\ifnum1=1 \the\currentiflevel\fi\fi\the\currentiflevel}\S\r

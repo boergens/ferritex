@@ -60,7 +60,9 @@ impl CatCode {
             '}' => Self::EndGroup,
             '$' => Self::MathShift,
             '&' => Self::AlignTab,
-            '\n' | '\r' => Self::EndOfLine,
+            // Only ^^M is an end-of-line character (tex.web §232); ^^J is "other" in plain
+            // TeX and LaTeX (it is LaTeX's \newlinechar and appears in \typeout{...^^J...}).
+            '\r' => Self::EndOfLine,
             '#' => Self::Param,
             '^' => Self::Superscript,
             '_' => Self::Subscript,
@@ -145,6 +147,12 @@ impl MacroArena {
     #[inline]
     pub fn get(&self, id: MacroId) -> &MacroDef {
         &self.defs[id.0 as usize]
+    }
+
+    /// A shared handle to a definition (cheap to clone, unlike the `MacroDef` itself).
+    #[inline]
+    pub fn get_arc(&self, id: MacroId) -> Arc<MacroDef> {
+        Arc::clone(&self.defs[id.0 as usize])
     }
 
     #[inline]

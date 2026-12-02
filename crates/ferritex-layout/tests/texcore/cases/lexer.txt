@@ -42,3 +42,24 @@ b}\S\r \edef\q{a
 b}\S\q
 === catcode_brackets
 \catcode`\[=1 \catcode`\]=2 \def\r[x{y]]\catcode`\[=12 \catcode`\]=12 \S\r
+=== lex_caret_eol
+\def\r{a^^
+b}\S\r
+=== lex_trailing_tab
+\def\r{a
+b}\S\r
+=== lex_comment_eol
+\def\r{a%
+ b%
+}\S\r
+=== lex_backslash_eol_noendline
+\endlinechar=-1 \def\r{a\
+b}\endlinechar=13 \edef\q{\expandafter\string\r}\S\q
+=== lex_active_eol
+{\catcode`\^^M=13 \gdef^^M{E}}\catcode`\^^M=13 \def\r{a
+b}\catcode`\^^M=5 \S\r
+=== lex_endlinechar_other
+\endlinechar=`\X \def\r{a
+}\endlinechar=13 \S\r
+=== lex_catcode_ctrlJ
+\edef\r{\the\catcode`\^^J,\the\catcode`\^^I,a^^Jb}\S\r

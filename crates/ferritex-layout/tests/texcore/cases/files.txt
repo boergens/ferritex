@@ -16,3 +16,11 @@
 \def\b{old}\openout5=wrt2.out \write5{\b}\def\b{new}\closeout5 \shipout\hbox{x}\openin3=wrt2.out \read3 to\r \S\r
 === jobname
 \edef\r{\jobname}\S\r
+=== scantokens_file_ended
+\edef\r{\scantokens{abc}}\S\r
+=== scantokens_everyeof
+\everyeof{\noexpand}\edef\r{\scantokens{abc}}\S\r
+=== read_unmatched_brace
+\openin3=inp4 \read3 to\r \S\r \read3 to\r \S\r \edef\q{\ifeof3 E\else N\fi}\S\q
+=== input_everyeof
+\everyeof{\def\q{Q}}\input inp1 \S\r \S\q

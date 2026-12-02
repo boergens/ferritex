@@ -117,3 +117,7 @@
 \let\stop\relax \edef\r{\the\numexpr 1+2\stop.}\S\r
 === par_alias_blankline
 \let\endgraf\par \def\r{a\endgraf b}\S\r
+=== print_unprintable
+\catcode`\^^A=12 \catcode`\^^?=12 \def\r{a^^Ab^^?}\S\r \newlinechar=`\| \immediate\write16{>> x|>> y^^A}
+=== frozen_relax_print
+\edef\r{\ifnum1=1\fi}\S\r \edef\q{\expandafter\string\r}\S\q \edef\q{\expandafter\meaning\r}\S\q

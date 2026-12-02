@@ -127,3 +127,11 @@
 >> macro:->3.
 === par_alias_blankline
 >> macro:->a\endgraf b
+=== print_unprintable
+>> macro:->a^^Ab^^?
+>> x
+>> y^^A
+=== frozen_relax_print
+>> macro:->\relax
+>> macro:->\relax
+>> macro:->\relax
