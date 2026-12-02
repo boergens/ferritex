@@ -1,4 +1,6 @@
 pub mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
+mod texmf_index;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -232,6 +234,7 @@ impl VirtualFileSystem for MemoryVfs {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native {
     use super::*;
+    use crate::texmf_index::TexmfIndex;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
@@ -253,93 +256,15 @@ pub mod native {
     /// Bound on the entries of each lookup cache; a full cache is simply cleared.
     const MAX_CACHE_ENTRIES: usize = 4096;
 
-    struct TexmfGlobalIndex {
-        /// Basename -> full path in `/usr/share/texlive/texmf-dist` or `/usr/share/texmf`
-        by_basename: HashMap<Box<str>, Box<str>>,
-        /// TFM basename -> `(PostScriptBaseFont, pfb_basename)` from `pdftex.map`
-        pdftex_map: HashMap<Box<str>, (Box<str>, Box<str>)>,
-    }
+    const PDFTEX_MAP: &str = "/var/lib/texmf/fonts/map/pdftex/updmap/pdftex.map";
 
-    static GLOBAL_INDEX: OnceLock<TexmfGlobalIndex> = OnceLock::new();
+    static GLOBAL_INDEX: OnceLock<TexmfIndex> = OnceLock::new();
 
-    fn global_texmf_index() -> &'static TexmfGlobalIndex {
-        GLOBAL_INDEX.get_or_init(|| {
-            let mut by_basename: HashMap<Box<str>, Box<str>> = HashMap::with_capacity(24_000);
-
-            for (root_dir, lsr_path) in TEXMF_TREES {
-                if let Ok(content) = std::fs::read_to_string(lsr_path) {
-                    let mut cur_dir: Option<String> = None;
-                    let mut active_subtree = false;
-                    for raw_line in content.lines() {
-                        let line = raw_line.trim();
-                        if line.is_empty() || line.starts_with('%') {
-                            continue;
-                        }
-                        if let Some(dir_rel) = line.strip_suffix(':') {
-                            let clean_rel = dir_rel.trim_start_matches("./");
-                            // Index only `./tex/` and `./fonts/` subtrees (~3ms instead of scanning `./doc/`)
-                            active_subtree =
-                                clean_rel.starts_with("tex/") || clean_rel.starts_with("fonts/");
-                            if active_subtree {
-                                cur_dir = Some(format!("{root_dir}/{clean_rel}"));
-                            } else {
-                                cur_dir = None;
-                            }
-                            continue;
-                        }
-                        if active_subtree {
-                            if let Some(ref dir) = cur_dir {
-                                // Prefer `tex/latex/` and `tex/generic/` over obscure subdirs by keeping first match
-                                // unless overriding a non-latex path with `tex/latex/`.
-                                let full = format!("{dir}/{line}");
-                                let prioritize = dir.contains("/tex/latex/");
-                                if prioritize || !by_basename.contains_key(line) {
-                                    by_basename
-                                        .insert(line.into(), full.into_boxed_str());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut pdftex_map: HashMap<Box<str>, (Box<str>, Box<str>)> =
-                HashMap::with_capacity(4_096);
-            if let Ok(map_txt) =
-                std::fs::read_to_string("/var/lib/texmf/fonts/map/pdftex/updmap/pdftex.map")
-            {
-                for line in map_txt.lines() {
-                    let l = line.trim();
-                    if l.is_empty() || l.starts_with('%') || l.starts_with('#') {
-                        continue;
-                    }
-                    let mut parts = l.split_whitespace();
-                    let Some(tfm_key) = parts.next() else {
-                        continue;
-                    };
-                    let Some(ps_name) = parts.next() else {
-                        continue;
-                    };
-                    let mut pfb_file: Option<&str> = None;
-                    for token in parts {
-                        if let Some(rest) = token.strip_prefix('<') {
-                            let clean = rest.trim_start_matches('<');
-                            if clean.ends_with(".pfb") {
-                                pfb_file = Some(clean);
-                            }
-                        }
-                    }
-                    if let Some(pfb) = pfb_file {
-                        pdftex_map.insert(tfm_key.into(), (ps_name.into(), pfb.into()));
-                    }
-                }
-            }
-
-            TexmfGlobalIndex {
-                by_basename,
-                pdftex_map,
-            }
-        })
+    /// The TeX Live file index, loaded from the user's cache when the `ls-R` files and
+    /// `pdftex.map` have not changed (see `texmf_index.rs`).
+    fn global_texmf_index() -> &'static TexmfIndex {
+        GLOBAL_INDEX
+            .get_or_init(|| TexmfIndex::load_or_build(&TEXMF_TREES, PDFTEX_MAP, &TEXMF_SUBTREES))
     }
 
     /// Identity of a file's current contents: size, modification time and (on Unix)
@@ -606,13 +531,13 @@ pub mod native {
         }
 
         fn index_source(basename: &str) -> Option<Source> {
-            let full = global_texmf_index().by_basename.get(basename)?;
+            let full = global_texmf_index().lookup(basename)?;
             // `ls-R` also lists directories (`\input hyphen` must not stop at the
             // `tex/generic/hyphen` directory but go on to `hyphen.tex`).
             if !Path::new(full.as_ref()).is_file() {
                 return None;
             }
-            Some(Source::Texmf(full.clone()))
+            Some(Source::Texmf(full))
         }
 
         /// Where `read_file(raw_path)` reads from right now.
@@ -666,7 +591,7 @@ pub mod native {
         /// The Type 1 font file for `tfm_name`: via `pdftex.map` when it lists the
         /// font, else `<tfm_name>.pfb`.
         fn resolve_pfb(&self, tfm_name: &str) -> Option<Source> {
-            match global_texmf_index().pdftex_map.get(tfm_name) {
+            match global_texmf_index().map_entry(tfm_name) {
                 Some((_, pfb_file)) => Self::index_source(pfb_file),
                 None => self.resolve_by_ext(tfm_name, "pfb"),
             }
@@ -768,7 +693,7 @@ pub mod native {
                 return Some(res);
             }
             let load = |source: &Source| {
-                let ps_name = match global_texmf_index().pdftex_map.get(key) {
+                let ps_name = match global_texmf_index().map_entry(key) {
                     Some((ps_name, _)) => ps_name.to_string(),
                     None => key.to_ascii_uppercase(),
                 };
