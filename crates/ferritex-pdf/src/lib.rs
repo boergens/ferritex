@@ -1,11 +1,15 @@
-use std::collections::HashMap;
+mod glyphs;
+mod pdffonts;
+mod type1;
+
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use ferritex_core::{
     decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes, ArrowKind, DashStyle,
-    FontKey, FontStyle, GraphicFormat, LinkTarget, OutlineEntry, Scaled, VectorOp,
+    GraphicFormat, LinkTarget, OutlineEntry, Scaled, VectorOp,
 };
-use ferritex_fonts::{FontSystem, ParsedPfb};
+use ferritex_fonts::FontSystem;
 use ferritex_layout::{LayoutElement, ShippedPage};
 use ferritex_vfs::VirtualFileSystem;
 
@@ -14,97 +18,40 @@ pub fn write_pdf(pages: &[ShippedPage]) -> Vec<u8> {
     write_pdf_with_fonts(pages, None, None)
 }
 
-struct PdfFontSlotSpec {
-    alias: &'static str,
-    style: Option<FontStyle>,
-    default_tfm: &'static str,
-    fallback_base: &'static str,
-}
 
 /// Writes a spec-compliant PDF 1.7 document, embedding genuine Type1 `.pfb` Computer Modern,
 /// Virtual Font (`ptmr7t.vf` -> `utmr8a.pfb`), and `StandardSymL` (`usyr.pfb`) vector font outlines
 /// (`/FontFile` + `/FontDescriptor` + exact TFM `/Widths`) whenever `vfs` provides `.pfb` binaries!
+/// Write a PDF and also return warnings (characters no available font could draw).
+pub fn write_pdf_report(
+    pages: &[ShippedPage],
+    fonts: Option<&FontSystem>,
+    vfs: Option<&dyn VirtualFileSystem>,
+) -> (Vec<u8>, Vec<String>) {
+    let mut pf = pdffonts::PdfFonts::new(fonts, vfs);
+    let pdf = write_pdf_inner(pages, &mut pf, vfs);
+    let warnings = pf
+        .missing
+        .iter()
+        .map(|(tfm, ch)| format!("no glyph for '{ch}' (U+{:04X}) in font {tfm} or the fallback fonts", *ch as u32))
+        .collect();
+    (pdf, warnings)
+}
+
 pub fn write_pdf_with_fonts(
     pages: &[ShippedPage],
     fonts: Option<&FontSystem>,
     vfs: Option<&dyn VirtualFileSystem>,
 ) -> Vec<u8> {
-    let specs: &[PdfFontSlotSpec] = &[
-        PdfFontSlotSpec {
-            alias: "F1",
-            style: Some(FontStyle::Roman),
-            default_tfm: "cmr10",
-            fallback_base: "Times-Roman",
-        },
-        PdfFontSlotSpec {
-            alias: "F2",
-            style: Some(FontStyle::Bold),
-            default_tfm: "cmbx10",
-            fallback_base: "Times-Bold",
-        },
-        PdfFontSlotSpec {
-            alias: "F3",
-            style: Some(FontStyle::Italic),
-            default_tfm: "cmti10",
-            fallback_base: "Times-Italic",
-        },
-        PdfFontSlotSpec {
-            alias: "F4",
-            style: Some(FontStyle::BoldItalic),
-            default_tfm: "cmbxti10",
-            fallback_base: "Times-BoldItalic",
-        },
-        PdfFontSlotSpec {
-            alias: "F5",
-            style: Some(FontStyle::Typewriter),
-            default_tfm: "cmtt10",
-            fallback_base: "Courier",
-        },
-        PdfFontSlotSpec {
-            alias: "F6",
-            style: None,
-            default_tfm: "psyr",
-            fallback_base: "Symbol",
-        },
-    ];
+    write_pdf_report(pages, fonts, vfs).0
+}
 
-    // Resolve active TFM / Virtual Font -> Type1 `.pfb` for F1..F6
-    let mut embedded_pfbs: Vec<Option<(String, ParsedPfb, bool)>> = Vec::with_capacity(specs.len());
-    for sp in specs {
-        let resolved_tfm = if let (Some(st), Some(fs)) = (sp.style, fonts) {
-            let slot = st as u16;
-            if let Some(vf) = fs.virtual_font(slot) {
-                vf.default_subfont
-                    .and_then(|id| vf.subfonts.get(&id))
-                    .map(|mf| mf.tfm_name.clone())
-                    .unwrap_or_else(|| fs.slot_tfm_name(slot).to_string())
-            } else {
-                fs.slot_tfm_name(slot).to_string()
-            }
-        } else {
-            sp.default_tfm.to_string()
-        };
-
-        if let Some(v) = vfs {
-            if let Some((ps_name, pfb_arc)) = v.read_pfb_for_tfm(&resolved_tfm) {
-                if let Ok(parsed) = ParsedPfb::parse(&pfb_arc) {
-                    let is_ot1_cm = ps_name.starts_with("CM");
-                    embedded_pfbs.push(Some((ps_name, parsed, is_ot1_cm)));
-                    continue;
-                }
-            }
-        }
-        embedded_pfbs.push(None);
-    }
-
-    let is_ot1_text: [bool; 6] = core::array::from_fn(|i| {
-        embedded_pfbs
-            .get(i)
-            .and_then(|o| o.as_ref())
-            .map_or(false, |(_, _, is_cm)| *is_cm)
-    });
-
-    let mut pdf: Vec<u8> = Vec::with_capacity(pages.len() * 4096 + 229_376);
+fn write_pdf_inner(
+    pages: &[ShippedPage],
+    pf: &mut pdffonts::PdfFonts,
+    vfs: Option<&dyn VirtualFileSystem>,
+) -> Vec<u8> {
+    let mut pdf: Vec<u8> = Vec::with_capacity(pages.len() * 4096 + 65_536);
     pdf.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
 
     // Dynamic PDF object allocator (`1` = Catalog, `2` = Pages)
@@ -114,120 +61,7 @@ pub fn write_pdf_with_fonts(
         offsets.push(0);
         id
     };
-
-    // Allocate shared OT1+WinAnsi hybrid Encoding object if any CM font is embedded
-    let cm_enc_obj_id = if is_ot1_text.iter().any(|&b| b) {
-        let eid = alloc_obj(&mut offsets);
-        offsets[eid] = pdf.len();
-        let enc_dict = format!(
-            "{eid} 0 obj\n<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 18 /grave /acute /caron /breve /macron /ring /cedilla 25 /germandbls /ae /oe /oslash /AE /OE /Oslash 39 /quoteright 129 /hungarumlaut /tilde /dieresis /suppress /circumflex /dotaccent ] >>\nendobj\n"
-        );
-        pdf.extend_from_slice(enc_dict.as_bytes());
-        Some(eid)
-    } else {
-        None
-    };
-
-    // Allocate font objects (+ optional `/FontDescriptor` and `/FontFile` stream objects)
-    let mut font_res_entries = String::new();
-    for (idx, sp) in specs.iter().enumerate() {
-        let font_obj_id = alloc_obj(&mut offsets);
-        let _ = write!(font_res_entries, "/{} {font_obj_id} 0 R ", sp.alias);
-
-        if let Some((ref ps_name, ref parsed_pfb, is_cm)) = embedded_pfbs[idx] {
-            let desc_obj_id = alloc_obj(&mut offsets);
-            let file_obj_id = alloc_obj(&mut offsets);
-            let is_symbol = sp.style.is_none();
-
-            let first_char = if is_cm { 0u16 } else { 32u16 };
-            let mut widths_str = String::with_capacity(1200);
-            let st = sp.style.unwrap_or(FontStyle::Roman);
-            let ref_size = Scaled::from_pt_int(1000);
-            for code in first_char..=255u16 {
-                let w_thousandths = if is_symbol {
-                    550
-                } else if let Some(fs) = fonts {
-                    if code == 32 {
-                        fs.space_glue(FontKey::styled(st, ref_size))
-                            .width
-                            .to_pt_f64()
-                            .round() as i32
-                    } else if code <= 127 {
-                        fs.glyph(FontKey::styled(st, ref_size), code as u8)
-                            .width
-                            .to_pt_f64()
-                            .round() as i32
-                    } else if code == 0x96 {
-                        500 // endash
-                    } else if code == 0x97 {
-                        1000 // emdash
-                    } else {
-                        500
-                    }
-                } else {
-                    500
-                };
-                let _ = write!(widths_str, "{w_thousandths} ");
-            }
-
-            let italic_angle = if matches!(st, FontStyle::Italic | FontStyle::BoldItalic) {
-                -12
-            } else {
-                0
-            };
-            let flags = if is_symbol {
-                4
-            } else if st == FontStyle::Typewriter {
-                33
-            } else {
-                32
-            };
-
-            let enc_clause = if is_symbol {
-                String::new()
-            } else if is_cm {
-                format!(" /Encoding {} 0 R", cm_enc_obj_id.unwrap())
-            } else {
-                String::from(" /Encoding /WinAnsiEncoding")
-            };
-
-            offsets[font_obj_id] = pdf.len();
-            let f_dict = format!(
-                "{font_obj_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar {first_char} /LastChar 255 /Widths [ {widths_str}] /FontDescriptor {desc_obj_id} 0 R{enc_clause} >>\nendobj\n"
-            );
-            pdf.extend_from_slice(f_dict.as_bytes());
-
-            offsets[desc_obj_id] = pdf.len();
-            let d_dict = format!(
-                "{desc_obj_id} 0 obj\n<< /Type /FontDescriptor /FontName /{ps_name} /Flags {flags} /FontBBox [-40 -250 1009 750] /ItalicAngle {italic_angle} /Ascent 694 /Descent -194 /CapHeight 683 /StemV 70 /FontFile {file_obj_id} 0 R >>\nendobj\n"
-            );
-            pdf.extend_from_slice(d_dict.as_bytes());
-
-            offsets[file_obj_id] = pdf.len();
-            let stream_hdr = format!(
-                "{file_obj_id} 0 obj\n<< /Length {} /Length1 {} /Length2 {} /Length3 {} >>\nstream\n",
-                parsed_pfb.raw_stream.len(),
-                parsed_pfb.length1,
-                parsed_pfb.length2,
-                parsed_pfb.length3,
-            );
-            pdf.extend_from_slice(stream_hdr.as_bytes());
-            pdf.extend_from_slice(&parsed_pfb.raw_stream);
-            pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        } else {
-            offsets[font_obj_id] = pdf.len();
-            let encoding = if sp.fallback_base == "Symbol" {
-                ""
-            } else {
-                " /Encoding /WinAnsiEncoding"
-            };
-            let f_str = format!(
-                "{font_obj_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{}{} >>\nendobj\n",
-                sp.fallback_base, encoding
-            );
-            pdf.extend_from_slice(f_str.as_bytes());
-        }
-    }
+    let font_res_entries = String::new();
 
     // Pre-scan all pages for:
     //  1) Unique external graphics (`PNG`, `JPEG`, and `.pdf` Form XObjects)
@@ -289,6 +123,17 @@ pub fn write_pdf_with_fonts(
         }
     }
 
+    // Content streams first (they decide which glyphs each font needs), then the fonts.
+    let mut streams: Vec<(Vec<u8>, BTreeSet<usize>)> = Vec::with_capacity(pages.len());
+    for page in pages {
+        let mut used = BTreeSet::new();
+        let w_bp = page.page_width.to_bp_f64();
+        let h_bp = page.page_height.to_bp_f64();
+        let bytes = build_page_content_stream(page, w_bp, h_bp, pf, &mut used, &xobj_map);
+        streams.push((bytes, used));
+    }
+    let (font_ids, base14_id) = pf.write_fonts(&mut pdf, &mut offsets);
+
     // Emit Page + Content Stream + `/Annots` Link objects
     for (p_idx, page) in pages.iter().enumerate() {
         let page_obj_id = page_obj_ids[p_idx];
@@ -296,7 +141,14 @@ pub fn write_pdf_with_fonts(
 
         let w_bp = page.page_width.to_bp_f64();
         let h_bp = page.page_height.to_bp_f64();
-        let stream_bytes = build_page_content_stream(page, w_bp, h_bp, &is_ot1_text, &xobj_map);
+        let (stream_bytes, used_fonts) = &streams[p_idx];
+        let mut font_res_entries = String::new();
+        for &fi in used_fonts {
+            let _ = write!(font_res_entries, "/{} {} 0 R ", pf.alias(fi), font_ids[fi]);
+        }
+        if let Some(id) = base14_id {
+            let _ = write!(font_res_entries, "/FB {id} 0 R ");
+        }
 
         // Emit any `/Subtype /Link` annotations for this page
         let mut annot_ids = Vec::new();
@@ -379,7 +231,7 @@ pub fn write_pdf_with_fonts(
             stream_bytes.len()
         );
         pdf.extend_from_slice(hdr.as_bytes());
-        pdf.extend_from_slice(&stream_bytes);
+        pdf.extend_from_slice(stream_bytes);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
@@ -627,16 +479,13 @@ fn sanitize_pdf_bookmark_title(s: &str) -> String {
     out
 }
 
-enum TjPiece {
-    Bytes(Vec<u8>),
-    Adjust(i32),
-}
 
 fn build_page_content_stream(
     page: &ShippedPage,
     page_w_bp: f64,
     page_h_bp: f64,
-    is_ot1_text: &[bool; 6],
+    pf: &mut pdffonts::PdfFonts,
+    used_fonts: &mut BTreeSet<usize>,
     xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
 ) -> Vec<u8> {
     let mut s = String::with_capacity(page.elements.len() * 64 + 128);
@@ -664,61 +513,7 @@ fn build_page_content_stream(
                 }
                 let x_bp = x.to_bp_f64();
                 let y_bp = page_h_bp - baseline_y.to_bp_f64();
-                let size_bp = font.size_sp.to_bp_f64();
-                let (slot_idx, base_alias) = match font.style {
-                    FontStyle::Roman => (0usize, "F1"),
-                    FontStyle::Bold => (1usize, "F2"),
-                    FontStyle::Italic | FontStyle::MathItalic => (2usize, "F3"),
-                    FontStyle::BoldItalic => (3usize, "F4"),
-                    FontStyle::Typewriter => (4usize, "F5"),
-                    FontStyle::MathSymbol | FontStyle::MathExtension => (5usize, "F6"),
-                };
-                let ot1_cm = is_ot1_text[slot_idx];
-                let is_tt = base_alias == "F5";
-                let tt_space_thousandths = if is_tt {
-                    if ot1_cm { 525 } else { 600 }
-                } else {
-                    333
-                };
-                let mut cur_x_bp = x_bp;
-                let has_hz = font.expand_permille != 0;
-                let hz_scale = 1.0 + (font.expand_permille as f64) / 1000.0;
-
-                for (use_symbol_font, pieces, advance_thousandths) in segment_pdf_tj_pieces(
-                    text,
-                    base_alias == "F6",
-                    ot1_cm,
-                    is_tt,
-                    tt_space_thousandths,
-                ) {
-                    let alias = if use_symbol_font { "F6" } else { base_alias };
-                    if has_hz {
-                        let tz_pct = hz_scale * 100.0;
-                        let _ = write!(
-                            s,
-                            "BT {tz_pct:.1} Tz /{alias} {size_bp:.2} Tf {cur_x_bp:.3} {y_bp:.3} Td ["
-                        );
-                    } else {
-                        let _ = write!(
-                            s,
-                            "BT /{alias} {size_bp:.2} Tf {cur_x_bp:.3} {y_bp:.3} Td ["
-                        );
-                    }
-                    for piece in pieces {
-                        match piece {
-                            TjPiece::Bytes(b) => write_pdf_literal_bytes(&mut s, &b),
-                            TjPiece::Adjust(adj) => {
-                                let _ = write!(s, " {adj} ");
-                            }
-                        }
-                    }
-                    if has_hz {
-                        s.push_str("] TJ 100 Tz ET\n");
-                    } else {
-                        s.push_str("] TJ ET\n");
-                    }
-                    cur_x_bp += size_bp * hz_scale * (advance_thousandths as f64) / 1000.0;
-                }
+                pf.emit_run(&mut s, used_fonts, *font, text, x_bp, y_bp);
             }
             LayoutElement::Rule {
                 x,
@@ -1146,244 +941,6 @@ fn push_pdf_rgb(out: &mut String, rgba: u32) {
     let _ = writeln!(out, "{r:.3} {g:.3} {b:.3} rg {r:.3} {g:.3} {b:.3} RG");
 }
 
-fn push_byte_to_pieces(pieces: &mut Vec<TjPiece>, b: u8) {
-    if let Some(TjPiece::Bytes(last)) = pieces.last_mut() {
-        last.push(b);
-    } else {
-        pieces.push(TjPiece::Bytes(vec![b]));
-    }
-}
-
-fn segment_pdf_tj_pieces(
-    text: &str,
-    force_symbol: bool,
-    ot1_cm: bool,
-    is_tt: bool,
-    space_thousandths: i32,
-) -> Vec<(bool, Vec<TjPiece>, i32)> {
-    let mut segments: Vec<(bool, Vec<TjPiece>, i32)> = Vec::new();
-    let ensure_seg = |segments: &mut Vec<(bool, Vec<TjPiece>, i32)>, is_sym: bool| {
-        if segments.last().map_or(true, |(s, _, _)| *s != is_sym) {
-            segments.push((is_sym, Vec::new(), 0));
-        }
-    };
-
-    for ch in text.chars() {
-        if ch == ' ' && !force_symbol {
-            ensure_seg(&mut segments, false);
-            let seg = segments.last_mut().unwrap();
-            seg.1.push(TjPiece::Adjust(-space_thousandths));
-            seg.2 += space_thousandths;
-            continue;
-        }
-        if ch == '\u{2016}' {
-            // Double norm bar `\|` using `StandardSymL` (`F6`) `/bar`
-            ensure_seg(&mut segments, true);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, b'|');
-            seg.1.push(TjPiece::Adjust(280));
-            push_byte_to_pieces(&mut seg.1, b'|');
-            seg.2 += 500;
-            continue;
-        }
-        if ch == '\u{2113}' {
-            // `\ell`
-            ensure_seg(&mut segments, false);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, b'l');
-            seg.2 += 278;
-            continue;
-        }
-        if ch == '\u{22a4}' {
-            // `\top` transpose symbol
-            ensure_seg(&mut segments, false);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, b'T');
-            seg.2 += 650;
-            continue;
-        }
-        if matches!(ch, '\u{25b7}' | '\u{25b8}' | '\u{25b9}') {
-            // Algorithmic right-pointing comment triangle `▷`
-            ensure_seg(&mut segments, true);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, 0xae);
-            seg.2 += 600;
-            continue;
-        }
-        if ch == '\u{226a}' || ch == '\u{226b}' {
-            // `\ll` (`≪`) and `\gg` (`≫`) via tight pair in `StandardSymL`
-            let sym_b = if ch == '\u{226a}' { b'<' } else { b'>' };
-            ensure_seg(&mut segments, true);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, sym_b);
-            seg.1.push(TjPiece::Adjust(220));
-            push_byte_to_pieces(&mut seg.1, sym_b);
-            seg.2 += 780;
-            continue;
-        }
-
-        // In 7-bit OT1 Computer Modern proportional fonts (`cmr10.pfb`, NOT `cmtt10.pfb`!),
-        // `{`, `}`, `|`, `<`, `>`, `\`, `_` and `…`/`×`/`±`/`÷`/`¬`/`°`/`µ` route to `StandardSymL` (`F6`)!
-        if ot1_cm && !force_symbol && !is_tt {
-            if ch == '_' {
-                ensure_seg(&mut segments, false);
-                let seg = segments.last_mut().unwrap();
-                push_byte_to_pieces(&mut seg.1, b'-');
-                seg.2 += 333;
-                continue;
-            }
-            let sym_override = match ch {
-                '{' => Some(b'{'),
-                '}' => Some(b'}'),
-                '|' => Some(b'|'),
-                '<' => Some(b'<'),
-                '>' => Some(b'>'),
-                '\\' => Some(b'\\'),
-                '\u{2026}' => Some(0xbc),
-                '\u{00d7}' => Some(0xb4), // /multiply
-                '\u{00b1}' => Some(0xb1), // /plusminus
-                '\u{00f7}' => Some(0xb8), // /divide
-                '\u{00ac}' => Some(0xd8), // /logicalnot
-                '\u{00b0}' => Some(0xb0), // /degree
-                '\u{00b5}' => Some(0x6d), // /mu
-                _ => None,
-            };
-            if let Some(sb) = sym_override {
-                ensure_seg(&mut segments, true);
-                let seg = segments.last_mut().unwrap();
-                push_byte_to_pieces(&mut seg.1, sb);
-                seg.2 += if ch == '\u{2026}' { 1000 } else { 520 };
-                continue;
-            }
-        }
-
-        // OT1 Computer Modern composite accents (`Erdős`, `Poincaré`, `Hölder`, `Łojasiewicz`, etc.)
-        // OR Hungarian double-acute (`ő` / `ű`) in 8-bit WinAnsi fonts!
-        if let Some((acc_slot, kern_adj, base_byte)) = ot1_composite_accent(ch, ot1_cm) {
-            ensure_seg(&mut segments, false);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, acc_slot);
-            seg.1.push(TjPiece::Adjust(kern_adj));
-            push_byte_to_pieces(&mut seg.1, base_byte);
-            seg.2 += if base_byte.is_ascii_uppercase() { 680 } else { 500 };
-            continue;
-        }
-
-        if ot1_cm {
-            if let Some(ot1_b) = ot1_direct_special(ch) {
-                ensure_seg(&mut segments, false);
-                let seg = segments.last_mut().unwrap();
-                push_byte_to_pieces(&mut seg.1, ot1_b);
-                seg.2 += 550;
-                continue;
-            }
-        }
-
-        if let Some(win) = win_ansi_byte(ch) {
-            ensure_seg(&mut segments, force_symbol);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, win);
-            seg.2 += 500;
-        } else if let Some(sym) = adobe_symbol_byte(ch) {
-            ensure_seg(&mut segments, true);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, sym);
-            seg.2 += 550;
-        } else {
-            ensure_seg(&mut segments, false);
-            let seg = segments.last_mut().unwrap();
-            push_byte_to_pieces(&mut seg.1, b'?');
-            seg.2 += 500;
-        }
-    }
-    segments
-}
-
-fn ot1_direct_special(ch: char) -> Option<u8> {
-    Some(match ch {
-        '\u{00df}' => 25, // germandbls
-        '\u{00e6}' => 26, // ae
-        '\u{0153}' => 27, // oe
-        '\u{00f8}' => 28, // oslash
-        '\u{00c6}' => 29, // AE
-        '\u{0152}' => 30, // OE
-        '\u{00d8}' => 31, // Oslash
-        _ => return None,
-    })
-}
-
-fn ot1_composite_accent(ch: char, ot1_cm: bool) -> Option<(u8, i32, u8)> {
-    // Hungarian double acute (`ő`, `ű`) & Polish stroke (`Ł`, `ł`) fallback for 8-bit WinAnsi fonts;
-    // when `ot1_cm` is true, ALL accented letters composite OT1 accent slots over base ASCII!
-    if !ot1_cm {
-        return match ch {
-            '\u{0151}' => Some((b'"', 500, b'o')),
-            '\u{0171}' => Some((b'"', 500, b'u')),
-            '\u{0141}' => Some((b'-', 260, b'L')),
-            '\u{0142}' => Some((b'-', 300, b'l')),
-            _ => None,
-        };
-    }
-    Some(match ch {
-        // Polish suppressed-L stroke (`132 /suppress`) — `Łojasiewicz`!
-        '\u{0142}' => (132, 278, b'l'),
-        '\u{0141}' => (132, 160, b'L'),
-        // Grave (`18`)
-        '\u{00e0}' => (18, 500, b'a'),
-        '\u{00e8}' => (18, 500, b'e'),
-        '\u{00ec}' => (18, 500, b'i'),
-        '\u{00f2}' => (18, 500, b'o'),
-        '\u{00f9}' => (18, 500, b'u'),
-        // Acute (`19`)
-        '\u{00e1}' => (19, 500, b'a'),
-        '\u{00c1}' => (19, 420, b'A'),
-        '\u{0107}' => (19, 500, b'c'),
-        '\u{00e9}' => (19, 500, b'e'),
-        '\u{00c9}' => (19, 420, b'E'),
-        '\u{00ed}' => (19, 500, b'i'),
-        '\u{00f3}' => (19, 500, b'o'),
-        '\u{015b}' => (19, 500, b's'),
-        '\u{00fa}' => (19, 500, b'u'),
-        '\u{00fd}' => (19, 500, b'y'),
-        // Caron (`20`)
-        '\u{010d}' => (20, 500, b'c'),
-        '\u{010c}' => (20, 420, b'C'),
-        '\u{0161}' => (20, 500, b's'),
-        '\u{0160}' => (20, 420, b'S'),
-        '\u{017e}' => (20, 500, b'z'),
-        '\u{017d}' => (20, 420, b'Z'),
-        // Macron (`22`)
-        '\u{0101}' => (22, 500, b'a'),
-        '\u{0113}' => (22, 500, b'e'),
-        '\u{014d}' => (22, 500, b'o'),
-        // Circumflex (`133`)
-        '\u{00e2}' => (133, 500, b'a'),
-        '\u{00ea}' => (133, 500, b'e'),
-        '\u{00ee}' => (133, 500, b'i'),
-        '\u{00f4}' => (133, 500, b'o'),
-        '\u{00fb}' => (133, 500, b'u'),
-        // Hungarumlaut (`129`) — `Erdős`!
-        '\u{0151}' => (129, 500, b'o'),
-        '\u{0150}' => (129, 420, b'O'),
-        '\u{0171}' => (129, 500, b'u'),
-        '\u{0170}' => (129, 420, b'U'),
-        // Tilde (`130`)
-        '\u{00e3}' => (130, 500, b'a'),
-        '\u{00f1}' => (130, 500, b'n'),
-        '\u{00f5}' => (130, 500, b'o'),
-        // Dieresis / Umlaut (`131`) — `Hölder`!
-        '\u{00e4}' => (131, 500, b'a'),
-        '\u{00c4}' => (131, 420, b'A'),
-        '\u{00eb}' => (131, 500, b'e'),
-        '\u{00ef}' => (131, 500, b'i'),
-        '\u{00f6}' => (131, 500, b'o'),
-        '\u{00d6}' => (131, 420, b'O'),
-        '\u{00fc}' => (131, 500, b'u'),
-        '\u{00dc}' => (131, 420, b'U'),
-        _ => return None,
-    })
-}
-
 fn win_ansi_byte(ch: char) -> Option<u8> {
     match ch {
         '\x20'..='\x7e' => Some(ch as u8),
@@ -1443,96 +1000,4 @@ fn win_ansi_byte(ch: char) -> Option<u8> {
         '\u{00b6}' => Some(0xb6),
         _ => None,
     }
-}
-
-fn adobe_symbol_byte(ch: char) -> Option<u8> {
-    Some(match ch {
-        '\u{03b1}' => 0x61,
-        '\u{03b2}' => 0x62,
-        '\u{03b3}' => 0x67,
-        '\u{03b4}' => 0x64,
-        '\u{03b5}' => 0x65,
-        '\u{03b6}' => 0x7a,
-        '\u{03b7}' => 0x68,
-        '\u{03b8}' => 0x71,
-        '\u{03b9}' => 0x69,
-        '\u{03ba}' => 0x6b,
-        '\u{03bb}' => 0x6c,
-        '\u{03bc}' => 0x6d,
-        '\u{03bd}' => 0x6e,
-        '\u{03be}' => 0x78,
-        '\u{03c0}' => 0x70,
-        '\u{03c1}' => 0x72,
-        '\u{03c3}' => 0x73,
-        '\u{03c4}' => 0x74,
-        '\u{03c5}' => 0x75,
-        '\u{03c6}' => 0x66,
-        '\u{03c7}' => 0x63,
-        '\u{03c8}' => 0x79,
-        '\u{03c9}' => 0x77,
-        '\u{0393}' => 0x47,
-        '\u{0394}' => 0x44,
-        '\u{0398}' => 0x51,
-        '\u{039b}' => 0x4c,
-        '\u{039e}' => 0x58,
-        '\u{03a0}' => 0x50,
-        '\u{03a3}' => 0x53,
-        '\u{03a5}' => 0xa1,
-        '\u{03a6}' => 0x46,
-        '\u{03a8}' => 0x59,
-        '\u{03a9}' => 0x57,
-        '\u{2211}' => 0xe5,
-        '\u{220f}' => 0xd5,
-        '\u{222b}' => 0xf2,
-        '\u{221a}' => 0xd6,
-        '\u{2212}' => 0x2d,
-        '\u{2217}' => 0x2a,
-        '\u{2216}' => b'\\',
-        '\u{223c}' => b'~',
-        '\u{2264}' => 0xa3,
-        '\u{2265}' => 0xb3,
-        '\u{2260}' => 0xb9,
-        '\u{2248}' | '\u{2243}' | '\u{2245}' => 0xbb,
-        '\u{2261}' | '\u{225c}' => 0xba,
-        '\u{221d}' => 0xb5,
-        '\u{221e}' => 0xa5,
-        '\u{2202}' => 0xb6,
-        '\u{2207}' => 0xd1,
-        '\u{2208}' => 0xce,
-        '\u{220b}' => 0x27,
-        '\u{2209}' => 0xcf,
-        '\u{2282}' | '\u{228a}' => 0xcc,
-        '\u{2283}' | '\u{228b}' => 0xc9,
-        '\u{2286}' => 0xcd,
-        '\u{2287}' => 0xca,
-        '\u{222a}' | '\u{22c3}' => 0xc8,
-        '\u{2229}' | '\u{22c2}' => 0xc7,
-        '\u{2295}' | '\u{2a01}' => 0xc5,
-        '\u{2297}' | '\u{2a02}' => 0xc4,
-        '\u{2227}' | '\u{22c0}' => 0xd9,
-        '\u{2228}' | '\u{22c1}' => 0xda,
-        '\u{22a5}' => 0x5e,
-        '\u{22c5}' | '\u{2022}' => 0xd7,
-        '\u{2192}' | '\u{21a6}' | '\u{21aa}' | '\u{21a0}' => 0xae,
-        '\u{2190}' => 0xac,
-        '\u{2194}' => 0xab,
-        '\u{21d0}' => 0xdc,
-        '\u{21d2}' => 0xde,
-        '\u{21d4}' => 0xdb,
-        '\u{2200}' => 0x22,
-        '\u{2203}' => 0x24,
-        '\u{2205}' => 0xc6,
-        '\u{2135}' => 0xc0,
-        '\u{2111}' => 0xc1,
-        '\u{211c}' => 0xc2,
-        '\u{2118}' => 0xc3,
-        '\u{27e8}' => 0xe1,
-        '\u{27e9}' => 0xf1,
-        '\u{2308}' => 0xe9,
-        '\u{2309}' => 0xf9,
-        '\u{230a}' => 0xeb,
-        '\u{230b}' => 0xfb,
-        '\u{25a1}' | '\u{25a0}' => 0xe0,
-        _ => return None,
-    })
 }

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use ferritex_core::FormatSnapshot;
 use ferritex_layout::IncrementalEngine;
-use ferritex_pdf::write_pdf_with_fonts;
+use ferritex_pdf::write_pdf_report;
 use ferritex_render::{serialize_live_delta_json, write_synctex};
 use ferritex_vfs::{native::NativeVfs, AssetBundle, VirtualFileSystem};
 use ferritex_vm::Severity;
@@ -247,11 +247,17 @@ fn cmd_build(args: &[String]) {
     let mut summary = String::new();
     let pages = engine.pages().len();
     let mut pdf_ms = 0.0f64;
+    let mut pdf_warning_count = 0usize;
     if pages == 0 {
         summary.push_str("No pages of output.");
     } else {
         let pdf_t0 = Instant::now();
-        let pdf_bytes = write_pdf_with_fonts(engine.pages(), Some(&engine.fonts), Some(&vfs));
+        let (pdf_bytes, pdf_warnings) =
+            write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
+        for w in &pdf_warnings {
+            eprintln!("{}: warning: {w}", in_path.display());
+        }
+        pdf_warning_count = pdf_warnings.len();
         std::fs::write(&out_path, &pdf_bytes).unwrap_or_else(|e| {
             eprintln!("error writing {}: {e}", out_path.display());
             std::process::exit(1);
@@ -278,6 +284,7 @@ fn cmd_build(args: &[String]) {
         }
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let warnings = warnings + pdf_warning_count;
     summary.push_str(&format!(
         "\n{errors} error{}, {warnings} warning{}. Setup {setup_ms:.1} ms, typesetting {compile_ms:.1} ms, PDF {pdf_ms:.1} ms, total {total_ms:.1} ms.",
         if errors == 1 { "" } else { "s" },

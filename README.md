@@ -19,8 +19,14 @@ browser while a slider changes one `\vspace`.
   pdfTeX; the rest differ in how `\meaning` prints.
 - **Fonts:** TFM, VF and Type 1 (`.pfb`) parsers, checked against `tftopl` and `vftovp` on 44 and 21 fonts.
   Knuth–Liang hyphenation matches pdfTeX's `\showhyphens`.
-- **Output:** PDF with embedded Type 1 fonts, links and outlines. The PDFs pass `qpdf --check`, mutool
-  and Ghostscript. Also SVG pages for live preview, and SyncTeX for single-file documents.
+- **Output:** PDF with one embedded Type 1 font per TeX font (found through `pdftex.map`), glyphs
+  chosen by name, ToUnicode maps for copy and search, and composed accents. Links and outlines.
+  The PDFs pass `qpdf --check`, mutool and Ghostscript. Also SVG pages for live preview, and SyncTeX
+  for single-file documents.
+- **Errors and logs:** `ferritex build` prints the terminal output (`\message`, `\show`, errors) like
+  TeX, writes `<jobname>.log`, reports `file:line: error:` on stderr and exits 1 on errors.
+- **Differential test suite:** 263 small plain-TeX cases are compared with pdfTeX's output
+  (`crates/ferritex-layout/tests/texcore/`); 140 match today and the rest are tracked as known failures.
 - **Incremental recompiles:** a checkpoint is taken at every page; an edit resumes from the last
   checkpoint before it. A one-`\vspace` change in a 20-page document takes about 2–10 ms.
 - **Web:** the WebAssembly build has no dependencies and talks over a small C ABI (`crates/ferritex-wasm`).
@@ -39,11 +45,10 @@ From a review on 2026-12-01; the most important ones:
   - `\numexpr` truncates instead of rounding.
   - `\dimexpr` ignores operator precedence.
   - Dimensions are converted with floating point instead of TeX's integer arithmetic.
-- **No error reporting.** `ferritex build` prints no diagnostics and always exits 0.
 - **No resource limits.** `\def\a{\a}\a` allocates memory without bound, and deeply nested input
   overflows the stack.
 - **Typesetting gaps:**
-  - The PDF writer draws every font as one of six fixed faces.
+  - PDF fonts are embedded whole and streams are not compressed, so files are large.
   - TFM ligatures are not applied.
   - Math layout is approximate: delimiters don't grow, and there are no cramped styles.
   - The page builder ignores penalty values.
