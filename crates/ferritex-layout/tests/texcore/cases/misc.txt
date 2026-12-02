@@ -1,0 +1,119 @@
+=== active_def
+\catcode`\!=13 \def!#1{[#1]}\edef\r{!x\string!\noexpand!}\S\r \S!
+=== param_char_other
+\catcode`\!=6 \def\a!1{[!1#1]}\catcode`\!=12 \S\a \edef\r{\a x}\S\r
+=== toklist_implicit_egroup
+\toks0{\egroup}\def\q{Q}\edef\r{\the\toks0,}\S\r \S\q
+=== toklist_implicit_bgroup
+\toks0{\bgroup}\def\q{Q}\S\q
+=== message_bgroup
+\message{\bgroup}\def\q{Q}\S\q
+=== def_body_bgroup
+\def\r{\bgroup}\def\q{Q}\S\r\S\q
+=== idiom_ifundefined
+\def\zza{}\edef\r{\expandafter\ifx\csname zzb\endcsname\relax U\else D\fi\expandafter\ifx\csname zza\endcsname\relax U\else D\fi}\S\r
+=== idiom_empty
+\def\a#1{\ifx\\#1\\E\else N\fi}\def\b#1{\if\relax\detokenize{#1}\relax E\else N\fi}\edef\r{\a{}\a{x}\b{}\b{x}\b{\foo}}\S\r
+=== idiom_isnum
+\def\a#1{\ifnum0<0#1 N\else M\fi}\edef\r{\a{5}\a{}\a{12}}\S\r
+=== idiom_charcode
+\def\a#1{\ifnum`#1=`a Y\else N\fi}\edef\r{\a a\a b\a\a}\S\r
+=== idiom_gobble_string
+\def\gob#1{}\edef\r{\expandafter\gob\string\foo}\S\r
+=== idiom_ifnextchar
+\def\ifnc#1#2#3{\let\tc=#1\def\ta{#2}\def\tb{#3}\futurelet\nx\ifnch}\def\ifnch{\ifx\nx\tc\let\tn\ta\else\let\tn\tb\fi\tn}\def\o[#1]{\def\r{opt:#1}}\def\n{\def\r{none}}\ifnc[{\o}{\n}[abc]\S\r \ifnc[{\o}{\n}\S\r
+=== idiom_percent
+{\catcode`\%=12 \xdef\r{100%}}\S\r
+=== idiom_strip_pt
+\dimendef\dd=0 \dd=12.5pt {\catcode`\p=12 \catcode`\t=12 \gdef\rempt#1pt{#1}}\edef\r{\expandafter\rempt\the\dd}\S\r
+=== idiom_addto
+\def\addto#1#2{\expandafter\def\expandafter#1\expandafter{#1#2}}\def\r{a}\addto\r{b\c}\addto\r{d}\S\r
+=== idiom_gaddto_toks
+\def\gaddto#1#2{\toks0\expandafter{#1#2}\xdef#1{\the\toks0}}\def\r{a}\def\c{C}\gaddto\r{b\c}\S\r
+=== idiom_edef_noexpand_list
+\def\l{}\def\add#1{\edef\l{\l\noexpand\do{#1}}}\add{a}\add{\foo}\add{c}\S\l
+=== idiom_for_loop
+\def\for#1{\forb#1,\end,}\def\forb#1,{\ifx\end#1\else[#1]\expandafter\forb\fi}\edef\r{\for{a,b,c}}\S\r
+=== idiom_csname_let
+\expandafter\let\csname foo@x\endcsname=\relax \expandafter\def\csname foo@y\endcsname#1{<#1>}\edef\r{\csname foo@y\endcsname{q}\expandafter\ifx\csname foo@x\endcsname\relax R\fi}\S\r
+=== idiom_newif
+\newif\iffoo \footrue \edef\r{\iffoo T\else F\fi}\foofalse\edef\r{\r\iffoo T\else F\fi}\S\r\S\iffoo
+=== idiom_newcount
+\newcount\cnta \newdimen\dima \newtoks\toka \cnta=5 \advance\cnta by\cnta \dima=2pt \toka={x} \edef\r{\the\cnta,\the\toka,}\S\r \S\cnta
+=== idiom_loop_nested
+\count1=0 \def\r{}\loop\ifnum\count1<3 {\count2=0 \loop\ifnum\count2<2 \xdef\r{\r\the\count1\the\count2,}\advance\count2 by 1 \repeat}\advance\count1 by 1 \repeat\S\r
+=== idiom_xdef_in_group
+\def\r{}\begingroup\def\x{inner}\xdef\r{\x}\endgroup\S\r
+=== idiom_obeylines
+\begingroup\catcode`\^^M=13 \gdef\gl#1^^M{\gdef\r{[#1]}}\endgroup\begingroup\catcode`\^^M=13 \gl abc
+\endgroup\S\r
+=== idiom_fexpand
+\def\fexp#1{\romannumeral-`0#1}\def\b{\c}\def\c{C}\expandafter\def\expandafter\r\expandafter{\romannumeral-`0\b x}\S\r
+=== idiom_numexpr_inc
+\def\n{5}\edef\n{\the\numexpr\n+1\relax}\edef\n{\number\numexpr\n*2\relax}\S\n
+=== idiom_string_cmp
+\def\a{abc}\def\b{abc}\edef\r{\ifx\a\b S\else D\fi\ifnum\pdfstrcmp{abc}{abd}<0 L\fi\ifnum\pdfstrcmp{\a}{\b}=0 E\fi}\S\r
+=== idiom_expandafter_brace
+\def\a{xyz}\def\w#1{[#1]}\edef\r{\expandafter\w\expandafter{\a}}\S\r
+=== idiom_let_iffalse
+\let\ifmy\iffalse \edef\r{\iftrue\ifmy a\else b\fi c\else d\fi}\S\r \edef\r{\iffalse\ifmy a\else b\fi c\else d\fi}\S\r
+=== idiom_relax_def
+\def\a{\relax}\edef\r{\a\ifx\a\relax T\else F\fi}\S\r
+=== idiom_space_token
+\def\a{ }\edef\r{\ifx\a\space T\else F\fi[\space]}\S\r \S\space
+=== idiom_edef_hash
+\edef\r#1{\string#1#1##}\S\r
+=== idiom_meaning_strip
+\def\a{body text}\def\strip#1>{}\edef\r{\expandafter\strip\meaning\a}\S\r
+=== idiom_uppercase_letter
+\def\mk#1{\uppercase{\def\r{#1}}}\mk{hello w}\S\r
+=== idiom_def_in_arg
+\def\ap#1{#1}\ap{\def\r##1{[##1]}}\S\r
+=== idiom_ifdim_register
+\dimen0=5pt \edef\r{\ifdim\dimen0>4pt T\else F\fi\ifdim\dimen0=5pt T\else F\fi\ifdim\dimen0<\dimen0 T\else F\fi}\S\r
+=== idiom_skip_register_num
+\skip3=5pt plus 1pt \dimen3=\skip3 \dimendef\dd=3 \count1=\dd \edef\r{\the\count1,}\S\r
+=== idiom_setbox_wd_compare
+\setbox0\hbox{iiii}\setbox2\hbox{MMMM}\edef\r{\ifdim\wd0<\wd2 T\else F\fi}\S\r
+=== cs1
+\expandafter\def\csname fooy\endcsname#1{<#1>}\edef\r{\csname fooy\endcsname{q}.}\S\r
+=== cs2
+\def\fooy#1{<#1>}\edef\r{\csname fooy\endcsname{q}.}\S\r
+=== cs3
+\def\fooy#1{<#1>}\edef\r{\fooy{q}.}\S\r
+=== cs4
+\def\fooy{<>}\edef\r{\csname fooy\endcsname.}\S\r
+=== cs5
+\def\fooy#1{<#1>}\edef\r{\expandafter\fooy\csname relax\endcsname.}\S\r
+=== cs6
+\def\fooy#1{<#1>}\def\r{unset}\csname fooy\endcsname{q}\edef\r{\expandafter\expandafter\expandafter\fooy\csname fooy\endcsname{q}{z}.}\S\r
+=== cs7_toplevel_csname_arg
+\def\fooy#1{\def\r{<#1>}}\csname fooy\endcsname{q}\S\r
+=== cs8_expandafter_csname
+\def\fooy#1{<#1>}\edef\r{\expandafter\string\csname fooy\endcsname.}\S\r
+=== cs9
+\def\a#1{[#1]}\def\b{\a}\edef\r{\b{q}.}\S\r
+=== cs10
+\def\a#1{[#1]}\edef\r{\expandafter\a\expandafter{\number 5}.\number 5{q}}\S\r
+=== d1
+\def\fooy#1{<#1>}\S\fooy \edef\r{\fooy{q}.}\S\r
+=== d2
+\def\fooy#1{<#1>}\edef\r{\fooy q.}\S\r
+=== d3
+\def\fooy#1{<#1>}\edef\r{\fooy{qq}.}\S\r
+=== d4
+\def\fooy#1{[#1]}\edef\r{\fooy{q}.}\S\r
+=== d5
+\def\fooy#1{<#1>}\edef\r{\fooy{x}.\fooy{p}.\fooy{r}.\fooy{Q}.}\S\r
+=== d6
+\def\fooz#1{(#1)}\edef\r{\fooz{q}.}\S\r
+=== d7
+\def\w#1{(#1)}\edef\r{\w{q}\w{a}\w{b}\w{c}\w{d}\w{e}\w{f}\w{g}\w{h}\w{i}\w{j}\w{k}\w{l}\w{m}\w{n}\w{o}\w{p}\w{q}\w{r}\w{s}\w{t}\w{u}\w{v}\w{w}\w{x}\w{y}\w{z}.}\S\r
+=== endcsname_alias
+\let\ecs\endcsname \def\foo{F}\edef\r{\csname foo\ecs}\def\q{Q}\S\r \S\q
+=== fi_alias
+\let\xfi\fi \let\xelse\else \let\xor\or \edef\r{\iffalse a\xelse b\xfi\ifcase 1 a\xor b\xfi\iftrue c\xelse d\xfi}\S\r
+=== relax_alias_numexpr
+\let\stop\relax \edef\r{\the\numexpr 1+2\stop.}\S\r
+=== par_alias_blankline
+\let\endgraf\par \def\r{a\endgraf b}\S\r

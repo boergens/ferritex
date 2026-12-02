@@ -206,6 +206,12 @@ fn cmd_build(args: &[String]) {
         IncrementalEngine::new(&vfs)
     };
     engine.jobname = jobname.clone();
+    if let Some(n) = std::env::var("max_print_line")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        engine.max_print_line = n;
+    }
     engine.main_file_name = in_path
         .file_name()
         .and_then(|s| s.to_str())

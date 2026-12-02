@@ -1,0 +1,12 @@
+=== input_endinput
+=== input_noeol
+=== input_braces
+=== read_file
+=== readline_file
+=== openin_missing
+>> macro:->E
+=== write_roundtrip
+>> macro:->a \b c
+=== write_deferred
+=== jobname
+>> macro:->case

@@ -1,0 +1,44 @@
+=== group_global_after_local
+\count1=1 {\count1=2 \global\count1=3 }\edef\r{\the\count1,}\S\r
+=== group_gdef_after_local
+\def\a{o}{\def\a{l}\gdef\a{g}}\S\a
+=== group_global_let
+\let\a=a {\let\a=b \global\let\a=c }\S\a
+=== group_restore
+\count1=1 {\count1=5 }\edef\r{\the\count1,}\S\r \begingroup\count1=6 \endgroup\edef\r{\the\count1,}\S\r
+=== group_globaldefs
+\count1=1 \globaldefs=1 {\count1=9 }\globaldefs=0 \edef\r{\the\count1,}\S\r {\globaldefs=-1 \global\count1=4 }\edef\r{\the\count1,}\S\r
+=== group_nested_global
+\count1=1 {{\count1=2 {\global\count1=7 }}\edef\r{\the\count1,}\S\r }\edef\r{\the\count1,}\S\r
+=== group_catcode
+{\catcode`\!=11 \global\catcode`\?=11 }\edef\r{\the\catcode`\!,\the\catcode`\?,}\S\r
+=== aftergroup
+\def\r{}{\aftergroup\def\aftergroup\r\aftergroup{\aftergroup A\aftergroup B\aftergroup}}\S\r
+=== afterassignment
+\def\b{\edef\r{\the\count1,}}\afterassignment\b\count1=42 \S\r
+=== afterassignment_def
+\def\b{\def\r{after:\a}}\afterassignment\b\def\a{A}\S\r
+=== futurelet
+\def\b{\edef\r{\meaning\n}}\futurelet\n\b xyz\S\r \futurelet\n\b{}\S\r \futurelet\n\b\relax\S\r
+=== futurelet_space
+\def\b{\edef\r{\meaning\n}}\def\sp#1{\futurelet\n\b#1}\sp{ }\S\r
+=== let_forms
+\def\b{B}\let\a= \b \S\a \let\a==\S\a \let\a\b\S\a \let\c\undefined \let\a\c \S\a
+=== let_space
+\def\mk#1{\let\sp= #1}\mk{ } \S\sp
+=== let_active
+\catcode`\!=13 \def!{BANG}\let\a=!\S\a \let!=\relax \S! \S\a
+=== uppercase
+\uppercase{\def\r{abc\ae xyz}}\S\r \lccode`\!=`\a \lowercase{\def\r{!AB}}\S\r \def\b{bb}\expandafter\uppercase\expandafter{\expandafter\def\expandafter\r\expandafter{\b}}\S\r
+=== uppercase_edef
+\uppercase{\edef\r{x\string\y}}\S\r
+=== chardef_use
+\chardef\a=`\% \mathchardef\b="7130 \edef\r{\the\a,\the\b,\number\a,\meaning\a,}\S\r
+=== global_advance
+\count1=1 {\global\advance\count1 by 4 }\edef\r{\the\count1,}\S\r
+=== global_chardef_let
+{\global\chardef\a=66 \global\let\b\a \global\countdef\c=44 }\S\a\S\b\S\c
+=== lowercase_tilde
+\begingroup\lccode`\~=`\!\lowercase{\endgroup\def~}{BANG}\catcode`\!=13 \edef\r{!}\S\r
+=== group_bgroup
+\count1=1 \bgroup\count1=2 \egroup\edef\r{\the\count1,}\S\r \begingroup\count1=3 \endgroup\edef\r{\the\count1,}\S\r

@@ -1,0 +1,62 @@
+=== if_basic
+>> macro:-> TFTF
+=== if_letchar
+>> macro:-> TTT
+=== if_active
+>> macro:-> TF
+=== ifcat_basic
+>> macro:->F TT TF
+=== ifx_macros
+>> macro:->TFFT
+=== ifx_delims
+>> macro:->FF
+=== ifx_let_undefined
+>> macro:->TTFT
+=== ifx_chars
+>> macro:-> TF T T
+=== ifx_prims
+>> macro:->FFFFFFF
+=== ifx_noexpand
+>> macro:->FFF
+=== ifx_registers
+>> macro:->TFTF
+=== ifnum_else_nospace
+>> macro:->NY
+=== ifnum_fi_nospace
+>> macro:->X
+=== ifnum_true_else_nospace
+>> macro:->\relax 2Y
+=== ifcase_or_nospace
+>> macro:->Feb
+=== ifcase_basic
+>> macro:->bcca.
+=== ifcase_nested
+>> macro:->xbw
+=== if_nested_skip
+>> macro:->dzZ
+=== if_else_in_arg
+>> macro:->T
+=== if_defined
+>> macro:->FFFTT
+=== if_unless
+>> macro:->FTT
+=== if_odd_dim
+>> macro:->TFTTT
+=== if_expandafter_else
+>> macro:->X
+=== if_fi_tricks
+>> macro:->[xyz]
+=== if_else_stray
+>> macro:->swallowed?
+>> macro:->after
+=== ifx_cs_to_str
+>> macro:->foo.
+=== if_number_fi
+>> macro:->[\relax ]
+=== if_number_brace_trick
+>> macro:->
+=== ifx_chars2
+>> macro:-> TF TF
+=== ifcsname_alias
+>> macro:->T.
+>> macro:->Q

@@ -1,0 +1,62 @@
+=== dim_units
+\dimen0=1in \edef\a{\the\dimen0,}\dimen0=1cm \edef\b{\the\dimen0,}\dimen0=1mm \edef\c{\the\dimen0,}\dimen0=1bp \edef\d{\the\dimen0,}\dimen0=1dd \edef\e{\the\dimen0,}\dimen0=1cc \edef\f{\the\dimen0,}\dimen0=1pc \edef\g{\the\dimen0,}\dimen0=1sp \edef\h{\the\dimen0,}\edef\r{\a\b\c\d\e\f\g\h}\S\r
+=== dim_units_sp
+\dimen0=1in \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1cm \count1=\dimen0 \edef\b{\the\count1,}\dimen0=1mm \count1=\dimen0 \edef\c{\the\count1,}\dimen0=1bp \count1=\dimen0 \edef\d{\the\count1,}\dimen0=7.3pt \count1=\dimen0 \edef\e{\the\count1,}\dimen0=0.33333pt \count1=\dimen0 \edef\f{\the\count1,}\edef\r{\a\b\c\d\e\f}\S\r
+=== dim_em_ex
+\dimen0=1em \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1ex \count1=\dimen0 \edef\b{\the\count1,}\dimen0=2.5em \count1=\dimen0 \edef\c{\the\count1,}\edef\r{\a\b\c}\S\r
+=== dim_true
+\dimen0=1truein \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1 true cm \count1=\dimen0 \edef\b{\the\count1,}\edef\r{\a\b}\S\r
+=== dim_forms
+\dimen0=.5pt \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1,5pt \count1=\dimen0 \edef\b{\the\count1,}\dimen0=1 pt \count1=\dimen0 \edef\c{\the\count1,}\dimen0=1PT \count1=\dimen0 \edef\d{\the\count1,}\dimen0="10pt \count1=\dimen0 \edef\e{\the\count1,}\dimen0=-.5 pt \count1=\dimen0 \edef\f{\the\count1,}\edef\r{\a\b\c\d\e\f}\S\r
+=== dim_factor
+\dimen0=10pt \dimen1=0.33333\dimen0 \count1=\dimen1 \edef\a{\the\count1,}\dimen1=1.5\dimen0 \count1=\dimen1 \edef\b{\the\count1,}\dimen1=-\dimen0 \count1=\dimen1 \edef\c{\the\count1,}\dimen1=.7\hsize \count1=\dimen1 \edef\d{\the\count1,}\dimen1=0.1\dimen0 \count1=\dimen1 \edef\e{\the\count1,}\edef\r{\a\b\c\d\e}\S\r
+=== dim_count_factor
+\count2=3 \dimen1=\count2 pt \count1=\dimen1 \edef\a{\the\count1,}\dimen1=\count2\dimen1 \count1=\dimen1 \edef\b{\the\count1,}\dimen1=\numexpr 2+3\relax pt \count1=\dimen1 \edef\c{\the\count1,}\dimen1=\count 2 pt \count1=\dimen1 \edef\d{\the\count1,}\edef\r{\a\b\c\d}\S\r
+=== dim_optional_space
+\def\b{B}\dimen0=1pt \b \setbox0\hbox{x}\def\r{ok}\S\r
+=== dimexpr_prec
+\dimen0=\dimexpr 1pt+2pt*3\relax \count1=\dimen0 \edef\a{\the\count1,}\dimen0=\dimexpr (1pt+2pt)*3\relax \count1=\dimen0 \edef\b{\the\count1,}\dimen0=\dimexpr 10pt/3\relax \count1=\dimen0 \edef\c{\the\count1,}\dimen0=\dimexpr 1pt*3/4\relax \count1=\dimen0 \edef\d{\the\count1,}\dimen0=\dimexpr 5sp/2\relax \count1=\dimen0 \edef\e{\the\count1,}\edef\r{\a\b\c\d\e}\S\r
+=== dimexpr_nested
+\dimen0=\dimexpr 1pt-\dimexpr 0.5pt\relax\relax \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1.5\dimexpr 2pt\relax \count1=\dimen0 \edef\b{\the\count1,}\dimen0=\dimexpr 2pt*\numexpr 2+1\relax\relax \count1=\dimen0 \edef\c{\the\count1,}\edef\r{\a\b\c}\S\r
+=== glue_the
+\skip0=1pt plus 2fil minus 3pt \count1=\skip0 \dimen0=\gluestretch\skip0 \count2=\dimen0 \count3=\gluestretchorder\skip0 \count4=\glueshrink\skip0 \edef\r{\the\count1,\the\count2,\the\count3,\the\count4,}\S\r
+=== arith_count
+\count1=7 \divide\count1 by 2 \edef\a{\the\count1,}\count1=-7 \divide\count1 by 2 \edef\b{\the\count1,}\count1=7 \multiply\count1 by -3 \edef\c{\the\count1,}\count1=7 \advance\count1 -10 \edef\d{\the\count1,}\edef\r{\a\b\c\d}\S\r
+=== arith_dimen
+\dimen0=1pt \divide\dimen0 by 3 \count1=\dimen0 \edef\a{\the\count1,}\dimen0=1pt \multiply\dimen0 by 7 \count1=\dimen0 \edef\b{\the\count1,}\dimen0=1pt \advance\dimen0 by -.5\dimen0 \count1=\dimen0 \edef\c{\the\count1,}\edef\r{\a\b\c}\S\r
+=== arith_skip
+\skip0=1pt plus 2pt minus 3pt \advance\skip0 by 1pt plus 1fil \dimen0=\gluestretch\skip0 \count1=\dimen0 \count2=\gluestretchorder\skip0 \count3=\skip0 \edef\a{\the\count3,\the\count1,\the\count2,}\skip0=1pt plus 2pt minus 3pt \multiply\skip0 by 2 \dimen0=\gluestretch\skip0 \count1=\dimen0 \dimen0=\glueshrink\skip0 \count2=\dimen0 \edef\b{\the\count1,\the\count2,}\skip0=1pt plus 2pt \skip2=-\skip0 \dimen0=\gluestretch\skip2 \count1=\dimen0 \edef\c{\the\count1,}\edef\r{\a\b\c}\S\r
+=== dim_units_sp_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=1in \v\dd=1cm \v\dd=1mm \v\dd=1bp \v\dd=1dd \v\dd=1cc \v\dd=7.3pt \v\dd=0.33333pt \v\dd=1sp \v\dd=100.1234567pt \v\S\r
+=== dim_em_ex_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=1em \v\dd=1ex \v\dd=2.5em \v\S\r
+=== dim_true_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=1truein \v\dd=1 true cm \v\S\r
+=== dim_forms_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=.5pt \v\dd=1,5pt \v\dd=1 pt \v\dd=1PT \v\dd="10pt \v\dd=-.5 pt \v\dd=+-+-1.pt \v\S\r
+=== dim_factor_v2
+\dimendef\dd=0 \dimendef\de=1 \def\v{\count1=\de \edef\r{\r\the\count1,}}\def\r{}\dd=10pt \de=0.33333\dd \v\de=1.5\dd \v\de=-\dd \v\de=.7\hsize \v\de=0.1\dd \v\de=2\dimen0 \v\de=0.99999\dd \v\S\r
+=== dim_count_factor_v2
+\dimendef\de=1 \def\v{\count1=\de \edef\r{\r\the\count1,}}\def\r{}\count2=3 \de=\count2 pt \v\de=\count2\de \v\de=\numexpr 2+3\relax pt \v\de=\count 2 pt \v\S\r
+=== dimexpr_prec_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=\dimexpr 1pt+2pt*3\relax \v\dd=\dimexpr (1pt+2pt)*3\relax \v\dd=\dimexpr 10pt/3\relax \v\dd=\dimexpr 1pt*3/4\relax \v\dd=\dimexpr 5sp/2\relax \v\S\r
+=== dimexpr_nested_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=\dimexpr 1pt-\dimexpr 0.5pt\relax\relax \v\dd=1.5\dimexpr 2pt\relax \v\dd=\dimexpr 2pt*\numexpr 2+1\relax\relax \v\dd=\dimexpr 1pt+.5\dimexpr 4pt\relax\relax \v\S\r
+=== glue_parts
+\dimendef\dd=0 \skipdef\ss=2 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\ss=1pt plus 2fil minus 3pt \dd=\ss \v\dd=\gluestretch\ss \v\dd=\glueshrink\ss \v\count3=\gluestretchorder\ss \edef\r{\r\the\count3,}\S\r
+=== arith_dimen_v2
+\dimendef\dd=0 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\dd=1pt \divide\dd by 3 \v\dd=1pt \multiply\dd by 7 \v\dd=1pt \advance\dd by -.5\dd \v\dd=-1pt \divide\dd by 3 \v\S\r
+=== arith_skip_v2
+\dimendef\dd=0 \skipdef\ss=2 \skipdef\st=4 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\ss=1pt plus 2pt minus 3pt \advance\ss by 1pt plus 1fil \dd=\ss \v\dd=\gluestretch\ss \v\count3=\gluestretchorder\ss \edef\r{\r\the\count3;}\ss=1pt plus 2pt minus 3pt \multiply\ss by 2 \dd=\gluestretch\ss \v\dd=\glueshrink\ss \v\ss=1pt plus 2pt \st=-\ss \dd=\gluestretch\st \v\S\r
+=== glue_assign_forms
+\dimendef\dd=0 \skipdef\ss=2 \def\v{\count1=\dd \edef\r{\r\the\count1,}}\def\r{}\ss=1pt plus 2pt\relax \dd=\gluestretch\ss \v\ss=1pt minus 2pt plus 3pt x\dd=\gluestretch\ss \v\ss=2\ss \dd=\ss \v\dd=\gluestretch\ss \v\ss=1pt plus 1.5fill \dd=\gluestretch\ss \v\ss=0pt plus 1 fil \dd=\gluestretch\ss \v\S\r
+=== optspace_dimen
+\def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\afterassignment\d\dimen0=1pt x\S\r
+=== optspace_count
+\def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\afterassignment\d\count1=12 x\S\r
+=== optspace_skip
+\def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\afterassignment\d\skip0=1pt plus 2pt x\S\r
+=== optspace_unit_macro
+\def\c{\edef\r{\meaning\n}}\def\d{\futurelet\n\c}\def\u{pt }\afterassignment\d\dimen0=1\u x\S\r
+=== ifdim_units
+\edef\r{\ifdim 1in=72.27pt T\else F\fi\ifdim 1pt<2pt T\else F\fi\ifdim 1cm>28.45pt T\else F\fi\ifdim 7227pt=100in T\else F\fi}\S\r

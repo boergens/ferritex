@@ -1,0 +1,90 @@
+=== num_basic
+>> macro:->7,0,255,15,97,37,5,3
+=== num_reg_follow
+>> macro:->57
+=== num_coerce
+>> macro:->65536
+>> macro:->131072
+=== num_number_dimen
+>> macro:->65536
+=== num_number_dimexpr
+>> macro:->65536
+=== num_chardef
+>> macro:->65,65,65
+=== num_big
+>> macro:->2147483647
+=== num_optspace
+>> macro:->12
+>> macro:->12
+=== the_dimen
+>> macro:->1.5pt
+>> macro:->10.0pt
+>> macro:->0.1pt
+>> macro:->-3.25pt
+=== the_skip
+>> macro:->1.0pt plus 2.0fil minus 3.0pt
+>> macro:->0.0pt plus 1.0pt
+>> macro:->3.0mu,4.0mu plus 2.0mu minus 4.0mu
+=== the_params
+>> macro:->469.75499pt,20.0pt,12.0pt,200,11,4.0pt
+=== the_dimexpr
+>> macro:->3.0pt
+=== the_numexpr
+>> macro:->4,-4,7,9
+=== the_numexpr_scale
+>> macro:->100000,25,7
+=== the_box_dims
+>> macro:->0.0pt,0.0pt,0.0pt
+=== the_fontdimen
+>> macro:->3.33333pt,10.00002pt
+=== the_misc
+>> macro:->3,0.0pt,0,92,13
+=== the_toks
+>> macro:->a\b ##
+>> macro:->a\b ##
+=== the_count_reg
+>> macro:->5,5
+=== the_skip_reg
+>> macro:->1.0pt plus 2.0pt
+>> macro:->2.0pt
+>> macro:->3.0mu plus 1.0mu
+=== num_basic_v2
+>> macro:->7,0,255,15,97,37,5,3,
+=== num_coerce_v2
+>> macro:->65536,
+>> macro:->131072,
+=== num_big_v2
+>> macro:->2147483647,
+>> macro:->2147483647,
+=== num_optspace_v2
+>> macro:->12,
+>> macro:->12,
+=== num_backtick_expand
+>> macro:->97x,
+=== the_dimen_v2
+>> macro:->1.5pt,
+>> macro:->10.0pt,
+>> macro:->0.1pt,
+>> macro:->-3.25pt,
+=== the_toks_v2
+>> macro:->a\b ##,
+>> macro:->a\b ##,
+=== the_count_reg_v2
+>> macro:->5,5,
+=== count_from_dimen_prim
+>> macro:->65536,
+=== ifnum_dimen_prim
+>> macro:->T
+=== toks_copy
+>> macro:->abc,
+>> macro:->abc,
+>> macro:->x,
+=== toks_expandafter
+>> macro:->B\b ,
+>> macro:->B\b C,
+=== count_big_regs
+>> macro:->7,200,
+=== count_alias_high
+>> macro:->7,
+=== number_spaces
+>> macro:->12,12,1\relax 2,1 2,

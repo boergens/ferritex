@@ -119,10 +119,20 @@ pub struct IncrementalEngine {
     pub main_file_name: String,
     /// Date and time TeX reports through `\year`, `\month`, `\day`, `\time` and `\today`.
     pub job_date: JobDate,
+    /// Terminal/log line length (TeX Live's `max_print_line`, 79 by default).
+    pub max_print_line: usize,
 }
 
 /// Apply the job's name and date to a fresh VM (TeX's `fix_date_and_time` at job start).
-fn start_job(vm: &mut TexVm, jobname: &str, main_file: &str, date: JobDate, fresh_job: bool) {
+fn start_job(
+    vm: &mut TexVm,
+    jobname: &str,
+    main_file: &str,
+    date: JobDate,
+    max_print_line: usize,
+    fresh_job: bool,
+) {
+    vm.transcript.set_max_print_line(max_print_line);
     vm.jobname = jobname.to_string();
     vm.main_file_name = main_file.to_string();
     vm.job_date = date;
@@ -167,6 +177,7 @@ impl IncrementalEngine {
             jobname: String::from("texput"),
             main_file_name: String::from("texput.tex"),
             job_date: JobDate::now(),
+            max_print_line: ferritex_vm::MAX_PRINT_LINE,
         }
     }
 
@@ -198,6 +209,7 @@ impl IncrementalEngine {
             jobname: String::from("texput"),
             main_file_name: String::from("texput.tex"),
             job_date: JobDate::now(),
+            max_print_line: ferritex_vm::MAX_PRINT_LINE,
         }
     }
 
@@ -244,7 +256,12 @@ impl IncrementalEngine {
             .unwrap_or_else(Eqtb::new);
         let has_preloaded_format = self.base_eqtb.is_some();
 
-        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
+        let job = (
+            self.jobname.clone(),
+            self.main_file_name.clone(),
+            self.job_date,
+            self.max_print_line,
+        );
         let mut vm = TexVm::new(
             eqtb,
             &mut self.interner,
@@ -253,7 +270,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
-        start_job(&mut vm, &job.0, &job.1, job.2, true);
+        start_job(&mut vm, &job.0, &job.1, job.2, job.3, true);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -389,7 +406,12 @@ impl IncrementalEngine {
             .unwrap_or_else(Eqtb::new);
         let has_preloaded_format = self.base_eqtb.is_some();
 
-        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
+        let job = (
+            self.jobname.clone(),
+            self.main_file_name.clone(),
+            self.job_date,
+            self.max_print_line,
+        );
         let mut vm = TexVm::new(
             eqtb,
             &mut self.interner,
@@ -398,7 +420,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
-        start_job(&mut vm, &job.0, &job.1, job.2, true);
+        start_job(&mut vm, &job.0, &job.1, job.2, job.3, true);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -561,7 +583,12 @@ impl IncrementalEngine {
         let src_arc: Arc<[u8]> = Arc::from(new_source);
         self.current_source = Arc::clone(&src_arc);
 
-        let job = (self.jobname.clone(), self.main_file_name.clone(), self.job_date);
+        let job = (
+            self.jobname.clone(),
+            self.main_file_name.clone(),
+            self.job_date,
+            self.max_print_line,
+        );
         let mut vm = TexVm::new(
             eqtb_restored,
             &mut self.interner,
@@ -570,7 +597,7 @@ impl IncrementalEngine {
             &mut self.hyphenation,
             vfs,
         );
-        start_job(&mut vm, &job.0, &job.1, job.2, false);
+        start_job(&mut vm, &job.0, &job.1, job.2, job.3, false);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();

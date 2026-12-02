@@ -1,0 +1,42 @@
+=== mac_delim
+\def\a#1.#2\par{[#1|#2]}\edef\r{\a x.y\par}\S\r
+=== mac_brace_strip
+\def\a#1.{[#1]}\edef\r{\a{x}. \a{x}y. \a x{y}. \a{x}{y}. \a{{x}}.}\S\r
+=== mac_hash_brace
+\def\a#1#{[#1]}\edef\r{\a xy{z}}\S\r \S\a
+=== mac_hash_hash
+\def\a{\def\b##1{(##1)}}\a\edef\r{\b z}\S\r \S\a \S\b
+=== mac_space_delim
+\def\a#1 #2 {[#1|#2]}\edef\r{\a x y z}\S\r
+=== mac_undelim_spaces
+\def\a#1#2{[#1|#2]}\edef\r{\a x  y \a {p} {q}}\S\r
+=== mac_prefix
+\def\a b#1{[#1]}\edef\r{\a bc}\S\r \S\a
+=== mac_empty_delim
+\def\a#1.{[#1]}\edef\r{\a.}\S\r
+=== mac_backtrack
+\def\a#1ab{[#1]}\edef\r{\a aab}\S\r \def\a#1aab{[#1]}\edef\r{\a aaab}\S\r
+=== mac_brace_protect
+\def\a#1.{[#1]}\edef\r{\a{.}x.}\S\r
+=== mac_meaning_long
+\long\def\a#1{x}\S\a \outer\def\b{y}\S\b \protected\long\def\c{z}\S\c
+=== mac_meaning_let_prim
+\let\a\relax\S\a \let\a\hbox \S\a \let\a\par\S\a
+=== mac_meaning_chars
+\let\a=a \S\a \let\a={ \S\a \let\a=1 \S\a \let\a=# \S\a \S\undefinedcs
+=== mac_meaning_defs
+\chardef\a=65 \S\a \mathchardef\a="1234 \S\a \countdef\a=20 \S\a \dimendef\a=21 \S\a \skipdef\a=22 \S\a \toksdef\a=23 \S\a
+=== mac_meaning_param
+\S\tolerance \S\hsize \S\baselineskip \S\everypar \S\thinmuskip
+=== mac_meaning_font
+\font\a=cmr10 \S\a \font\b=cmr10 at 12pt \S\b \S\tenrm \S\nullfont
+=== loop_basic
+\count1=0 \def\r{}\loop\ifnum\count1<5 \edef\r{\r x}\advance\count1 by 1 \repeat\S\r
+=== exp_chain_long
+\def\cnt#1{\ifnum#1<9000 \expandafter\cnt\expandafter{\the\numexpr#1+1\expandafter}\else #1\fi}\edef\r{\cnt{0}}\S\r
+=== edef_long
+\def\x{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}\def\y{\x\x\x\x\x\x\x\x\x\x}\edef\z{\y\y\y\y\y\y\y\y\y\y}\def\cnt#1{\cntb0#1\end}\def\cntb#1#2{\ifx\end#2\the\numexpr#1\relax\expandafter\gobble\else\expandafter\cntc\fi{#1}}\def\gobble#1{}\def\cntc#1{\expandafter\cntb\expandafter{\the\numexpr#1+1\relax}}\count5=0 \def\step#1{\advance\count5 by 1 }\expandafter\def\expandafter\w\expandafter{\z}\setbox0\hbox{}\def\go#1{\ifx\end#1\else\advance\count5 by 1 \expandafter\go\fi}\expandafter\go\z\end \edef\r{\the\count5,}\S\r
+=== meaning_spaces
+\def\a#1 #2{x #1}\S\a \def\b{\a\b c\d1\,e}\S\b
+=== global_prefix_macro
+\count1=1 \def\x{\count1=5 }{\global\x}\edef\r{\the\count1,}\S\r

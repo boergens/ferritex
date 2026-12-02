@@ -1,0 +1,18 @@
+=== input_endinput
+\input inp1 \S\r
+=== input_noeol
+\edef\r{\input inp2 def}\S\r
+=== input_braces
+\edef\r{\input{inp2}def}\S\r
+=== read_file
+\openin3=inp3 \read3 to\r \S\r \read3 to\r \S\r \read3 to\r \S\r \read3 to\r \S\r \edef\q{\ifeof3 E\else N\fi}\read3 to\r \S\r \edef\q{\q\ifeof3 E\else N\fi}\S\q
+=== readline_file
+\openin3=inp3 \readline3 to\r \S\r \closein3 \edef\q{\ifeof3 E\else N\fi}\S\q
+=== openin_missing
+\openin3=doesnotexist \edef\q{\ifeof3 E\else N\fi}\S\q
+=== write_roundtrip
+\immediate\openout5=wrt.out \immediate\write5{a \noexpand\b\space c}\immediate\closeout5 \openin3=wrt.out \read3 to\r \S\r
+=== write_deferred
+\def\b{old}\openout5=wrt2.out \write5{\b}\def\b{new}\closeout5 \shipout\hbox{x}\openin3=wrt2.out \read3 to\r \S\r
+=== jobname
+\edef\r{\jobname}\S\r

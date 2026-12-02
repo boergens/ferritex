@@ -1,0 +1,67 @@
+=== mac_delim
+>> macro:->[x|y]
+=== mac_brace_strip
+>> macro:->[x] [{x}y] [x{y}] [{x}{y}] [{x}]
+=== mac_hash_brace
+>> macro:->[xy]{z}
+>> macro:#1{->[#1]{
+=== mac_hash_hash
+>> macro:->(z)
+>> macro:->\def \b ##1{(##1)}
+>> macro:#1->(#1)
+=== mac_space_delim
+>> macro:->[x|y]z
+=== mac_undelim_spaces
+>> macro:->[x|y] [p|q]
+=== mac_prefix
+>> macro:->[c]
+>> macro:b#1->[#1]
+=== mac_empty_delim
+>> macro:->[]
+=== mac_backtrack
+>> macro:->[a]
+>> macro:->[a]
+=== mac_brace_protect
+>> macro:->[{.}x]
+=== mac_meaning_long
+>> \long macro:#1->x
+>> \protected\long macro:->z
+=== mac_meaning_let_prim
+>> \relax
+>> \hbox
+>> \par
+=== mac_meaning_chars
+>> the letter a
+>> begin-group character {
+>> the character 1
+>> macro parameter character #
+>> undefined
+=== mac_meaning_defs
+>> \char"41
+>> \mathchar"1234
+>> \count20
+>> \dimen21
+>> \skip22
+>> \toks23
+=== mac_meaning_param
+>> \tolerance
+>> \hsize
+>> \baselineskip
+>> \everypar
+>> \thinmuskip
+=== mac_meaning_font
+>> select font cmr10
+>> select font cmr10 at 12.0pt
+>> select font cmr10
+>> select font nullfont
+=== loop_basic
+>> macro:->xxxxx
+=== exp_chain_long
+>> macro:->9000
+=== edef_long
+>> macro:->5000,
+=== meaning_spaces
+>> macro:#1 #2->x #1
+>> macro:->\a \b c\d 1\,e
+=== global_prefix_macro
+>> macro:->5,

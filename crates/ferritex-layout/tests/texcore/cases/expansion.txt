@@ -1,0 +1,62 @@
+=== str_basic
+\edef\r{\string\foo\string~\string{\string a}\S\r
+=== str_escapechar
+\escapechar=-1 \edef\r{\string\foo}\escapechar=`\! \edef\q{\string\foo}\escapechar=92 \S\r \S\q
+=== csname_basic
+\edef\r{\expandafter\string\csname a b\endcsname}\S\r \expandafter\S\csname newundefxx\endcsname
+=== csname_local
+\begingroup\expandafter\def\expandafter\x\expandafter{\csname zzq\endcsname}\endgroup\S\zzq
+=== csname_expand
+\def\b{xy}\expandafter\def\csname a\b z\endcsname{V}\S\axyz
+=== exp_after
+\def\a#1#2{[#1|#2]}\def\b{xy}\edef\r{\expandafter\a\b}\S\r \def\c{\b}\edef\r{\expandafter\expandafter\expandafter\a\c}\S\r
+=== exp_noexpand
+\def\b{B}\edef\r{\noexpand\b\b}\S\r
+=== exp_noexpand_arg
+\def\a#1{\string#1}\def\b{B}\edef\r{\expandafter\a\noexpand\b}\S\r
+=== exp_noexpand_toplevel
+\def\b{\def\r{EXPANDED}}\def\r{NOT}\noexpand\b\S\r
+=== exp_unexpanded
+\def\b{B}\edef\r{\unexpanded{\b\b}\b}\S\r
+=== exp_unexpanded_def
+\def\b{\c}\def\c{C}\expandafter\def\expandafter\r\expandafter{\unexpanded\expandafter{\b}}\S\r \edef\q{\r}\S\q
+=== exp_the_toks_edef
+\def\b{B}\toks0{\b}\edef\r{\the\toks0 \b}\S\r
+=== exp_the_toks_hash
+\toks0{#}\edef\r{\the\toks0}\S\r
+=== exp_protected
+\protected\def\b{B}\edef\r{\b}\S\r
+=== exp_edef_param
+\def\b{B}\edef\a#1{[#1\b]}\S\a
+=== exp_edef_cond
+\edef\r{\ifnum1=1 T\else F\fi}\S\r
+=== exp_expanded
+\def\b{B}\edef\r{\expandafter\string\expanded{\b\b}}\S\r
+=== exp_detokenize
+\edef\r{\detokenize{\a b#c \d{}}}\S\r
+=== exp_scantokens
+\def\b{B}\scantokens{\def\r{a\b}}\S\r
+=== exp_romannumeral
+\edef\r{\romannumeral 1994,\romannumeral -5,\romannumeral0 x}\S\r
+=== exp_romannumeral_trick
+\def\b{B}\def\c{\b}\expandafter\def\expandafter\r\expandafter{\romannumeral-`0\c}\S\r
+=== runoff_the_count
+\count1=42 \edef\r{\the\count1}\edef\q{Q}\S\r \S\q
+=== runoff_number
+\edef\r{\number 12}\def\q{Q}\S\r \S\q
+=== runoff_numexpr
+\def\n{5}\edef\n{\the\numexpr\n+1}\def\q{Q}\S\n \S\q
+=== runoff_romannumeral
+\edef\r{\romannumeral 12}\def\q{Q}\S\r \S\q
+=== runoff_message
+\count1=7 \message{\the\count1}\def\q{Q}\S\q
+=== runoff_ok_with_relax
+\def\n{5}\edef\n{\the\numexpr\n+1\relax}\def\q{Q}\S\n \S\q
+=== edef_string_brace
+\edef\r{\string{}\S\r
+=== edef_iffalse_brace
+\edef\r{\iffalse{\fi x}\S\r
+=== exp_the_toks_hash_v2
+\toks0{#}\edef\r{\the\toks0,}\S\r
+=== csname_alias
+\let\bcs\csname \def\foo{F}\edef\r{\bcs foo\endcsname.}\S\r

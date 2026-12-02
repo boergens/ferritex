@@ -14,17 +14,40 @@ pub enum Selector {
     TermOnly,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Transcript {
     term: String,
     log: String,
     term_offset: usize,
     file_offset: usize,
+    max_print_line: usize,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            term: String::new(),
+            log: String::new(),
+            term_offset: 0,
+            file_offset: 0,
+            max_print_line: MAX_PRINT_LINE,
+        }
+    }
 }
 
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// TeX Live reads `max_print_line` from texmf.cnf or the environment; values below
+    /// 60 are raised to 60 as in web2c.
+    pub fn set_max_print_line(&mut self, n: usize) {
+        self.max_print_line = n.max(60);
+    }
+
+    pub fn max_print_line(&self) -> usize {
+        self.max_print_line
     }
 
     /// Everything printed to the terminal so far.
@@ -74,7 +97,7 @@ impl Transcript {
         if Self::to_term(sel) {
             self.term.push(c);
             self.term_offset += 1;
-            if self.term_offset == MAX_PRINT_LINE {
+            if self.term_offset == self.max_print_line {
                 self.term.push('\n');
                 self.term_offset = 0;
             }
@@ -82,7 +105,7 @@ impl Transcript {
         if Self::to_log(sel) {
             self.log.push(c);
             self.file_offset += 1;
-            if self.file_offset == MAX_PRINT_LINE {
+            if self.file_offset == self.max_print_line {
                 self.log.push('\n');
                 self.file_offset = 0;
             }
@@ -109,7 +132,7 @@ impl Transcript {
     /// and it starts a new line if it would not fit on the current one.
     pub fn message(&mut self, s: &str) {
         let len = s.chars().count();
-        if self.term_offset + len > MAX_PRINT_LINE - 2 {
+        if self.term_offset + len > self.max_print_line - 2 {
             self.print_ln(Selector::TermAndLog);
         } else if self.term_offset > 0 || self.file_offset > 0 {
             self.print_char(Selector::TermAndLog, ' ');

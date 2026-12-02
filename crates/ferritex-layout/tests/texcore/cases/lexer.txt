@@ -1,0 +1,44 @@
+=== lex_caret
+\def\r{x^^41y^^7a}\S\r
+=== lex_eol_space
+\edef\r{a
+b}\S\r
+=== lex_comment
+\edef\r{a% comment
+   b}\S\r
+=== lex_multispace
+\def\r{a    b\a   \,  c}\S\r
+=== lex_blankline_par
+\def\r{a
+
+b}\S\r
+=== lex_endlinechar_timing
+\endlinechar=-1 \edef\r{a
+b}\endlinechar=13 \S\r
+=== lex_catcode_midline
+\catcode`\!=11 \def\a!b{OK}\edef\r{\a!b}\S\r
+=== lex_ctrlM_inline
+\def\r{a^^M ignored
+b}\S\r
+=== lex_ctrl_space_eol
+\def\r{a\ 
+b}\S\r
+=== lex_backslash_eol
+\def\r{a\
+b}\S\r
+=== lex_caret_upper
+\def\r{^^4A}\S\r
+=== catcode_range
+\catcode`\!=13 \edef\r{\the\catcode`\!,\the\catcode`\\,\the\catcode`\{,\the\catcode`\^^M,\the\catcode`\ ,\the\catcode`\%,\the\catcode127,\the\catcode0,}\S\r
+=== lccode_tables
+\edef\r{\the\lccode`\A,\the\uccode`\a,\the\sfcode`\A,\the\sfcode`\.,\the\mathcode`\a,\the\delcode`\(,\the\mathcode`\+,}\S\r
+=== string_special
+\edef\r{\string\ ,\string\\,\string\%,\expandafter\string\csname\endcsname,\expandafter\string\csname a\string\b\endcsname}\S\r
+=== par_token
+\def\par{PAR}\def\r{a
+
+b}\S\r \edef\q{a
+
+b}\S\q
+=== catcode_brackets
+\catcode`\[=1 \catcode`\]=2 \def\r[x{y]]\catcode`\[=12 \catcode`\]=12 \S\r

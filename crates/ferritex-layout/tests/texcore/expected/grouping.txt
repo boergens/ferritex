@@ -1,0 +1,59 @@
+=== group_global_after_local
+>> macro:->3,
+=== group_gdef_after_local
+>> macro:->g
+=== group_global_let
+>> the letter c
+=== group_restore
+>> macro:->1,
+>> macro:->1,
+=== group_globaldefs
+>> macro:->9,
+>> macro:->9,
+=== group_nested_global
+>> macro:->7,
+>> macro:->7,
+=== group_catcode
+>> macro:->12,11,
+=== aftergroup
+>> macro:->AB
+=== afterassignment
+>> macro:->42,
+=== afterassignment_def
+>> macro:->after:\a
+=== futurelet
+>> macro:->the letter x
+>> macro:->begin-group character {
+>> macro:->\relax
+=== futurelet_space
+>> macro:->blank space
+=== let_forms
+>> macro:->B
+>> the character =
+>> macro:->B
+>> undefined
+=== let_space
+>> blank space
+=== let_active
+>> macro:->BANG
+>> \relax
+>> macro:->BANG
+=== uppercase
+>> macro:->ABC\ae XYZ
+>> macro:->aab
+>> macro:->BB
+=== uppercase_edef
+>> macro:->X\y
+=== chardef_use
+>> macro:->37,28976,37,\char"25,
+=== global_advance
+>> macro:->5,
+=== global_chardef_let
+>> \char"42
+>> \char"42
+>> \count44
+=== lowercase_tilde
+>> macro:->BANG
+=== group_bgroup
+>> macro:->1,
+>> macro:->1,

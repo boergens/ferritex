@@ -1,0 +1,60 @@
+=== if_basic
+\edef\r{\if aa T\else F\fi\if ab T\else F\fi\if\relax\relax T\else F\fi\if a\relax T\else F\fi}\S\r
+=== if_letchar
+\let\a=a \def\b{bb}\edef\r{\if\a a T\else F\fi\if\b T\else F\fi\if\noexpand\b\relax T\else F\fi}\S\r
+=== if_active
+\catcode`\!=13 \let!=a \edef\r{\if !a T\else F\fi\if\noexpand!\relax T\else F\fi}\S\r
+=== ifcat_basic
+\edef\r{\ifcat a1 T\else F\fi\ifcat ab T\else F\fi\ifcat\relax\hbox T\else F\fi\ifcat 1. T\else F\fi\ifcat\noexpand~\relax T\else F\fi}\S\r
+=== ifx_macros
+\def\a{x}\def\b{x}\def\c#1{x}\long\def\d{x}\edef\r{\ifx\a\b T\else F\fi\ifx\a\c T\else F\fi\ifx\a\d T\else F\fi\ifx\a\a T\else F\fi}\S\r
+=== ifx_delims
+\def\a#1.{x}\def\b#1,{x}\def\c#1#{x}\def\d#1{x}\edef\r{\ifx\a\b T\else F\fi\ifx\c\d T\else F\fi}\S\r
+=== ifx_let_undefined
+\let\a\relax \let\b\undefinedx \edef\r{\ifx\a\relax T\else F\fi\ifx\b\undefinedy T\else F\fi\ifx\b\relax T\else F\fi\ifx\par\endgraf T\else F\fi}\S\r
+=== ifx_chars
+\let\a=a \edef\r{\ifx\a a T\else F\fi\ifx ab T\else F\fi\ifx aa T\else F\fi\ifx\bgroup{ T\else F\fi}\S\r
+=== ifx_prims
+\edef\r{\ifx\hbox\vbox T\else F\fi\ifx\leaders\cleaders T\else F\fi\ifx\show\showthe T\else F\fi\ifx\halign\valign T\else F\fi\ifx\-\relax T\else F\fi\ifx\topmark\firstmark T\else F\fi\ifx\unkern\unpenalty T\else F\fi}\S\r
+=== ifx_noexpand
+\def\b{B}\edef\r{\ifx\noexpand\b\relax T\else F\fi\ifx\noexpand\relax\relax T\else F\fi\ifx\noexpand\b\noexpand\b T\else F\fi}\S\r
+=== ifx_registers
+\countdef\a=30 \countdef\b=30 \countdef\c=31 \chardef\d=65 \chardef\e=65 \edef\r{\ifx\a\b T\else F\fi\ifx\a\c T\else F\fi\ifx\d\e T\else F\fi\ifx\d A T\else F\fi}\S\r
+=== ifnum_else_nospace
+\count1=5 \edef\r{\ifnum\count1=1\else N\fi Y}\S\r
+=== ifnum_fi_nospace
+\edef\r{\ifnum 2<1\fi X}\S\r
+=== ifnum_true_else_nospace
+\count1=1 \edef\r{\ifnum\count1=1\else N\fi2Y}\S\r
+=== ifcase_or_nospace
+\def\mn#1{\ifcase#1\or Jan\or Feb\or Mar\fi}\edef\r{\mn{2}}\S\r
+=== ifcase_basic
+\edef\r{\ifcase 1 a\or b\or c\else d\fi\ifcase 3 a\or b\else c\fi\ifcase-1 a\or b\else c\fi\ifcase 0 a\or b\fi\ifcase 5 a\or b\fi.}\S\r
+=== ifcase_nested
+\edef\r{\ifcase 1 a\or \ifcase 0 x\or y\fi b\or c\fi\ifcase 2 a\or\ifnum1=1 q\fi\or w\else v\fi}\S\r
+=== if_nested_skip
+\newif\iffoo \edef\r{\iffalse \ifx a\else b\fi c\else d\fi\iffalse\iffoo x\else y\fi\else z\fi\iffalse \unless\ifx aa \fi\else Z\fi}\S\r
+=== if_else_in_arg
+\def\a#1{#1}\edef\r{\iftrue\a{T\else F}\fi}\S\r
+=== if_defined
+\edef\r{\ifdefined\undefinedfoo T\else F\fi\ifcsname undefinedfoo\endcsname T\else F\fi\ifdefined\undefinedfoo T\else F\fi\ifdefined\relax T\else F\fi\ifcsname relax\endcsname T\else F\fi}\S\r
+=== if_unless
+\edef\r{\unless\ifx aa T\else F\fi\unless\ifnum1>2 T\else F\fi\unless\iffalse T\fi}\S\r
+=== if_odd_dim
+\edef\r{\ifodd 3 T\else F\fi\ifodd -4 T\else F\fi\ifdim 1pt<2pt T\else F\fi\ifdim 1.5pt=1.5pt T\else F\fi\ifnum 3>2 T\else F\fi}\S\r
+=== if_expandafter_else
+\def\a#1#2{#1}\edef\r{\ifnum1=1 \expandafter\a\else\expandafter\b\fi{X}{Y}}\S\r
+=== if_fi_tricks
+\def\a#1\fi{\fi[#1]}\edef\r{\iftrue\a xyz\fi}\S\r
+=== if_else_stray
+\def\r{start}\else \def\r{swallowed?}\fi \def\q{after}\S\r\S\q
+=== ifx_cs_to_str
+\def\cstostr{\romannumeral\if\string\ \cstostrw\fi\expandafter\cstostrN\string}\def\cstostrN#1{\z@}\def\cstostrw#1\cstostrN{-\number\fi\expandafter\z@}\edef\r{\cstostr\foo.}\S\r
+=== if_number_fi
+\def\a{\ifnum0=0\fi}\edef\r{[\a]}\S\r
+=== if_number_brace_trick
+\edef\r{\ifnum0=`{\fi}x\ifnum0=`}\fi}\S\r
+=== ifx_chars2
+\let\a=a \edef\r{\ifx\a a T\else F\fi\ifx ab T\else F\fi\ifx aa T\else F\fi\ifx\bgroup\egroup T\else F\fi}\S\r
+=== ifcsname_alias
+\let\ecs\endcsname \def\foo{F}\edef\r{\ifcsname foo\ecs T\else F\fi.}\def\q{Q}\S\r \S\q

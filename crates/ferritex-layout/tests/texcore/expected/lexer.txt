@@ -1,0 +1,33 @@
+=== lex_caret
+>> macro:->xAyz
+=== lex_eol_space
+>> macro:->a b
+=== lex_comment
+>> macro:->ab
+=== lex_multispace
+>> macro:->a b\a \, c
+=== lex_blankline_par
+>> macro:->a \par b
+=== lex_endlinechar_timing
+>> macro:->a b
+=== lex_catcode_midline
+>> macro:->OK
+=== lex_ctrlM_inline
+>> macro:->a b
+=== lex_ctrl_space_eol
+>> macro:->a\^^Mb
+=== lex_backslash_eol
+>> macro:->a\^^Mb
+=== lex_caret_upper
+>> macro:->tA
+=== catcode_range
+>> macro:->13,0,1,5,10,14,15,9,
+=== lccode_tables
+>> macro:->97,65,999,3000,29025,164608,32768
+=== string_special
+>> macro:->\ ,\\,\%,\csname\endcsname,\a\b
+=== par_token
+>> macro:->a \par b
+>> macro:->a PARb
+=== catcode_brackets
+>> macro:->x{y]

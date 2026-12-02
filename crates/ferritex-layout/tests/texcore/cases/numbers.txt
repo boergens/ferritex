@@ -1,0 +1,70 @@
+=== num_basic
+\edef\r{\number 007,\number-0,\number"FF,\number'17,\number`a,\number`\%,\number--5,\number -+- 3}\S\r
+=== num_reg_follow
+\count1=5 \edef\r{\number\count1 7}\S\r
+=== num_coerce
+\dimen0=1pt \count1=\dimen0 \edef\r{\the\count1}\S\r \skip0=2pt plus 1fil \count1=\skip0 \edef\r{\the\count1}\S\r
+=== num_number_dimen
+\dimen0=1pt \edef\r{\number\dimen0}\S\r
+=== num_number_dimexpr
+\edef\r{\number\dimexpr 1pt\relax}\S\r
+=== num_chardef
+\chardef\a=65 \count1=\a \edef\r{\the\count1,\number\a,\the\a}\S\r
+=== num_big
+\count1=2147483647 \edef\r{\the\count1}\S\r
+=== num_optspace
+\count1=12 \edef\r{\the\count1}\S\r \def\b{ 3}\count1=12\b \edef\r{\the\count1}\S\r
+=== the_dimen
+\dimen0=1.5pt \edef\r{\the\dimen0}\S\r \dimen0=10pt \edef\r{\the\dimen0}\S\r \dimen0=0.1pt \edef\r{\the\dimen0}\S\r \dimen0=-3.25pt \edef\r{\the\dimen0}\S\r
+=== the_skip
+\skip0=1pt plus 2fil minus 3pt \edef\r{\the\skip0}\S\r \edef\r{\the\parskip}\S\r \edef\r{\the\thinmuskip,\the\medmuskip}\S\r
+=== the_params
+\edef\r{\the\hsize,\the\parindent,\the\baselineskip,\the\tolerance,\the\catcode`\@,\the\maxdepth}\S\r
+=== the_dimexpr
+\edef\r{\the\dimexpr 1pt+2pt\relax}\S\r
+=== the_numexpr
+\edef\r{\the\numexpr 7/2\relax,\the\numexpr -7/2\relax,\the\numexpr 1+2*3\relax,\the\numexpr (1+2)*3\relax}\S\r
+=== the_numexpr_scale
+\edef\r{\the\numexpr 100000*100000/100000\relax,\the\numexpr 7*(3+4)/2\relax,\the\numexpr 1+\numexpr 2*3\relax\relax}\S\r
+=== the_box_dims
+\setbox0\hbox{}\edef\r{\the\wd0,\the\ht0,\the\dp0}\S\r
+=== the_fontdimen
+\edef\r{\the\fontdimen2\font,\the\fontdimen6\tenrm}\S\r
+=== the_misc
+\edef\r{\the\inputlineno,\the\lastskip,\the\lastpenalty,\the\escapechar,\the\endlinechar}\S\r
+=== the_toks
+\toks0{a\b#}\edef\r{\the\toks0}\S\r \toks2=\toks0 \edef\r{\the\toks2}\S\r
+=== the_count_reg
+\count37=5 \edef\r{\the\count37 ,\the\count 37}\S\r
+=== the_skip_reg
+\skip5=1pt plus 2pt \edef\r{\the\skip5}\S\r \dimen7=2pt \edef\r{\the\dimen7}\S\r \muskip3=3mu plus 1mu \edef\r{\the\muskip3}\S\r
+=== num_basic_v2
+\edef\r{\number 007,\number-0,\number"FF,\number'17,\number`a,\number`\%,\number--5,\number -+- 3,}\S\r
+=== num_coerce_v2
+\dimen0=1pt \count1=\dimen0 \edef\r{\the\count1,}\S\r \skip0=2pt plus 1fil \count1=\skip0 \edef\r{\the\count1,}\S\r
+=== num_big_v2
+\count1=2147483647 \edef\r{\the\count1,}\S\r \count1=99999999999 \edef\r{\the\count1,}\S\r
+=== num_optspace_v2
+\count1=12 \edef\r{\the\count1,}\S\r \def\b{ 3}\count1=12\b \edef\r{\the\count1,}\S\r
+=== num_backtick_expand
+\def\b{ x}\edef\r{\number`a\b,}\S\r
+=== the_dimen_v2
+\dimen0=1.5pt \edef\r{\the\dimen0,}\S\r \dimen0=10pt \edef\r{\the\dimen0,}\S\r \dimen0=0.1pt \edef\r{\the\dimen0,}\S\r \dimen0=-3.25pt \edef\r{\the\dimen0,}\S\r
+=== the_toks_v2
+\toks0{a\b#}\edef\r{\the\toks0,}\S\r \toks2=\toks0 \edef\r{\the\toks2,}\S\r
+=== the_count_reg_v2
+\count37=5 \edef\r{\the\count37 ,\the\count 37 ,}\S\r
+=== count_from_dimen_prim
+\dimen0=1pt \count1=\dimen0 \edef\r{\the\count1,}\S\r
+=== ifnum_dimen_prim
+\dimen0=1pt \edef\r{\ifnum\dimen0>5 T\else F\fi}\S\r
+=== toks_copy
+\toks0{abc}\toks2=\toks0 \edef\r{\the\toks2,}\S\r \toksdef\tt=4 \tt=\toks0 \edef\r{\the\tt,}\S\r \everypar{x}\toks6=\everypar \edef\r{\the\toks6,}\S\r \everypar{}
+=== toks_expandafter
+\def\b{B}\toks0=\expandafter{\b\b}\edef\r{\the\toks0,}\S\r \toks0\expandafter{\the\toks0 C}\edef\r{\the\toks0,}\S\r
+=== count_big_regs
+\count300=7 \count4103=5 \edef\r{\the\count300,\the\tolerance,}\S\r
+=== count_alias_high
+\count5000=7 \count6000=9 \edef\r{\the\count5000,}\S\r
+=== number_spaces
+\edef\r{\number 1 2,\number 1  2,\number 1\relax 2,\number\numexpr 1\relax\space 2,}\S\r
