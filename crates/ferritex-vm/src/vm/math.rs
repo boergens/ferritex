@@ -295,6 +295,11 @@ fn log_like(name: &str) -> Option<(bool, &'static str)> {
 /// (fontmath.ltx, amsmath.sty), scanned in their place.
 fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
     Some(match name {
+        // latex.ltx: the math branches of `\S`, `\P`, `\dag`, `\ddag`.
+        "S" => "\\mathsection",
+        "P" => "\\mathparagraph",
+        "dag" => "{\\dagger}",
+        "ddag" => "{\\ddagger}",
         "neq" | "ne" => "\\not=",
         "mapsto" => "\\mapstochar\\rightarrow",
         "longmapsto" => "\\mapstochar\\longrightarrow",
