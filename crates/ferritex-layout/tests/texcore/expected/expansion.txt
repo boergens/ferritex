@@ -75,3 +75,24 @@
 >> macro:->\a\b
 === ifcsname_missing_endcsname
 >> macro:->\relax T
+=== runoff_write
+>> 7
+>> macro:->Q
+=== runoff_expanded
+>> macro:->7
+>> macro:->Q
+=== edef_undefined_dropped
+>> macro:->ab
+=== edef_the_toks_param
+>> macro:#1->[#1|##1]
+=== meaning_noexpand
+>> macro:->\relax|\hbox
+=== noexpand_lost_on_backup
+>> macro:->1
+=== unexpanded_in_csname
+>> macro:->\ab
+=== detokenize_edef
+>> macro:->\b ##B
+=== expanded_protected
+>> macro:->\p B
+=== message_bgroup_brace

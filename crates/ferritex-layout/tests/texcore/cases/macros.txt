@@ -46,3 +46,11 @@
 \escapechar=`! \long\def\a{x}\edef\r{\meaning\a\meaning\tolerance}\escapechar=`\\ \S\r
 === mac_meaning_font_scaled
 \font\c=cmr10 scaled 1200 \S\c \font\d=cmr10 at 10.5pt \S\d
+=== def_hash_brace
+\def\a#1#{[#1]}\S\a \edef\r{\a x{y}}\S\r
+=== def_param_errors
+\def\a#2{x}\S\a \def\b#1{#2}\S\b
+=== def_missing_brace
+{\gdef\a}\S\a
+=== tail_recursion_depth
+\count1=0 \def\l{\advance\count1 by1 \ifnum\count1<100000 \expandafter\l\fi}\l \edef\r{\the\count1}\S\r

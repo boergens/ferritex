@@ -1171,6 +1171,61 @@ impl PrimId {
     }
 }
 
+/// Expansions allowed before an unexpandable token must turn up (an endless-loop guard;
+/// TeX has none). Long `\expandafter` chains legitimately take tens of thousands.
+const MAX_EXPANSIONS_PER_TOKEN: usize = 1 << 24;
+
+/// `if_limit` codes of tex.web §489: which of `\fi`, `\else`, `\or` is legal at the moment.
+const IF_CODE: u8 = 1; // the condition is still being evaluated
+const FI_CODE: u8 = 2;
+const ELSE_CODE: u8 = 3;
+const OR_CODE: u8 = 4;
+
+/// One open conditional (a node of TeX's `cond_ptr` stack, §489).
+#[derive(Clone, Copy, Debug)]
+struct CondFrame {
+    /// Largest `\fi`/`\else`/`\or` code that is syntactically legal (`if_limit`).
+    limit: u8,
+    /// The kind of conditional (`cur_if`) and whether `\unless` preceded it.
+    cur_if: PrimId,
+    unless: bool,
+    /// Line where it began (`if_line`), for "Incomplete \if" messages.
+    line: u32,
+}
+
+/// The parameter text of a macro being defined (tex.web §474).
+struct MacroTemplate {
+    prefix_tokens: Vec<Token>,
+    param_delimiters: Vec<Vec<Token>>,
+    param_count: u8,
+    /// The `{` of a parameter text ending in `#{` (TeX's `hash_brace`).
+    hash_brace: Option<Token>,
+}
+
+impl MacroTemplate {
+    /// Appends a delimiter token: before `#1` it is part of the required prefix.
+    fn push_delimiter(&mut self, tok: Token) {
+        match self.param_delimiters.last_mut() {
+            Some(d) => d.push(tok),
+            None => self.prefix_tokens.push(tok),
+        }
+    }
+}
+
+/// How the expansion loop of `scan_toks` (tex.web §477) treats a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpClass {
+    /// Not expandable (characters, unexpandable primitives, registers, `\let` characters).
+    Unexpandable,
+    /// A `\protected` macro: kept unexpanded inside `\edef` and friends (e-TeX).
+    Protected,
+    /// `\the`, `\unexpanded`, `\detokenize`: their result is not expanded further (§478).
+    The(PrimId),
+    /// An undefined control sequence (TeX's `undefined_cs` is expandable: it is an error).
+    Undefined,
+    Expandable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -1543,9 +1598,17 @@ pub struct TexVm<'a> {
     pub vfs: &'a dyn VirtualFileSystem,
     input_stack: Vec<InputFrame>,
     par_cs: CsId,
-    or_cs: CsId,
-    else_cs: CsId,
-    fi_cs: CsId,
+    /// TeX's `frozen_relax` (tex.web §222): what `insert_relax` puts in front of an early
+    /// `\fi`/`\else`/`\or`; means and prints as `\relax` whatever `\relax` is.
+    frozen_relax_cs: CsId,
+    /// Sentinel after a token list being expanded by `expand_token_vec` (TeX's `end_write`,
+    /// §1371): expansion can never run past it into the surrounding input.
+    end_write_cs: CsId,
+    /// TeX's condition stack (tex.web §489): one entry per open conditional, innermost last.
+    cond_stack: Vec<CondFrame>,
+    /// Set by `next_raw_token` when the token it returned followed a `\noexpand` marker and
+    /// is expandable: it then means `\relax` once (get_next's dont_expand case, §358).
+    dont_expand: bool,
     cr_cs: CsId,
     crcr_cs: CsId,
     noexpand_marker_cs: CsId,
@@ -1606,9 +1669,8 @@ impl<'a> TexVm<'a> {
         vfs: &'a dyn VirtualFileSystem,
     ) -> Self {
         let par_cs = interner.intern("par");
-        let or_cs = interner.intern("or");
-        let else_cs = interner.intern("else");
-        let fi_cs = interner.intern("fi");
+        let frozen_relax_cs = interner.intern("\x01frozen_relax");
+        let end_write_cs = interner.intern("\x01endwrite");
         let cr_cs = interner.intern("cr");
         let crcr_cs = interner.intern("crcr");
         let noexpand_marker_cs = interner.intern("\x01noexpand_marker");
@@ -1622,9 +1684,10 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             par_cs,
-            or_cs,
-            else_cs,
-            fi_cs,
+            frozen_relax_cs,
+            end_write_cs,
+            cond_stack: Vec::new(),
+            dont_expand: false,
             cr_cs,
             crcr_cs,
             noexpand_marker_cs,
@@ -1676,6 +1739,7 @@ impl<'a> TexVm<'a> {
             CsBinding::Primitive(PrimId::NoexpandMarker as u16),
             true,
         );
+        vm.bind_internal_control_sequences();
         if matches!(vm.eqtb.cs(par_cs), CsBinding::Undefined) {
             vm.register_all_primitives(false);
         }
@@ -1704,9 +1768,10 @@ impl<'a> TexVm<'a> {
             vfs: &dummy_vfs,
             input_stack: Vec::new(),
             par_cs: CsId(0),
-            or_cs: CsId(0),
-            else_cs: CsId(0),
-            fi_cs: CsId(0),
+            frozen_relax_cs: CsId(0),
+            end_write_cs: CsId(0),
+            cond_stack: Vec::new(),
+            dont_expand: false,
             cr_cs: CsId(0),
             crcr_cs: CsId(0),
             noexpand_marker_cs: CsId(0),
@@ -1784,9 +1849,8 @@ impl<'a> TexVm<'a> {
         }
 
         let par_cs = interner.intern("par");
-        let or_cs = interner.intern("or");
-        let else_cs = interner.intern("else");
-        let fi_cs = interner.intern("fi");
+        let frozen_relax_cs = interner.intern("\x01frozen_relax");
+        let end_write_cs = interner.intern("\x01endwrite");
         let cr_cs = interner.intern("cr");
         let crcr_cs = interner.intern("crcr");
         let noexpand_marker_cs = interner.intern("\x01noexpand_marker");
@@ -1800,9 +1864,10 @@ impl<'a> TexVm<'a> {
             vfs,
             input_stack: Vec::with_capacity(8),
             par_cs,
-            or_cs,
-            else_cs,
-            fi_cs,
+            frozen_relax_cs,
+            end_write_cs,
+            cond_stack: Vec::new(),
+            dont_expand: false,
             cr_cs,
             crcr_cs,
             noexpand_marker_cs,
@@ -1854,6 +1919,7 @@ impl<'a> TexVm<'a> {
             CsBinding::Primitive(PrimId::NoexpandMarker as u16),
             true,
         );
+        vm.bind_internal_control_sequences();
         vm.register_all_primitives(true);
         vm
     }
@@ -2030,7 +2096,17 @@ impl<'a> TexVm<'a> {
 
     #[inline]
     pub fn top_level_main_cursor(&self) -> Option<(u32, u32, ScannerState)> {
-        if self.input_stack.len() == 1 {
+        // Token lists that have been read to the end do not count (they are dropped lazily).
+        let live = self.input_stack.len()
+            - self
+                .input_stack
+                .iter()
+                .rev()
+                .take_while(|f| {
+                    matches!(f, InputFrame::Tokens { tokens, cursor } if *cursor >= tokens.len())
+                })
+                .count();
+        if live == 1 {
             if let InputFrame::Source {
                 file_id: FileId::MAIN,
                 pos,
@@ -2099,6 +2175,16 @@ impl<'a> TexVm<'a> {
             }
             let top = self.input_stack.last_mut()?;
             if let Some(tok) = top.next_raw_token(&self.eqtb, self.interner, self.par_cs) {
+                if tok.kind == TokenKind::ControlSeq(self.noexpand_marker_cs) {
+                    // tex.web §358: the token after a dont_expand marker is delivered as is,
+                    // and if it is expandable it means \relax (no_expand_flag) this once.
+                    if let Some(t) = top.next_raw_token(&self.eqtb, self.interner, self.par_cs) {
+                        self.dont_expand = self.token_is_expandable(t);
+                        return Some(t);
+                    }
+                    continue;
+                }
+                self.dont_expand = false;
                 return Some(tok);
             }
             let popped = self.input_stack.pop();
@@ -2115,8 +2201,160 @@ impl<'a> TexVm<'a> {
 
     fn push_tokens(&mut self, tokens: Vec<Token>) {
         if !tokens.is_empty() {
+            // tex.web §325/§390: drop finished token lists first ("conserve stack space"), so
+            // tail-recursive macros run in constant input-stack depth.
+            while matches!(
+                self.input_stack.last(),
+                Some(InputFrame::Tokens { tokens: t, cursor }) if *cursor >= t.len()
+            ) {
+                self.input_stack.pop();
+            }
             self.input_stack.push(InputFrame::Tokens { tokens, cursor: 0 });
         }
+    }
+
+    /// Binds the engine's internal control sequences (they are not in TeX's hash).
+    fn bind_internal_control_sequences(&mut self) {
+        let relax = CsBinding::Primitive(PrimId::Relax as u16);
+        self.eqtb.set_cs(self.frozen_relax_cs, relax, true);
+        self.eqtb.set_cs(self.end_write_cs, relax, true);
+    }
+
+    /// The name TeX prints for a control sequence (`frozen_relax` prints as `relax`).
+    fn cs_print_name(&self, id: CsId) -> &str {
+        if id == self.frozen_relax_cs {
+            "relax"
+        } else {
+            self.interner.resolve(id)
+        }
+    }
+
+    /// Whether TeX would expand this token (its command code exceeds max_command, §209):
+    /// macros, expandable primitives and undefined control sequences.
+    fn token_is_expandable(&mut self, tok: Token) -> bool {
+        !matches!(self.exp_class(tok), ExpClass::Unexpandable)
+    }
+
+    /// Classifies a token for the expansion loops (see [`ExpClass`]).
+    fn exp_class(&mut self, tok: Token) -> ExpClass {
+        let id = match tok.kind {
+            TokenKind::ControlSeq(id) => id,
+            TokenKind::Char {
+                ch,
+                cat: CatCode::Active,
+            } => {
+                let aid = self.interner.intern_active(ch);
+                // Ferritex keeps undefined active characters as characters.
+                if matches!(self.eqtb.cs(aid), CsBinding::Undefined) {
+                    return ExpClass::Unexpandable;
+                }
+                aid
+            }
+            _ => return ExpClass::Unexpandable,
+        };
+        match self.eqtb.cs(id) {
+            CsBinding::Undefined => ExpClass::Undefined,
+            CsBinding::Macro(mid) => {
+                if self.macros.get(mid).protected {
+                    ExpClass::Protected
+                } else {
+                    ExpClass::Expandable
+                }
+            }
+            CsBinding::Primitive(p) => match PrimId::from_u16(p) {
+                Some(prim @ (PrimId::The | PrimId::Unexpanded | PrimId::Detokenize)) => {
+                    ExpClass::The(prim)
+                }
+                Some(prim) if Self::prim_is_expandable(prim) => ExpClass::Expandable,
+                // LaTeX layer: `\ref` expands to its text inside expanded token lists.
+                Some(PrimId::Ref | PrimId::EqRef)
+                    if self.suppress_protected || !self.hyperref_cfg.enabled =>
+                {
+                    ExpClass::Expandable
+                }
+                _ => ExpClass::Unexpandable,
+            },
+            _ => ExpClass::Unexpandable,
+        }
+    }
+
+    /// Primitives handled by `expand_token_once` (TeX's command codes above max_command).
+    fn prim_is_expandable(prim: PrimId) -> bool {
+        matches!(
+            prim,
+            PrimId::Expandafter
+                | PrimId::Noexpand
+                | PrimId::Csname
+                | PrimId::StringPrim
+                | PrimId::Meaning
+                | PrimId::RomanNumeral
+                | PrimId::Jobname
+                | PrimId::EtexRevision
+                | PrimId::PdftexRevision
+                | PrimId::PdftexBanner
+                | PrimId::PdfCreationDate
+                | PrimId::Today
+                | PrimId::FontName
+                | PrimId::The
+                | PrimId::Number
+                | PrimId::Expanded
+                | PrimId::Unexpanded
+                | PrimId::Detokenize
+                | PrimId::ScanTokens
+                | PrimId::EndInput
+                | PrimId::PdfStrcmp
+                | PrimId::PdfMdfiveSum
+                | PrimId::PdfFileSize
+                | PrimId::PdfFileModDate
+                | PrimId::PdfFileDump
+                | PrimId::PdfEscapeString
+                | PrimId::PdfEscapeName
+                | PrimId::PdfEscapeHex
+                | PrimId::PdfUnescapeHex
+                | PrimId::TopMark
+                | PrimId::FirstMark
+                | PrimId::BotMark
+                | PrimId::TopMarks
+                | PrimId::FirstMarks
+                | PrimId::BotMarks
+                | PrimId::PdfColorstackInit
+                | PrimId::Unless
+                | PrimId::Or
+                | PrimId::Else
+                | PrimId::Fi
+                | PrimId::Input
+        ) || Self::is_if_test(prim)
+    }
+
+    /// TeX's `if_test` command: the conditionals proper (`\unless` is not one).
+    fn is_if_test(prim: PrimId) -> bool {
+        matches!(
+            prim,
+            PrimId::If
+                | PrimId::IfCat
+                | PrimId::IfNum
+                | PrimId::IfDim
+                | PrimId::IfOdd
+                | PrimId::IfVmode
+                | PrimId::IfHmode
+                | PrimId::IfMmode
+                | PrimId::IfInner
+                | PrimId::IfVoid
+                | PrimId::IfHbox
+                | PrimId::IfVbox
+                | PrimId::IfX
+                | PrimId::IfEof
+                | PrimId::IfTrue
+                | PrimId::IfFalse
+                | PrimId::IfCase
+                | PrimId::IfDefined
+                | PrimId::IfCsname
+                | PrimId::IfFontChar
+                | PrimId::IfInCsname
+                | PrimId::IfPdfAbsNum
+                | PrimId::IfPdfAbsDim
+                | PrimId::IfPdfPrimitive
+        )
     }
 
     /// Resolve a definable token (`\cs` or active char `~`) into its `CsId`.
@@ -2218,16 +2456,21 @@ impl<'a> TexVm<'a> {
                     Ok(vec![Token::new(TokenKind::ControlSeq(built_id), tok.span)])
                 }
                 Some(PrimId::StringPrim) => {
-                    let Some(target) = self.read_raw_unwrapped_noexpand() else {
+                    let Some(target) = self.next_raw_token() else {
                         return Ok(Vec::new());
                     };
                     Ok(self.stringify_token(target, tok.span))
                 }
                 Some(PrimId::Meaning) => {
-                    let Some(target) = self.read_raw_unwrapped_noexpand() else {
+                    let Some(target) = self.next_raw_token() else {
                         return Ok(Vec::new());
                     };
-                    let s = self.format_meaning(target);
+                    // A \noexpand'ed expandable token means \relax (tex.web §358, §296).
+                    let s = if self.dont_expand {
+                        format!("{}relax", self.escape_prefix_str())
+                    } else {
+                        self.format_meaning(target)
+                    };
                     Ok(Self::str_to_other_tokens(&s, tok.span))
                 }
                 Some(PrimId::RomanNumeral) => {
@@ -2266,29 +2509,15 @@ impl<'a> TexVm<'a> {
                     let n = self.read_integer();
                     Ok(Self::str_to_other_tokens(&n.to_string(), tok.span))
                 }
-                Some(PrimId::Expanded) => {
-                    let raw = self.read_general_box_group();
-                    Ok(self.expand_token_vec(raw))
-                }
-                Some(PrimId::Unexpanded) => {
-                    let raw = self.read_general_box_group();
-                    let mut out = Vec::with_capacity(raw.len() * 2);
-                    for r in raw {
-                        out.push(Token::new(
-                            TokenKind::ControlSeq(self.noexpand_marker_cs),
-                            tok.span,
-                        ));
-                        out.push(r);
-                    }
-                    Ok(out)
-                }
-                Some(PrimId::Detokenize) => {
-                    let raw = self.read_general_box_group();
-                    let txt = self.tokens_to_serialized_tex(&raw);
-                    Ok(Self::str_to_other_tokens(&txt, tok.span))
+                // pdfTeX: \expanded is scan_toks(false, true); the result is inserted.
+                Some(PrimId::Expanded) => Ok(self.scan_toks_expanded()),
+                // e-TeX: outside \edef and friends, \unexpanded and \detokenize just insert
+                // their token list (ins_the_toks, tex.web §478); it is read again normally.
+                Some(prim @ (PrimId::Unexpanded | PrimId::Detokenize)) => {
+                    Ok(self.the_like_toks(prim, tok.span))
                 }
                 Some(PrimId::ScanTokens) => {
-                    let raw = self.read_general_box_group();
+                    let raw = self.scan_general_text();
                     let txt = self.tokens_to_serialized_tex(&raw);
                     self.input_stack.push(InputFrame::from_scantokens(
                         Arc::from(txt.as_bytes()),
@@ -2458,69 +2687,41 @@ impl<'a> TexVm<'a> {
                     Ok(Self::str_to_tokens(&formatted, tok.span))
                 }
                 Some(PrimId::Unless) => {
+                    // e-TeX §1765: negate the boolean conditional that follows.
                     let Some(next_tok) = self.next_raw_token() else {
                         return Ok(Vec::new());
                     };
-                    if let TokenKind::ControlSeq(cid) = next_tok.kind {
-                        if let CsBinding::Primitive(cp) = self.eqtb.cs(cid) {
-                            if let Some(cond) = PrimId::from_u16(cp) {
-                                if self.is_conditional_prim(cond) && cond != PrimId::IfCase {
-                                    self.if_level += 1;
-                                    let truth = !self.evaluate_conditional(cond);
-                                    if !truth {
-                                        self.skip_to_else_or_fi();
-                                    }
-                                    return Ok(Vec::new());
-                                }
-                            }
+                    match self.token_prim(next_tok) {
+                        Some(cond) if Self::is_if_test(cond) && cond != PrimId::IfCase => {
+                            self.conditional(cond, true, next_tok.span);
+                        }
+                        _ => {
+                            let esc = self.escape_prefix_str();
+                            let what = self.format_meaning(next_tok);
+                            self.report(
+                                Severity::Error,
+                                next_tok.span,
+                                format!("You can't use `{esc}unless' before `{what}'"),
+                            );
+                            self.push_tokens(vec![next_tok]);
                         }
                     }
                     Ok(Vec::new())
                 }
-                Some(
-                    cond @ (PrimId::If
-                    | PrimId::IfCat
-                    | PrimId::IfNum
-                    | PrimId::IfDim
-                    | PrimId::IfOdd
-                    | PrimId::IfVmode
-                    | PrimId::IfHmode
-                    | PrimId::IfMmode
-                    | PrimId::IfInner
-                    | PrimId::IfVoid
-                    | PrimId::IfHbox
-                    | PrimId::IfVbox
-                    | PrimId::IfX
-                    | PrimId::IfEof
-                    | PrimId::IfTrue
-                    | PrimId::IfFalse
-                    | PrimId::IfCase
-                    | PrimId::IfDefined
-                    | PrimId::IfCsname
-                    | PrimId::IfFontChar
-                    | PrimId::IfInCsname
-                    | PrimId::IfPdfAbsNum
-                    | PrimId::IfPdfAbsDim
-                    | PrimId::IfPdfPrimitive),
-                ) => {
-                    self.if_level += 1;
-                    if cond == PrimId::IfCase {
-                        let case_val = self.read_integer();
-                        self.advance_ifcase_to_branch(case_val);
-                    } else {
-                        let truth = self.evaluate_conditional(cond);
-                        if !truth {
-                            self.skip_to_else_or_fi();
-                        }
-                    }
-                    Ok(Vec::new())
-                }
-                Some(PrimId::Or | PrimId::Else) => {
-                    self.skip_to_fi_only();
+                Some(cond) if Self::is_if_test(cond) => {
+                    self.conditional(cond, false, tok.span);
                     Ok(Vec::new())
                 }
                 Some(PrimId::Fi) => {
-                    self.if_level = (self.if_level - 1).max(0);
+                    self.fi_or_else(FI_CODE, tok);
+                    Ok(Vec::new())
+                }
+                Some(PrimId::Else) => {
+                    self.fi_or_else(ELSE_CODE, tok);
+                    Ok(Vec::new())
+                }
+                Some(PrimId::Or) => {
+                    self.fi_or_else(OR_CODE, tok);
                     Ok(Vec::new())
                 }
                 Some(PrimId::Input) => {
@@ -2548,13 +2749,18 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    /// Pull next fully expanded non-expandable token.
+    /// Pull next fully expanded non-expandable token (TeX's get_x_token, §380). After a
+    /// `\noexpand`ed expandable token `self.dont_expand` is set: it then means `\relax`.
     fn next_expanded_token(&mut self) -> Option<Token> {
         let mut budget = 0usize;
         loop {
             let tok = self.next_raw_token()?;
+            if self.dont_expand {
+                return Some(tok);
+            }
             budget += 1;
-            if budget > 32_768 {
+            // TeX itself would loop forever on `\def\a{\a}\a`; give up instead.
+            if budget > MAX_EXPANSIONS_PER_TOKEN {
                 self.report(
                     Severity::Error,
                     tok.span,
@@ -2694,9 +2900,21 @@ impl<'a> TexVm<'a> {
             if let Some(active_ch) = self.interner.resolve_active_char(id) {
                 return Some(active_ch.to_string());
             }
-            return Some(format!("{}{}", self.escape_prefix_str(), self.interner.resolve(id)));
+            return Some(self.sprint_cs(id));
         }
         None
+    }
+
+    /// tex.web §263 sprint_cs: a control sequence's name with the escape character; the
+    /// empty name (null_cs) prints as `\csname\endcsname`.
+    fn sprint_cs(&self, id: CsId) -> String {
+        let esc = self.escape_prefix_str();
+        let name = self.cs_print_name(id);
+        if name.is_empty() {
+            format!("{esc}csname{esc}endcsname")
+        } else {
+            format!("{esc}{name}")
+        }
     }
 
     fn stringify_token(&self, tok: Token, span: SourceSpan) -> Vec<Token> {
@@ -2705,13 +2923,7 @@ impl<'a> TexVm<'a> {
                 if let Some(active_ch) = self.interner.resolve_active_char(id) {
                     return Self::str_to_other_tokens(&active_ch.to_string(), span);
                 }
-                let mut s = String::new();
-                let esc = self.eqtb.count(CountReg::ESCAPE_CHAR);
-                if (0..=255).contains(&esc) {
-                    s.push((esc as u8) as char);
-                }
-                s.push_str(self.interner.resolve(id));
-                Self::str_to_other_tokens(&s, span)
+                Self::str_to_other_tokens(&self.sprint_cs(id), span)
             }
             TokenKind::Char { ch, .. } => Self::str_to_other_tokens(&ch.to_string(), span),
             TokenKind::ParamSlot(n) => Self::str_to_other_tokens(&format!("#{n}"), span),
@@ -2860,12 +3072,19 @@ impl<'a> TexVm<'a> {
                     continue;
                 }
                 TokenKind::ControlSeq(id) => {
+                    // tex.web §262 print_cs.
                     if let Some(ac) = self.interner.resolve_active_char(id) {
                         out.push(ac);
                     } else {
-                        let name = self.interner.resolve(id);
+                        let name = self.cs_print_name(id);
                         out.push_str(&esc);
-                        out.push_str(name);
+                        if name.is_empty() {
+                            out.push_str("csname");
+                            out.push_str(&esc);
+                            out.push_str("endcsname");
+                        } else {
+                            out.push_str(name);
+                        }
                         let is_control_word = name.is_empty()
                             || name.chars().count() > 1
                             || name
@@ -2894,9 +3113,10 @@ impl<'a> TexVm<'a> {
         out
     }
 
+    /// scan_toks(false, true) followed by token_show (`\message`, `\special`, pdfTeX's
+    /// string primitives): the closing brace is found during expansion.
     fn read_expanded_general_string(&mut self) -> String {
-        let raw = self.read_general_box_group();
-        let exp = self.expand_token_vec(raw);
+        let exp = self.scan_toks_expanded();
         self.tokens_to_serialized_tex(&exp)
     }
 
@@ -3146,6 +3366,8 @@ impl<'a> TexVm<'a> {
     }
 
     /// Reads `{ ... }` or `\bgroup ... \egroup` (where `\bgroup` was `\let` to `{`).
+    /// After an explicit `{` only explicit braces count, as in TeX's token lists (§473);
+    /// a group opened by `\bgroup` is closed by the matching `\egroup` (box bodies).
     fn read_general_box_group(&mut self) -> Vec<Token> {
         while let Some(tok) = self.next_expanded_token() {
             match tok.kind {
@@ -3153,6 +3375,10 @@ impl<'a> TexVm<'a> {
                     cat: CatCode::Space,
                     ..
                 } => continue,
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => return self.read_balanced_group_already_opened(),
                 _ if self.is_begin_group_token(&tok) => {
                     return self.read_balanced_group_already_opened_general();
                 }
@@ -3273,31 +3499,39 @@ impl<'a> TexVm<'a> {
         None
     }
 
-    fn expand_token_vec(&mut self, raw_tokens: Vec<Token>) -> Vec<Token> {
-        let prev_sup = self.suppress_protected;
-        self.suppress_protected = true;
-        let saved_stack_len = self.input_stack.len();
+    /// Expands a token list the way TeX expands the text of a `\write` (tex.web §1371
+    /// write_out): `{`-less list + `}` + end_write sentinel is inserted and read with
+    /// scan_toks(false, true), so look-ahead (a number after `\the\count1`) stops at the
+    /// list's end instead of reading on into the surrounding input. Tokens left before the
+    /// sentinel (an extra `}` in the list) are dropped with "Unbalanced write command".
+    fn expand_token_vec(&mut self, mut raw_tokens: Vec<Token>) -> Vec<Token> {
+        let span = raw_tokens.last().map_or_else(SourceSpan::default, |t| t.span);
+        raw_tokens.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        raw_tokens.push(Token::new(TokenKind::ControlSeq(self.end_write_cs), span));
         self.push_tokens(raw_tokens);
-        let mut expanded = Vec::new();
-        let mut safety = 0usize;
-        while self.input_stack.len() > saved_stack_len && safety < 4_096 {
-            safety += 1;
-            let Some(top) = self.input_stack.last_mut() else {
+        let expanded = self.scan_toks_body(false, true, 0, self.par_cs);
+        let mut unbalanced = false;
+        while let Some(tok) = self.next_raw_token() {
+            if tok.kind == TokenKind::ControlSeq(self.end_write_cs) {
                 break;
-            };
-            let Some(tok) = top.next_raw_token(&self.eqtb, self.interner, self.par_cs) else {
-                self.input_stack.pop();
-                continue;
-            };
-            match self.expand_token_once(tok) {
-                Ok(repl) => self.push_tokens(repl),
-                Err(unexp) => expanded.push(unexp),
             }
+            unbalanced = true;
         }
-        while self.input_stack.len() > saved_stack_len {
+        if matches!(
+            self.input_stack.last(),
+            Some(InputFrame::Tokens { tokens, cursor }) if *cursor >= tokens.len()
+        ) {
             self.input_stack.pop();
         }
-        self.suppress_protected = prev_sup;
+        if unbalanced {
+            self.report(Severity::Error, span, "Unbalanced write command");
+        }
         expanded
     }
 
@@ -3706,9 +3940,13 @@ impl<'a> TexVm<'a> {
                 }
             }
             PrimId::IfDefined => {
+                // e-TeX §1766: get_next; a \noexpand'ed token means \relax, so is defined.
                 let Some(tok) = self.next_raw_token() else {
                     return false;
                 };
+                if self.dont_expand {
+                    return true;
+                }
                 match tok.kind {
                     TokenKind::ControlSeq(id) => !matches!(self.eqtb.cs(id), CsBinding::Undefined),
                     TokenKind::Char {
@@ -3731,24 +3969,19 @@ impl<'a> TexVm<'a> {
                     .map_or(false, |id| !matches!(self.eqtb.cs(id), CsBinding::Undefined))
             }
             PrimId::If | PrimId::IfCat => {
-                let Some(t1) = self.next_expanded_token() else {
-                    return false;
-                };
-                let Some(t2) = self.next_expanded_token() else {
-                    return false;
-                };
-                let (c1, cat1) = self.token_char_and_cat(t1);
-                let (c2, cat2) = self.token_char_and_cat(t2);
+                // tex.web §506: compare (character code, command code) pairs.
+                let (m1, n1) = self.if_char_operand();
+                let (m2, n2) = self.if_char_operand();
                 if cond == PrimId::If {
-                    c1 == c2
+                    n1 == n2
                 } else {
-                    cat1 == cat2
+                    m1 == m2
                 }
             }
             PrimId::IfOdd => (self.read_integer() & 1) != 0,
             PrimId::IfNum | PrimId::IfPdfAbsNum => {
                 let mut lhs = self.read_integer();
-                let rel = self.read_relation_op();
+                let rel = self.read_relation_op(cond);
                 let mut rhs = self.read_integer();
                 if cond == PrimId::IfPdfAbsNum {
                     lhs = lhs.saturating_abs();
@@ -3762,7 +3995,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::IfDim | PrimId::IfPdfAbsDim => {
                 let mut lhs = self.read_stream_dimen();
-                let rel = self.read_relation_op();
+                let rel = self.read_relation_op(cond);
                 let mut rhs = self.read_stream_dimen();
                 if cond == PrimId::IfPdfAbsDim {
                     lhs = Scaled::from_sp(lhs.sp().saturating_abs());
@@ -3775,10 +4008,13 @@ impl<'a> TexVm<'a> {
                 }
             }
             PrimId::IfX => {
-                let a = self.read_raw_for_ifx();
-                let b = self.read_raw_for_ifx();
+                // tex.web §507: two get_next calls, no expansion.
+                let a = self.next_raw_token();
+                let a_noexp = self.dont_expand;
+                let b = self.next_raw_token();
+                let b_noexp = self.dont_expand;
                 match (a, b) {
-                    (Some(ta), Some(tb)) => self.tokens_ifx_equal(ta, tb),
+                    (Some(ta), Some(tb)) => self.tokens_ifx_equal(ta, a_noexp, tb, b_noexp),
                     _ => false,
                 }
             }
@@ -3786,41 +4022,39 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    fn read_raw_unwrapped_noexpand(&mut self) -> Option<Token> {
-        let t = self.next_raw_token()?;
-        if let TokenKind::ControlSeq(id) = t.kind {
-            if id == self.noexpand_marker_cs {
-                return self.next_raw_token();
-            }
+    /// One operand of `\if`/`\ifcat` (tex.web §506, get_x_token_or_active_char): returns
+    /// (command code, character code); anything that is not a character is (relax, 256).
+    fn if_char_operand(&mut self) -> (u8, u32) {
+        const NOT_A_CHAR: (u8, u32) = (16, 256);
+        let Some(tok) = self.next_expanded_token() else {
+            return NOT_A_CHAR;
+        };
+        if self.dont_expand {
+            // `\noexpand` before an active character makes it count as that character.
+            return match tok.kind {
+                TokenKind::Char {
+                    ch,
+                    cat: CatCode::Active,
+                } => (CatCode::Active as u8, ch as u32),
+                _ => NOT_A_CHAR,
+            };
         }
-        Some(t)
-    }
-
-    /// Knuth TeX82 §507 `\ifx` token reader: `\noexpand\cs` acts as `notexpanded` (distinct from
-    /// both `\cs` and `\relax`, equal only to another `\noexpand\cs2`), while consuming `\cs`!
-    fn read_raw_for_ifx(&mut self) -> Option<Token> {
-        let t = self.next_raw_token()?;
-        if let TokenKind::ControlSeq(id) = t.kind {
-            if id == self.noexpand_marker_cs {
-                let _ = self.next_raw_token();
-                return Some(t);
-            }
-        }
-        Some(t)
-    }
-
-    fn token_char_and_cat(&self, tok: Token) -> (Option<char>, u8) {
         match tok.kind {
-            TokenKind::Char { ch, cat } => (Some(ch), cat as u8),
+            TokenKind::Char { ch, cat } => (cat as u8, ch as u32),
             TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
-                CsBinding::LetChar(ch, cat) => (Some(ch), cat as u8),
-                _ => (None, 16), // All control sequences have category 16 in `\ifcat`!
+                CsBinding::LetChar(ch, cat) => (cat as u8, ch as u32),
+                _ => NOT_A_CHAR,
             },
-            TokenKind::ParamSlot(_) => (None, CatCode::Param as u8),
+            TokenKind::ParamSlot(_) => NOT_A_CHAR,
         }
     }
 
-    fn tokens_ifx_equal(&mut self, ta: Token, tb: Token) -> bool {
+    /// `\ifx` (tex.web §507/§508): equal command codes and modifiers; macros compare by
+    /// their whole token lists. A `\noexpand`ed expandable token is (relax, no_expand_flag).
+    fn tokens_ifx_equal(&mut self, ta: Token, a_noexp: bool, tb: Token, b_noexp: bool) -> bool {
+        if a_noexp || b_noexp {
+            return a_noexp && b_noexp;
+        }
         let binding_of = |vm: &mut Self, t: Token| -> Option<CsBinding> {
             match t.kind {
                 TokenKind::ControlSeq(id) => Some(vm.eqtb.cs(id)),
@@ -3875,35 +4109,9 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    fn advance_ifcase_to_branch(&mut self, target_branch: i32) {
-        if target_branch == 0 {
-            return;
-        }
-        let mut cur_branch = 0i32;
-        let mut depth = 0usize;
-        while let Some(tok) = self.next_raw_token() {
-            if let TokenKind::ControlSeq(id) = tok.kind {
-                if self.is_nested_if_cs(id) {
-                    depth += 1;
-                } else if id == self.fi_cs || self.is_fi_cs(id) {
-                    if depth == 0 {
-                        self.if_level = (self.if_level - 1).max(0);
-                        return;
-                    }
-                    depth -= 1;
-                } else if depth == 0 && (id == self.or_cs || self.is_or_cs(id)) {
-                    cur_branch += 1;
-                    if cur_branch == target_branch {
-                        return;
-                    }
-                } else if depth == 0 && (id == self.else_cs || self.is_else_cs(id)) {
-                    return;
-                }
-            }
-        }
-    }
-
-    fn read_relation_op(&mut self) -> char {
+    /// The relation of `\ifnum`/`\ifdim` (tex.web §503): the next non-blank token after
+    /// expansion must be `<`, `=` or `>` (category 12); otherwise "Missing = inserted".
+    fn read_relation_op(&mut self, cond: PrimId) -> char {
         while let Some(tok) = self.next_expanded_token() {
             match tok.kind {
                 TokenKind::Char {
@@ -3912,9 +4120,16 @@ impl<'a> TexVm<'a> {
                 } => continue,
                 TokenKind::Char {
                     ch: c @ ('<' | '=' | '>'),
-                    ..
+                    cat: CatCode::Other,
                 } => return c,
                 _ => {
+                    let esc = self.escape_prefix_str();
+                    let name = Self::prim_id_name(cond);
+                    self.report(
+                        Severity::Error,
+                        tok.span,
+                        format!("Missing = inserted for {esc}{name}"),
+                    );
                     self.push_tokens(vec![tok]);
                     return '=';
                 }
@@ -3923,98 +4138,165 @@ impl<'a> TexVm<'a> {
         '='
     }
 
-    fn is_conditional_prim(&self, prim: PrimId) -> bool {
-        matches!(
-            prim,
-            PrimId::If
-                | PrimId::IfCat
-                | PrimId::IfNum
-                | PrimId::IfDim
-                | PrimId::IfOdd
-                | PrimId::IfVmode
-                | PrimId::IfHmode
-                | PrimId::IfMmode
-                | PrimId::IfInner
-                | PrimId::IfVoid
-                | PrimId::IfHbox
-                | PrimId::IfVbox
-                | PrimId::IfX
-                | PrimId::IfEof
-                | PrimId::IfTrue
-                | PrimId::IfFalse
-                | PrimId::IfCase
-                | PrimId::IfDefined
-                | PrimId::IfCsname
-                | PrimId::IfFontChar
-                | PrimId::IfInCsname
-                | PrimId::IfPdfAbsNum
-                | PrimId::IfPdfAbsDim
-                | PrimId::IfPdfPrimitive
-        )
+    /// The first registered name of a primitive (for error messages).
+    fn prim_id_name(prim: PrimId) -> &'static str {
+        CORE_PRIMS
+            .iter()
+            .chain(LATEX_PRIMS.iter())
+            .find(|&&(_, p)| p == prim)
+            .map_or("?", |&(n, _)| n)
     }
 
-    fn is_nested_if_cs(&self, id: CsId) -> bool {
-        if let CsBinding::Primitive(p) = self.eqtb.cs(id) {
-            PrimId::from_u16(p).map_or(false, |pr| self.is_conditional_prim(pr))
-        } else {
-            false
-        }
-    }
-
-    fn is_fi_cs(&self, id: CsId) -> bool {
-        matches!(
-            self.eqtb.cs(id),
-            CsBinding::Primitive(p) if PrimId::from_u16(p) == Some(PrimId::Fi)
-        )
-    }
-
-    fn is_else_cs(&self, id: CsId) -> bool {
-        matches!(
-            self.eqtb.cs(id),
-            CsBinding::Primitive(p) if PrimId::from_u16(p) == Some(PrimId::Else)
-        )
-    }
-
-    fn is_or_cs(&self, id: CsId) -> bool {
-        matches!(
-            self.eqtb.cs(id),
-            CsBinding::Primitive(p) if PrimId::from_u16(p) == Some(PrimId::Or)
-        )
-    }
-
-    fn skip_to_else_or_fi(&mut self) {
-        let mut depth = 0usize;
-        while let Some(tok) = self.next_raw_token() {
-            if let TokenKind::ControlSeq(id) = tok.kind {
-                if self.is_nested_if_cs(id) {
-                    depth += 1;
-                } else if id == self.fi_cs || self.is_fi_cs(id) {
-                    if depth == 0 {
-                        self.if_level = (self.if_level - 1).max(0);
-                        return;
-                    }
-                    depth -= 1;
-                } else if (id == self.else_cs || self.is_else_cs(id)) && depth == 0 {
+    /// tex.web §498 `conditional` (with e-TeX's `\unless`): push the condition stack (§495),
+    /// decide, then either wait for `\else`/`\fi` or skip to them (§500).
+    fn conditional(&mut self, this_if: PrimId, is_unless: bool, span: SourceSpan) {
+        self.cond_stack.push(CondFrame {
+            limit: IF_CODE,
+            cur_if: this_if,
+            unless: is_unless,
+            line: span.line,
+        });
+        self.if_level = self.cond_stack.len() as i32;
+        let save_cond = self.cond_stack.len();
+        let code = if this_if == PrimId::IfCase {
+            // §509: pass `n` cases, then wait for `\or`, `\else` or `\fi`.
+            let mut n = self.read_integer();
+            loop {
+                if n == 0 {
+                    self.change_if_limit(OR_CODE, save_cond);
                     return;
                 }
+                let code = self.pass_text();
+                if self.cond_stack.len() == save_cond {
+                    if code == OR_CODE {
+                        n -= 1;
+                    } else {
+                        break code;
+                    }
+                } else if code == FI_CODE {
+                    self.pop_cond();
+                }
+            }
+        } else {
+            let mut b = self.evaluate_conditional(this_if);
+            if is_unless {
+                b = !b;
+            }
+            if b {
+                self.change_if_limit(ELSE_CODE, save_cond);
+                return;
+            }
+            // §500: skip to `\else` or `\fi`; conditionals opened while the condition was
+            // evaluated (`\if\iftrue ab...`) are closed by the `\fi`s met on the way.
+            loop {
+                let code = self.pass_text();
+                if self.cond_stack.len() == save_cond {
+                    if code != OR_CODE {
+                        break code;
+                    }
+                    let esc = self.escape_prefix_str();
+                    self.report(Severity::Error, span, format!("Extra {esc}or"));
+                } else if code == FI_CODE {
+                    self.pop_cond();
+                }
+            }
+        };
+        if code == FI_CODE {
+            self.pop_cond();
+        } else if let Some(top) = self.cond_stack.last_mut() {
+            top.limit = FI_CODE; // wait for `\fi`
+        }
+    }
+
+    /// §496 Pop the condition stack.
+    fn pop_cond(&mut self) {
+        self.cond_stack.pop();
+        self.if_level = self.cond_stack.len() as i32;
+    }
+
+    /// §497 change_if_limit: set the limit of the conditional that was `save_cond` deep.
+    fn change_if_limit(&mut self, limit: u8, save_cond: usize) {
+        if let Some(frame) = save_cond
+            .checked_sub(1)
+            .and_then(|i| self.cond_stack.get_mut(i))
+        {
+            frame.limit = limit;
+        }
+    }
+
+    /// tex.web §494 pass_text: skip tokens without expansion up to the `\fi`, `\else` or
+    /// `\or` of the current nesting level (all recognised by meaning); returns its code.
+    fn pass_text(&mut self) -> u8 {
+        let mut level = 0u32;
+        loop {
+            let Some(tok) = self.next_raw_token() else {
+                // §336: the input ended while conditional text was being skipped; TeX
+                // complains and inserts a frozen `\fi`.
+                let esc = self.escape_prefix_str();
+                let (name, unless, line) = self.cond_stack.last().map_or(("if", false, 0), |f| {
+                    (Self::prim_id_name(f.cur_if), f.unless, f.line)
+                });
+                let unless = if unless { format!("{esc}unless") } else { String::new() };
+                self.report(
+                    Severity::Error,
+                    SourceSpan::default(),
+                    format!("Incomplete {unless}{esc}{name}; all text was ignored after line {line}"),
+                );
+                return FI_CODE;
+            };
+            if self.dont_expand {
+                continue; // means \relax
+            }
+            let id = match tok.kind {
+                TokenKind::ControlSeq(id) => id,
+                TokenKind::Char {
+                    ch,
+                    cat: CatCode::Active,
+                } => self.interner.intern_active(ch),
+                _ => continue,
+            };
+            let CsBinding::Primitive(p) = self.eqtb.cs(id) else {
+                continue;
+            };
+            match PrimId::from_u16(p) {
+                Some(PrimId::Fi) => {
+                    if level == 0 {
+                        return FI_CODE;
+                    }
+                    level -= 1;
+                }
+                Some(PrimId::Else) if level == 0 => return ELSE_CODE,
+                Some(PrimId::Or) if level == 0 => return OR_CODE,
+                Some(prim) if Self::is_if_test(prim) => level += 1,
+                _ => {}
             }
         }
     }
 
-    fn skip_to_fi_only(&mut self) {
-        let mut depth = 0usize;
-        while let Some(tok) = self.next_raw_token() {
-            if let TokenKind::ControlSeq(id) = tok.kind {
-                if self.is_nested_if_cs(id) {
-                    depth += 1;
-                } else if id == self.fi_cs || self.is_fi_cs(id) {
-                    if depth == 0 {
-                        self.if_level = (self.if_level - 1).max(0);
-                        return;
-                    }
-                    depth -= 1;
-                }
+    /// tex.web §510: `\fi`, `\else` or `\or` met by expansion. While the condition is still
+    /// being evaluated a frozen `\relax` is inserted before it (§379 insert_relax), so that
+    /// `\ifnum\count1=1\else` ends the number; otherwise it ends or skips the conditional.
+    fn fi_or_else(&mut self, code: u8, tok: Token) {
+        let limit = self.cond_stack.last().map_or(0, |f| f.limit);
+        if code > limit {
+            if limit == IF_CODE {
+                let relax = Token::new(TokenKind::ControlSeq(self.frozen_relax_cs), tok.span);
+                self.push_tokens(vec![relax, tok]);
+            } else {
+                let esc = self.escape_prefix_str();
+                let name = match code {
+                    FI_CODE => "fi",
+                    ELSE_CODE => "else",
+                    _ => "or",
+                };
+                self.report(Severity::Error, tok.span, format!("Extra {esc}{name}"));
             }
+        } else {
+            let mut c = code;
+            while c != FI_CODE {
+                c = self.pass_text();
+            }
+            self.pop_cond();
         }
     }
 
@@ -4044,73 +4326,22 @@ impl<'a> TexVm<'a> {
             return;
         };
 
-        let mut prefix_tokens: Vec<Token> = Vec::new();
-        let mut param_delimiters: Vec<Vec<Token>> = Vec::new();
-        let mut param_count = 0u8;
-        let mut trailing_brace: Option<Token> = None;
-
-        while let Some(tok) = self.next_raw_token() {
-            match tok.kind {
-                TokenKind::Char {
-                    cat: CatCode::BeginGroup,
-                    ..
-                } => break,
-                TokenKind::Char {
-                    cat: CatCode::Param,
-                    ..
-                } => {
-                    if let Some(p_tok) = self.next_raw_token() {
-                        match p_tok.kind {
-                            TokenKind::Char { ch, .. } if ('1'..='9').contains(&ch) => {
-                                let idx = (ch as u8) - b'0';
-                                param_count = param_count.max(idx);
-                                while param_delimiters.len() < (param_count as usize) {
-                                    param_delimiters.push(Vec::new());
-                                }
-                            }
-                            TokenKind::Char {
-                                cat: CatCode::BeginGroup,
-                                ..
-                            } => {
-                                // TeX `#{` delimiter rule (§476): `{` delimits last param AND is appended to body!
-                                if let Some(last_d) = param_delimiters.last_mut() {
-                                    last_d.push(p_tok);
-                                } else {
-                                    prefix_tokens.push(p_tok);
-                                }
-                                trailing_brace = Some(p_tok);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {
-                    if param_count == 0 {
-                        prefix_tokens.push(tok);
-                    } else if let Some(last_d) = param_delimiters.last_mut() {
-                        last_d.push(tok);
-                    }
-                }
-            }
-        }
-
-        let mut raw_body = self.read_balanced_group_already_opened();
-        if let Some(tb) = trailing_brace {
-            raw_body.push(tb);
-        }
-        let processed_raw = if expand_body {
-            self.expand_token_vec(raw_body)
+        // tex.web §473 scan_toks(macro_def = true, xpand = \edef/\xdef).
+        let (template, has_body) = self.scan_param_text();
+        let mut body = if has_body {
+            self.scan_toks_body(true, expand_body, template.param_count, name_id)
         } else {
-            raw_body
+            Vec::new()
         };
-        let body = Self::compile_param_slots(&processed_raw);
+        if let Some(tb) = template.hash_brace {
+            body.push(tb); // §473: the `{` of a `#{` parameter text ends the body too
+        }
 
         let mid = self.macros.alloc(MacroDef {
             name: name_id,
-            param_count,
-            prefix_tokens,
-            param_delimiters,
+            param_count: template.param_count,
+            prefix_tokens: template.prefix_tokens,
+            param_delimiters: template.param_delimiters,
             optional_default: None,
             long,
             outer,
@@ -4119,6 +4350,277 @@ impl<'a> TexVm<'a> {
         });
         self.eqtb.set_cs(name_id, CsBinding::Macro(mid), global);
         self.flush_after_assignment();
+    }
+
+    /// tex.web §474-§476: the parameter text of `\def` up to its `{`, read without
+    /// expansion. The flag is false after "Missing { inserted" (an explicit `}` came first:
+    /// the definition gets an empty body and nothing more is read).
+    fn scan_param_text(&mut self) -> (MacroTemplate, bool) {
+        let mut tpl = MacroTemplate {
+            prefix_tokens: Vec::new(),
+            param_delimiters: Vec::new(),
+            param_count: 0,
+            hash_brace: None,
+        };
+        loop {
+            let Some(tok) = self.next_raw_token() else {
+                return (tpl, false); // runaway definition
+            };
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => return (tpl, true),
+                TokenKind::Char {
+                    cat: CatCode::EndGroup,
+                    ..
+                } => {
+                    // §475 Express shock at the missing left brace.
+                    self.report(Severity::Error, tok.span, "Missing { inserted");
+                    return (tpl, false);
+                }
+                TokenKind::Char {
+                    cat: CatCode::Param,
+                    ..
+                } => {
+                    // §476: a parameter number, or `#{`.
+                    let Some(next) = self.next_raw_token() else {
+                        return (tpl, false);
+                    };
+                    if let TokenKind::Char {
+                        cat: CatCode::BeginGroup,
+                        ..
+                    } = next.kind
+                    {
+                        tpl.hash_brace = Some(next);
+                        tpl.push_delimiter(next);
+                        return (tpl, true);
+                    }
+                    if tpl.param_count == 9 {
+                        self.report(Severity::Error, next.span, "You already have nine parameters");
+                        continue; // the `#` and the token after it are ignored
+                    }
+                    tpl.param_count += 1;
+                    tpl.param_delimiters.push(Vec::new());
+                    let expected = (b'0' + tpl.param_count) as char;
+                    if next.kind
+                        != (TokenKind::Char {
+                            ch: expected,
+                            cat: CatCode::Other,
+                        })
+                    {
+                        self.report(
+                            Severity::Error,
+                            next.span,
+                            "Parameters must be numbered consecutively",
+                        );
+                        self.push_tokens(vec![next]); // back_error
+                    }
+                }
+                _ => tpl.push_delimiter(tok),
+            }
+        }
+    }
+
+    /// tex.web §473/§477 (pdfTeX §503/§504): the balanced text of a token list whose left
+    /// brace has been read. Only explicit character tokens of category 1 and 2 count as
+    /// braces. With `xpand`, expandable tokens are expanded as they come (so the closing
+    /// brace is found *during* expansion), protected macros stay, and the results of
+    /// `\the`, `\unexpanded`, `\detokenize` are appended without further expansion (§478).
+    /// With `macro_def`, `#n` becomes a parameter slot and `##` a single `#` (§479).
+    fn scan_toks_body(
+        &mut self,
+        macro_def: bool,
+        xpand: bool,
+        param_count: u8,
+        warning_cs: CsId,
+    ) -> Vec<Token> {
+        let mut out = Vec::new();
+        let mut unbalance = 1u32;
+        let prev_sup = self.suppress_protected;
+        if xpand {
+            self.suppress_protected = true;
+        }
+        loop {
+            let tok = if xpand {
+                match self.next_unexpandable_for_toks(&mut out) {
+                    Some(t) => t,
+                    None => break,
+                }
+            } else {
+                match self.next_raw_token() {
+                    Some(t) => t,
+                    None => break,
+                }
+            };
+            if tok.kind == TokenKind::ControlSeq(self.end_write_cs) {
+                // The end of an `expand_token_vec` list: never read past it.
+                self.push_tokens(vec![tok]);
+                break;
+            }
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => unbalance += 1,
+                TokenKind::Char {
+                    cat: CatCode::EndGroup,
+                    ..
+                } => {
+                    unbalance -= 1;
+                    if unbalance == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Char {
+                    cat: CatCode::Param,
+                    ..
+                } if macro_def => {
+                    // §479 Look for parameter number or ##.
+                    let next = if xpand {
+                        self.next_expanded_token()
+                    } else {
+                        self.next_raw_token()
+                    };
+                    let Some(next) = next else {
+                        out.push(tok);
+                        break;
+                    };
+                    match next.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Param,
+                            ..
+                        } => out.push(next),
+                        TokenKind::Char {
+                            ch: d @ '1'..='9',
+                            cat: CatCode::Other,
+                        } if (d as u8 - b'0') <= param_count => {
+                            out.push(Token::new(TokenKind::ParamSlot(d as u8 - b'0'), tok.span));
+                        }
+                        _ => {
+                            let esc = self.escape_prefix_str();
+                            let name = self.cs_print_name(warning_cs).to_string();
+                            self.report(
+                                Severity::Error,
+                                next.span,
+                                format!("Illegal parameter number in definition of {esc}{name}"),
+                            );
+                            self.push_tokens(vec![next]);
+                            out.push(tok);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(tok);
+        }
+        self.suppress_protected = prev_sup;
+        out
+    }
+
+    /// pdfTeX §504 "Expand the next part of the input": expand until a token that is not
+    /// expandable (or a protected macro, or a `\noexpand`ed one) turns up and return it;
+    /// `\the`-like results are appended to `out` directly.
+    fn next_unexpandable_for_toks(&mut self, out: &mut Vec<Token>) -> Option<Token> {
+        let mut budget = 0usize;
+        loop {
+            let tok = self.next_raw_token()?;
+            if self.dont_expand {
+                return Some(tok);
+            }
+            match self.exp_class(tok) {
+                ExpClass::Unexpandable | ExpClass::Protected => return Some(tok),
+                ExpClass::The(prim) => {
+                    let toks = self.the_like_toks(prim, tok.span);
+                    out.extend(toks);
+                }
+                ExpClass::Undefined => {
+                    // §370: "Undefined control sequence"; the token is dropped.
+                    let esc = self.escape_prefix_str();
+                    let name = match tok.kind {
+                        TokenKind::ControlSeq(id) => self.cs_print_name(id).to_string(),
+                        _ => String::new(),
+                    };
+                    self.report(
+                        Severity::Error,
+                        tok.span,
+                        format!("Undefined control sequence {esc}{name}"),
+                    );
+                }
+                ExpClass::Expandable => match self.expand_token_once(tok) {
+                    Ok(repl) => self.push_tokens(repl),
+                    Err(_) => return Some(tok),
+                },
+            }
+            budget += 1;
+            if budget > MAX_EXPANSIONS_PER_TOKEN {
+                self.report(Severity::Error, tok.span, "macro expansion depth limit exceeded");
+                return Some(tok);
+            }
+        }
+    }
+
+    /// `\the`, `\unexpanded`, `\detokenize` (tex.web §465 the_toks, e-TeX §1688).
+    fn the_like_toks(&mut self, prim: PrimId, span: SourceSpan) -> Vec<Token> {
+        match prim {
+            PrimId::Unexpanded => self.scan_general_text(),
+            PrimId::Detokenize => {
+                let raw = self.scan_general_text();
+                let txt = self.tokens_to_serialized_tex(&raw);
+                Self::str_to_other_tokens(&txt, span)
+            }
+            _ => self.eval_the_tokens(span),
+        }
+    }
+
+    /// tex.web §403 scan_left_brace: skip blanks and `\relax`es (after expansion); the next
+    /// token must be a left brace (explicit or implicit like `\bgroup`). Otherwise TeX says
+    /// "Missing { inserted", backs the token up and proceeds as if a `{` had been there.
+    fn scan_left_brace(&mut self) {
+        loop {
+            let Some(tok) = self.next_expanded_token() else {
+                return;
+            };
+            if self.dont_expand {
+                continue; // means \relax
+            }
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => continue,
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => return,
+                TokenKind::ControlSeq(id) => match self.eqtb.cs(id) {
+                    CsBinding::LetChar(_, CatCode::BeginGroup) => return,
+                    CsBinding::Primitive(p) if PrimId::from_u16(p) == Some(PrimId::Relax) => {
+                        continue
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            self.report(Severity::Error, tok.span, "Missing { inserted");
+            self.push_tokens(vec![tok]);
+            return;
+        }
+    }
+
+    /// e-TeX's scan_general_text / TeX's scan_toks(false, false): `{`, then a balanced text
+    /// read without expansion (explicit braces only).
+    fn scan_general_text(&mut self) -> Vec<Token> {
+        self.scan_left_brace();
+        self.scan_toks_body(false, false, 0, self.par_cs)
+    }
+
+    /// scan_toks(false, true): `{`, then a balanced text read with expansion
+    /// (`\message`, `\special`, `\mark`, `\expanded`, pdfTeX's string primitives).
+    fn scan_toks_expanded(&mut self) -> Vec<Token> {
+        self.scan_left_brace();
+        self.scan_toks_body(false, true, 0, self.par_cs)
     }
 
     fn handle_newcommand(&mut self, overwrite_mode: u8) {
@@ -5470,6 +5972,9 @@ impl<'a> TexVm<'a> {
     pub fn next_stomach_command(&mut self) -> Option<StomachCommand> {
         loop {
             let tok = self.next_expanded_token()?;
+            if self.dont_expand {
+                continue; // `\noexpand\cs`: \cs means \relax this once (tex.web §358)
+            }
             let span = tok.span;
 
             match tok.kind {
@@ -5915,7 +6420,7 @@ impl<'a> TexVm<'a> {
                 } else {
                     CodeTable::LcCode
                 };
-                let mut grp = self.read_general_box_group();
+                let mut grp = self.scan_general_text(); // §1288 scan_toks(false, false)
                 for tok in &mut grp {
                     if let TokenKind::Char { ch, cat } = tok.kind {
                         if (ch as u32) < 256 {
@@ -6485,11 +6990,13 @@ impl<'a> TexVm<'a> {
             }
             PrimId::Message => {
                 let text = self.read_expanded_general_string();
+                let text = self.printable_for_output(&text);
                 self.transcript.message(&text);
                 None
             }
             PrimId::ErrMessage => {
                 let text = self.read_expanded_general_string();
+                let text = self.printable_for_output(&text);
                 self.report(Severity::Error, span, text);
                 None
             }
@@ -6501,15 +7008,17 @@ impl<'a> TexVm<'a> {
             }
             PrimId::TypeOut => {
                 // LaTeX `\typeout`: `\immediate\write` to an unopened stream (terminal and log).
-                let raw = self.read_general_box_group();
+                let raw = self.scan_general_text();
                 let exp = self.expand_token_vec(raw);
                 let written = self.tokens_to_write_string(&exp);
                 self.transcript.write_line(Selector::TermAndLog, &written);
                 None
             }
             PrimId::Write => {
+                // tex.web §1352: the text is scanned without expansion (scan_toks(false, false))
+                // and expanded when written (§1371 write_out); writes are all immediate here.
                 let stream = self.read_integer();
-                let raw = self.read_general_box_group();
+                let raw = self.scan_general_text();
                 let exp = self.expand_token_vec(raw);
                 let written = self.tokens_to_write_string(&exp);
                 let open_file = if (0..=15).contains(&stream) {
@@ -8212,15 +8721,14 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Mark => {
-                let grp = self.read_general_box_group();
-                let exp = self.expand_token_vec(grp);
+                // tex.web §1101: scan_toks(false, true).
+                let exp = self.scan_toks_expanded();
                 self.marks_store.insert(0, exp);
                 None
             }
             PrimId::Marks => {
                 let cls = self.read_integer().max(0) as usize;
-                let grp = self.read_general_box_group();
-                let exp = self.expand_token_vec(grp);
+                let exp = self.scan_toks_expanded();
                 self.marks_store.insert(cls, exp);
                 None
             }
@@ -9092,14 +9600,33 @@ impl<'a> TexVm<'a> {
 
     fn tokens_to_write_string(&self, tokens: &[Token]) -> String {
         let raw = self.tokens_to_serialized_tex(tokens);
+        self.printable_for_output(&raw)
+    }
+
+    /// tex.web §59 print for terminal, log and `\write` files: the `\newlinechar` ends the
+    /// line, other unprintable characters (below 32, and 127) appear in `^^` notation (§49).
+    fn printable_for_output(&self, raw: &str) -> String {
         let nlc = self.eqtb.count(CountReg::NEWLINE_CHAR);
-        if (0..=255).contains(&nlc) {
-            let nl_ch = (nlc as u8) as char;
-            if nl_ch != '\n' {
-                return raw.chars().map(|c| if c == nl_ch { '\n' } else { c }).collect();
+        let nl_ch = if (0..=255).contains(&nlc) {
+            Some((nlc as u8) as char)
+        } else {
+            None
+        };
+        if !raw.chars().any(|c| (c as u32) < 32 || c == '\x7f') && nl_ch.map_or(true, |n| !raw.contains(n)) {
+            return raw.to_string();
+        }
+        let mut out = String::with_capacity(raw.len() + 8);
+        for c in raw.chars() {
+            if Some(c) == nl_ch {
+                out.push('\n');
+            } else if (c as u32) < 32 || c == '\x7f' {
+                out.push_str("^^");
+                out.push(((c as u8) ^ 0x40) as char);
+            } else {
+                out.push(c);
             }
         }
-        raw
+        out
     }
 
     fn tokenize_read_line(

@@ -77,3 +77,13 @@
 === mac_meaning_font_scaled
 >> select font cmr10 at 12.0pt
 >> select font cmr10 at 10.5pt
+=== def_hash_brace
+>> macro:#1{->[#1]{
+>> macro:->[x]{y}
+=== def_param_errors
+>> macro:#12->x
+>> macro:#1->##2
+=== def_missing_brace
+>> macro:->
+=== tail_recursion_depth
+>> macro:->100000

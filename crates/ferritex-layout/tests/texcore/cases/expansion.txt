@@ -66,3 +66,23 @@
 \edef\r{\expandafter\string\csname a\expandafter\string\csname b\endcsname\endcsname}\S\r
 === ifcsname_missing_endcsname
 \def\ab{}\edef\r{\ifcsname ab\relax T\else F\fi}\S\r
+=== runoff_write
+\count1=7 \immediate\write16{>> \the\count1}\def\q{Q}\S\q
+=== runoff_expanded
+\count1=7 \edef\r{\expanded{\the\count1}}\def\q{Q}\S\r \S\q
+=== edef_undefined_dropped
+\edef\r{a\undefinedxyz b}\S\r
+=== edef_the_toks_param
+\toks0{#1}\edef\a#1{[#1|\the\toks0]}\S\a
+=== meaning_noexpand
+\def\foo{x}\edef\r{\expandafter\meaning\noexpand\foo|\expandafter\meaning\noexpand\hbox}\S\r
+=== noexpand_lost_on_backup
+\def\foo{F}\count1=1\noexpand\foo \edef\r{\the\count1}\S\r
+=== unexpanded_in_csname
+\def\b{b}\edef\r{\expandafter\string\csname a\unexpanded{\b}\endcsname}\S\r
+=== detokenize_edef
+\def\b{B}\edef\r{\detokenize{\b #}\b}\S\r
+=== expanded_protected
+\protected\def\p{P}\def\b{B}\edef\r{\expanded{\p\b}}\S\r
+=== message_bgroup_brace
+\message{\iftrue{\else}\fi}\def\q{Q}\S\q
