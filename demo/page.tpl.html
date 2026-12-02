@@ -117,14 +117,14 @@ pre{overflow-x:auto;font:13px/1.55 'IBM Plex Mono',monospace;background:#151719;
       <div>
         <label for="gap">The gap in section 3</label>
         <div class="cmd">\vspace{<em id="val">12.0</em>mm}</div>
-        <input type="range" id="gap" min="-10" max="170" step="0.5" value="12" disabled>
-        <div class="ticks"><span>−10 mm</span><span>170 mm</span></div>
+        <input type="range" id="gap" min="-10" max="130" step="0.5" value="12" disabled>
+        <div class="ticks"><span>−10 mm</span><span>130 mm</span></div>
       </div>
       <div class="presets" id="presets">
         <button type="button" data-v="0">0 mm</button>
         <button type="button" data-v="12">12 mm</button>
         <button type="button" data-v="60">60 mm</button>
-        <button type="button" data-v="120">120 mm</button>
+        <button type="button" data-v="100">100 mm</button>
         <button type="button" id="play" aria-pressed="false">Sweep</button>
       </div>
     </section>
@@ -180,7 +180,7 @@ pre{overflow-x:auto;font:13px/1.55 'IBM Plex Mono',monospace;background:#151719;
   let pi = VIDX - 1; while (pi > 0 && !LINES[pi].trim()) pi--;
   let ni = VIDX + 1; while (ni < LINES.length - 1 && !LINES[ni].trim()) ni++;
   const PREV = pi + 1, NEXT = ni + 1;
-  const MIN = -10, MAX = 170;
+  const MIN = -10, MAX = 130;
   const fmt = (v) => v.toFixed(1);
   const withGap = (v) => { const l = LINES.slice(); l[VIDX] = `\\vspace{${fmt(v)}mm}`; return l.join('\n'); };
   const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -348,7 +348,7 @@ pre{overflow-x:auto;font:13px/1.55 'IBM Plex Mono',monospace;background:#151719;
     rafId = 0;
     if (playing) {
       const t = (performance.now() - playT0) / 1000;
-      target = Math.round((80 - 80 * Math.cos(t * Math.PI / 4)) * 2) / 2;
+      target = Math.round((60 - 60 * Math.cos(t * Math.PI / 4)) * 2) / 2;
       setSlider(target);
       rafId = requestAnimationFrame(run);
     }
@@ -375,7 +375,7 @@ pre{overflow-x:auto;font:13px/1.55 'IBM Plex Mono',monospace;background:#151719;
     if (b.id === 'play') {
       if (playing) { stopPlay(); return; }
       playing = true; b.setAttribute('aria-pressed', 'true');
-      playT0 = performance.now() - 1000 * 4 * Math.acos(Math.max(-1, Math.min(1, 1 - target / 80))) / Math.PI;
+      playT0 = performance.now() - 1000 * 4 * Math.acos(Math.max(-1, Math.min(1, 1 - target / 60))) / Math.PI;
       schedule(); return;
     }
     stopPlay(); target = +b.dataset.v; setSlider(target); schedule();
