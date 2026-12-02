@@ -48,6 +48,20 @@ pub enum InputFrame {
         tokens: Vec<Token>,
         cursor: usize,
     },
+    /// One token put back (tex.web §325 back_input), without a heap-allocated list.
+    Backed { tok: Token, done: bool },
+    /// A macro's replacement text read in place (tex.web §390 `macro_call` /
+    /// `begin_token_list`): the body is shared with the definition and `#k` delivers the
+    /// k-th argument, so a call copies no tokens. Every token carries the call's span.
+    Macro {
+        def: Arc<ferritex_core::eqtb::MacroDef>,
+        args: Vec<Vec<Token>>,
+        /// Next body position.
+        pos: usize,
+        /// The argument being delivered and the position in it.
+        in_arg: Option<(u8, usize)>,
+        span: ferritex_core::SourceSpan,
+    },
 }
 
 /// The current line as TeX's `buffer[start..limit]` sees it: the text, then the pending
@@ -189,7 +203,33 @@ impl InputFrame {
                 *force_eof = true;
                 true
             }
-            InputFrame::Tokens { .. } => false,
+            InputFrame::Tokens { .. } | InputFrame::Macro { .. } | InputFrame::Backed { .. } => false,
+        }
+    }
+
+    /// A token list (or macro text) that has been read to the end; files never are (they
+    /// end in `next_raw_token` returning `None`).
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        match self {
+            InputFrame::Tokens { tokens, cursor } => *cursor >= tokens.len(),
+            InputFrame::Backed { done, .. } => *done,
+            InputFrame::Macro { def, args, pos, in_arg, .. } => {
+                *pos >= def.body.len()
+                    && in_arg.map_or(true, |(a, i)| i >= args[a as usize].len())
+            }
+            InputFrame::Source { .. } => false,
+        }
+    }
+
+    /// Tokens this frame holds, for the main-memory guard.
+    #[inline]
+    pub fn token_len(&self) -> usize {
+        match self {
+            InputFrame::Tokens { tokens, .. } => tokens.len(),
+            InputFrame::Backed { .. } => 1,
+            InputFrame::Macro { def, args, .. } => def.body.len() + args.iter().map(Vec::len).sum::<usize>(),
+            InputFrame::Source { .. } => 0,
         }
     }
 
@@ -215,6 +255,33 @@ impl InputFrame {
                     None
                 }
             }
+            InputFrame::Backed { tok, done } => {
+                if *done {
+                    None
+                } else {
+                    *done = true;
+                    Some(*tok)
+                }
+            }
+            InputFrame::Macro { def, args, pos, in_arg, span } => loop {
+                if let Some((a, i)) = in_arg {
+                    let arg = &args[*a as usize];
+                    if *i < arg.len() {
+                        let t = arg[*i];
+                        *i += 1;
+                        return Some(Token::new(t.kind, *span));
+                    }
+                    *in_arg = None;
+                }
+                let t = *def.body.get(*pos)?;
+                *pos += 1;
+                match t.kind {
+                    TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
+                        *in_arg = Some((slot - 1, 0));
+                    }
+                    kind => return Some(Token::new(kind, *span)),
+                }
+            },
             InputFrame::Source {
                 file_id,
                 bytes,

@@ -2038,6 +2038,9 @@ pub struct TexVm<'a> {
     pub base_font_pt: f64,
     /// Format macros the native math parser replaces (see `NATIVE_MATH_NAMES`), built lazily.
     native_math_ids: Option<std::collections::HashSet<CsId>>,
+    /// Emptied token vectors of finished frames, reused for macro arguments (a token list
+    /// per call would otherwise be allocated and freed each time).
+    token_vec_pool: Vec<Vec<Token>>,
     /// pdfTeX's random number generator (`\pdfuniformdeviate` & co.), seeded on first use.
     rng: Option<ferritex_core::MpRandom>,
     /// `\pdfglyphtounicode` pairs (glyph name, Unicode hex).
@@ -2129,6 +2132,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            token_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -2221,6 +2225,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            token_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -2325,6 +2330,7 @@ impl<'a> TexVm<'a> {
             if_level: 0,
             base_font_pt: 10.0,
             native_math_ids: None,
+            token_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -2771,9 +2777,7 @@ impl<'a> TexVm<'a> {
                 .input_stack
                 .iter()
                 .rev()
-                .take_while(|f| {
-                    matches!(f, InputFrame::Tokens { tokens, cursor } if *cursor >= tokens.len())
-                })
+                .take_while(|f| f.is_finished())
                 .count();
         if live == 1 {
             if let InputFrame::Source {
@@ -2811,7 +2815,7 @@ impl<'a> TexVm<'a> {
     #[inline]
     fn flush_after_assignment(&mut self) {
         if let Some(tok) = self.after_assignment.take() {
-            self.push_tokens(vec![tok]);
+            self.back_input(tok);
         }
     }
 
@@ -2846,7 +2850,7 @@ impl<'a> TexVm<'a> {
             return None;
         }
         self.in_hmode_hint = false;
-        self.push_tokens(vec![close]);
+        self.back_input(close);
         let (safe_offset, line) = self.current_safe_main_cursor();
         Some(StomachCommand::EndParagraph {
             span: close.span,
@@ -2914,7 +2918,7 @@ impl<'a> TexVm<'a> {
             };
             if !skip {
                 self.report(Severity::Error, tok.span, "Missing { inserted");
-                self.push_tokens(vec![tok]);
+                self.back_input(tok);
                 break;
             }
         }
@@ -2983,7 +2987,7 @@ impl<'a> TexVm<'a> {
                 _ => {
                     // §1084: "A <box> was supposed to be here".
                     self.report(Severity::Error, tok.span, "A <box> was supposed to be here");
-                    self.push_tokens(vec![tok]);
+                    self.back_input(tok);
                     if matches!(context, BoxContext::SetBox { .. }) {
                         self.flush_after_assignment();
                     }
@@ -3124,9 +3128,17 @@ impl<'a> TexVm<'a> {
     /// of the input stack up to date.
     #[inline]
     fn pop_frame(&mut self) -> Option<InputFrame> {
-        let frame = self.input_stack.pop();
-        if let Some(InputFrame::Tokens { tokens, .. }) = &frame {
-            self.guard.input_tokens = self.guard.input_tokens.saturating_sub(tokens.len());
+        let mut frame = self.input_stack.pop();
+        if let Some(f) = &mut frame {
+            self.guard.input_tokens = self.guard.input_tokens.saturating_sub(f.token_len());
+            if let InputFrame::Macro { args, .. } = f {
+                for mut v in args.drain(..) {
+                    if self.token_vec_pool.len() < 256 && v.capacity() <= 4096 {
+                        v.clear();
+                        self.token_vec_pool.push(v);
+                    }
+                }
+            }
         }
         frame
     }
@@ -3136,10 +3148,7 @@ impl<'a> TexVm<'a> {
     /// `\def\a{\a}\a` run in constant space.
     #[inline]
     fn pop_finished_token_frames(&mut self) {
-        while let Some(InputFrame::Tokens { tokens, cursor }) = self.input_stack.last() {
-            if *cursor < tokens.len() {
-                break;
-            }
+        while self.input_stack.last().is_some_and(InputFrame::is_finished) {
             self.pop_frame();
         }
     }
@@ -3156,20 +3165,13 @@ impl<'a> TexVm<'a> {
             return;
         }
         match &frame {
-            InputFrame::Tokens { tokens, .. } => {
-                let n = tokens.len();
+            InputFrame::Tokens { .. } | InputFrame::Macro { .. } | InputFrame::Backed { .. } => {
+                let n = frame.token_len();
                 self.guard.input_tokens += n;
                 if self.guard.input_tokens > self.guard.limits.main_memory {
                     // The running count may over-estimate; recount before failing.
-                    let exact: usize = self
-                        .input_stack
-                        .iter()
-                        .map(|f| match f {
-                            InputFrame::Tokens { tokens, .. } => tokens.len(),
-                            InputFrame::Source { .. } => 0,
-                        })
-                        .sum::<usize>()
-                        + n;
+                    let exact: usize =
+                        self.input_stack.iter().map(InputFrame::token_len).sum::<usize>() + n;
                     self.guard.input_tokens = exact;
                     if exact > self.guard.limits.main_memory {
                         self.overflow("main memory size", self.guard.limits.main_memory);
@@ -3294,7 +3296,7 @@ impl<'a> TexVm<'a> {
     fn check_outer_validity(&mut self, outer: Option<Token>, span: SourceSpan) -> OuterRecovery {
         let status = self.scan_status.status;
         if let Some(t) = outer {
-            self.push_tokens(vec![t]);
+            self.back_input(t);
         }
         let after = match outer {
             Some(_) => OuterRecovery::Deliver(Token::new(
@@ -3348,7 +3350,7 @@ impl<'a> TexVm<'a> {
             },
             span,
         );
-        self.push_tokens(vec![rbrace]);
+        self.back_input(rbrace);
         after
     }
 
@@ -3959,7 +3961,7 @@ impl<'a> TexVm<'a> {
                                 next_tok.span,
                                 format!("You can't use `{esc}unless' before `{what}'"),
                             );
-                            self.push_tokens(vec![next_tok]);
+                            self.back_input(next_tok);
                         }
                     }
                     Ok(Vec::new())
@@ -4422,7 +4424,10 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    fn instantiate_macro(&mut self, mdef: &MacroDef, called: CsId, call_span: SourceSpan) -> Vec<Token> {
+    /// Expand a macro call: read the arguments and push the replacement text as a frame that
+    /// is read in place (tex.web §389 macro_call). Returns no tokens (the frame is pushed);
+    /// callers push the result as usual.
+    fn instantiate_macro(&mut self, mdef: &Arc<MacroDef>, called: CsId, call_span: SourceSpan) -> Vec<Token> {
         let tracing = self.eqtb.count(CountReg::TRACING_MACROS) > 0;
         if tracing {
             // tex.web §401 Show the text of the macro being expanded.
@@ -4454,19 +4459,16 @@ impl<'a> TexVm<'a> {
             }
         }
 
-        // Substitute `#1..#9` into body
-        let mut out = Vec::with_capacity(mdef.body.len() + 8);
-        for tok in &mdef.body {
-            match tok.kind {
-                TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
-                    for arg_tok in &args[(slot - 1) as usize] {
-                        out.push(Token::new(arg_tok.kind, call_span));
-                    }
-                }
-                other => out.push(Token::new(other, call_span)),
-            }
+        if !mdef.body.is_empty() {
+            self.push_frame(InputFrame::Macro {
+                def: Arc::clone(mdef),
+                args,
+                pos: 0,
+                in_arg: None,
+                span: call_span,
+            });
         }
-        out
+        Vec::new()
     }
 
     /// A macro's parameter text and body as `\meaning` shows them after `macro:` (§294).
@@ -4709,8 +4711,14 @@ impl<'a> TexVm<'a> {
         Vec::new()
     }
 
+    /// An empty token vector, reused from a finished frame when one is available.
+    #[inline]
+    fn pooled_token_vec(&mut self) -> Vec<Token> {
+        self.token_vec_pool.pop().unwrap_or_default()
+    }
+
     fn read_balanced_group_already_opened(&mut self) -> Vec<Token> {
-        let mut out = Vec::new();
+        let mut out = self.pooled_token_vec();
         let mut depth = 1i32;
         while let Some(tok) = self.next_raw_token() {
             match tok.kind {
@@ -4844,10 +4852,7 @@ impl<'a> TexVm<'a> {
             }
             unbalanced = true;
         }
-        if matches!(
-            self.input_stack.last(),
-            Some(InputFrame::Tokens { tokens, cursor }) if *cursor >= tokens.len()
-        ) {
+        if self.input_stack.last().is_some_and(InputFrame::is_finished) {
             self.pop_frame();
         }
         if unbalanced {
@@ -4997,11 +5002,11 @@ impl<'a> TexVm<'a> {
                                 ..
                             } => break,
                             TokenKind::ControlSeq(id) if id == self.par_cs => {
-                                self.push_tokens(vec![t2]);
+                                self.back_input(t2);
                                 break;
                             }
                             TokenKind::ControlSeq(_) => {
-                                self.push_tokens(vec![t2]);
+                                self.back_input(t2);
                                 break;
                             }
                             TokenKind::Char { ch: c2, .. } => name.push(c2),
@@ -5050,7 +5055,7 @@ impl<'a> TexVm<'a> {
                             tok.span,
                             format!("Missing {esc}endcsname inserted"),
                         );
-                        self.push_tokens(vec![tok]);
+                        self.back_input(tok);
                     }
                     break;
                 }
@@ -5076,14 +5081,14 @@ impl<'a> TexVm<'a> {
                                 ..
                             }
                         ) {
-                            self.push_tokens(vec![t2]);
+                            self.back_input(t2);
                             break;
                         }
                     }
                     return;
                 }
                 _ => {
-                    self.push_tokens(vec![tok]);
+                    self.back_input(tok);
                     return;
                 }
             }
@@ -5208,17 +5213,17 @@ impl<'a> TexVm<'a> {
                             return self.fonts.slot_font_key(slot);
                         }
                         _ => {
-                            self.push_tokens(vec![tok]);
+                            self.back_input(tok);
                             break;
                         }
                     },
                     _ => {
-                        self.push_tokens(vec![tok]);
+                        self.back_input(tok);
                         break;
                     }
                 },
                 _ => {
-                    self.push_tokens(vec![tok]);
+                    self.back_input(tok);
                     break;
                 }
             }
@@ -5457,7 +5462,7 @@ impl<'a> TexVm<'a> {
                         tok.span,
                         format!("Missing = inserted for {esc}{name}"),
                     );
-                    self.push_tokens(vec![tok]);
+                    self.back_input(tok);
                     return '=';
                 }
             }
@@ -5755,7 +5760,7 @@ impl<'a> TexVm<'a> {
                             next.span,
                             "Parameters must be numbered consecutively",
                         );
-                        self.push_tokens(vec![next]); // back_error
+                        self.back_input(next); // back_error
                     }
                 }
                 _ => tpl.push_delimiter(tok),
@@ -5809,7 +5814,7 @@ impl<'a> TexVm<'a> {
             };
             if tok.kind == TokenKind::ControlSeq(self.end_write_cs) {
                 // The end of an `expand_token_vec` list: never read past it.
-                self.push_tokens(vec![tok]);
+                self.back_input(tok);
                 break;
             }
             match tok.kind {
@@ -5859,7 +5864,7 @@ impl<'a> TexVm<'a> {
                                 next.span,
                                 format!("Illegal parameter number in definition of {esc}{name}"),
                             );
-                            self.push_tokens(vec![next]);
+                            self.back_input(next);
                             out.push(tok);
                         }
                     }
@@ -5960,7 +5965,7 @@ impl<'a> TexVm<'a> {
                 _ => {}
             }
             self.report(Severity::Error, tok.span, "Missing { inserted");
-            self.push_tokens(vec![tok]);
+            self.back_input(tok);
             return;
         }
     }
@@ -6265,7 +6270,7 @@ impl<'a> TexVm<'a> {
                             ) {
                                 is_display = true;
                             } else {
-                                self.push_tokens(vec![peek]);
+                                self.back_input(peek);
                             }
                         }
                         if is_display {
@@ -6555,7 +6560,7 @@ impl<'a> TexVm<'a> {
                     // §1269: the `\afterassignment` token comes before the two tokens.
                     self.flush_after_assignment();
                 } else {
-                    self.push_tokens(vec![mid_tok]);
+                    self.back_input(mid_tok);
                 }
                 None
             }
@@ -6806,7 +6811,7 @@ impl<'a> TexVm<'a> {
                             ..
                         }
                     ) {
-                        self.push_tokens(vec![tok]);
+                        self.back_input(tok);
                         break;
                     }
                 }
@@ -7430,7 +7435,7 @@ impl<'a> TexVm<'a> {
                 }
                 let next = self.next_raw_token();
                 if let Some(t) = next {
-                    self.push_tokens(vec![t]);
+                    self.back_input(t);
                     if matches!(t.kind, TokenKind::Char { ch: ',' | '.', .. }) {
                         return None;
                     }
@@ -10593,7 +10598,7 @@ impl<'a> TexVm<'a> {
                 continue;
             }
             let is_bg = self.is_begin_group_token(&tok);
-            self.push_tokens(vec![tok]);
+            self.back_input(tok);
             return is_bg;
         }
         false

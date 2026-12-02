@@ -184,7 +184,7 @@ impl<'a> TexVm<'a> {
     /// `back_input` (§325).
     #[inline]
     pub(crate) fn back_input(&mut self, t: Token) {
-        self.push_tokens(vec![t]);
+        self.push_frame(InputFrame::Backed { tok: t, done: false });
     }
 
     #[inline]
