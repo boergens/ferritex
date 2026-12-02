@@ -5749,12 +5749,20 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
         assert!(engine.pages().len() >= 2);
 
         let mut all_text = String::new();
+        // Every glyph, math ones (raw TFM codes) decoded, without spaces.
+        let mut glyphs = String::new();
         let mut saw_typewriter = false;
         for p in engine.pages() {
             for el in &p.elements {
                 if let LayoutElement::GlyphRun { text, font, .. } = el {
                     all_text.push_str(text);
                     all_text.push(' ');
+                    glyphs.extend(text.chars().filter(|c| *c != ' ').map(|c| {
+                        match ferritex_core::math_glyphs::raw_glyph_code(c) {
+                            Some(code) => ferritex_core::math_glyphs::raw_glyph_unicode(font.style, code),
+                            None => c,
+                        }
+                    }));
                     if font.style == FontStyle::Typewriter {
                         saw_typewriter = true;
                     }
@@ -5764,7 +5772,8 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
         assert!(saw_typewriter, "expected monospaced Typewriter glyphs from \\verb and lstlisting");
         assert!(all_text.contains("Algorithm 1:"), "missing Algorithm 1 caption in: {all_text}");
         assert!(all_text.contains("Listing 1:"), "missing Listing 1 caption in: {all_text}");
-        assert!(all_text.contains("4.85 GHz"), "missing \\SI GHz output in: {all_text}");
+        // siunitx sets the quantity in math, like pdfTeX.
+        assert!(glyphs.contains("4.85GHz"), "missing \\SI GHz output in: {glyphs}");
         assert!(all_text.contains("Preskill et al."), "missing \\citet output in: {all_text}");
         assert!(
             all_text.contains("#raw") && all_text.contains("%comment $ok"),
