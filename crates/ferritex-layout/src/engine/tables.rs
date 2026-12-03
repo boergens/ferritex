@@ -802,6 +802,7 @@ impl StomachBuilder {
                 height,
                 page_num,
                 angle_milli_deg,
+                crop,
                 span: img_span,
                 ..
             } => LayoutBox {
@@ -816,6 +817,7 @@ impl StomachBuilder {
                     asset_path: asset_path.clone(),
                     page_num: *page_num,
                     angle_milli_deg: *angle_milli_deg,
+                    crop: *crop,
                     span: *img_span,
                 }],
                 span: *img_span,

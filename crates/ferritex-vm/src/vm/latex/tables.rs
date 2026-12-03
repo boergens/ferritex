@@ -1454,6 +1454,7 @@ impl<'a> TexVm<'a> {
                     height,
                     page_num,
                     angle_milli_deg,
+                    crop,
                     memo_key,
                     span,
                 } => {
@@ -1475,6 +1476,7 @@ impl<'a> TexVm<'a> {
                         height,
                         page_num,
                         angle_milli_deg,
+                        crop,
                         memo_key,
                         span,
                     });

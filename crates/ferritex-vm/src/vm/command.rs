@@ -49,6 +49,7 @@ pub enum TableCellSegment {
         height: Scaled,
         page_num: u32,
         angle_milli_deg: i32,
+        crop: Option<ferritex_core::ImageCrop>,
         memo_key: u128,
         span: SourceSpan,
     },
