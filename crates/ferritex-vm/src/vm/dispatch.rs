@@ -833,8 +833,8 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::EndJob | PrimId::Dump => Some(StomachCommand::EndDocument),
-            PrimId::DocumentClass => self.prim_document_class(span),
-            PrimId::UsePackage => self.prim_use_package(span),
+            PrimId::DocumentClass => self.prim_document_class_with_cite_hook(span),
+            PrimId::UsePackage => self.prim_use_package_with_cite_hook(span),
             PrimId::Title => {
                 let _ = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
@@ -930,30 +930,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Cite => self.prim_cite(span),
-            PrimId::BibItem => {
-                let opt_lbl = self
-                    .try_read_bracket_tokens()
-                    .map(|t| self.format_bibitem_label_tokens(&t));
-                let key = self.read_braced_or_word_text();
-                let kt = key.trim().to_string();
-                let next_id = self.citations.len() + 1;
-                let id = *self.citations.entry(kt.clone()).or_insert(next_id);
-                let marker = match opt_lbl {
-                    Some(lbl) if !lbl.trim().is_empty() => {
-                        let clean = lbl.trim().to_string();
-                        self.citation_labels.insert(kt.clone(), clean.clone());
-                        format!("[{clean}]")
-                    }
-                    _ => format!("[{id}]"),
-                };
-                let bib_indent_pt = ((marker.chars().count() as f64) * 5.2 + 3.0).max(24.0);
-                Some(StomachCommand::ListItem {
-                    marker,
-                    indent: Scaled::from_pt_f64(bib_indent_pt),
-                    dest: Some(format!("cite:{kt}")),
-                    span,
-                })
-            }
+            PrimId::BibItem => self.prim_bibitem(span),
             PrimId::TextBf | PrimId::TextIt | PrimId::Emph | PrimId::TextTt | PrimId::TextRm => self.prim_text_bf(prim, span),
             PrimId::SwitchBf => {
                 let fk = self.apply_font_style_transform(FontStyle::Bold);
@@ -1143,12 +1120,13 @@ impl<'a> TexVm<'a> {
             }
             PrimId::Href => {
                 let _ = self.try_read_raw_lstlisting_brackets();
-                let url = self.read_verbatim_url_arg(false);
-                let text = self.read_braced_or_word_text();
+                let raw_url = self.read_verbatim_url_arg(false);
+                let url = Self::normalize_href_url(&raw_url);
+                let body_toks = self.read_macro_arg();
                 self.hyperref_cfg.enabled = true;
-                self.emit_hyperlink_with_text(
-                    LinkTarget::ExternalUrl(url.trim().to_string()),
-                    &text,
+                self.emit_hyperlink_with_tokens(
+                    LinkTarget::ExternalUrl(url),
+                    body_toks,
                     self.hyperref_cfg.url_rgba,
                     false,
                     span,
@@ -1503,8 +1481,8 @@ impl<'a> TexVm<'a> {
             }
             PrimId::NewTheorem => self.prim_new_theorem(),
             PrimId::BibStyle => {
-                // The style only matters to BibTeX; the .bbl is already formatted.
-                let _ = self.read_braced_or_word_text();
+                let style = self.read_braced_or_word_text();
+                self.note_bib_style(&style);
                 None
             }
             PrimId::NewBlock => {

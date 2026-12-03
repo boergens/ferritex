@@ -788,34 +788,7 @@ impl StomachBuilder {
                 dest,
                 span,
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), true, span);
-                let is_natbib_authoryear = dest
-                    .as_deref()
-                    .is_some_and(|d| d.starts_with("cite:"))
-                    && marker.starts_with('[')
-                    && marker.ends_with(")]")
-                    && marker.contains('(');
-                if let Some(dname) = dest {
-                    self.emit_destination(dname);
-                }
-                if is_natbib_authoryear {
-                    // natbib.sty author-year bibliography: `\bibhang` = 1em hanging indent, no `[Author(Year)]` label.
-                    let bibhang = fonts.em_quad(eqtb.font());
-                    self.carryover.left_margin_extra = bibhang;
-                    self.carryover.suppress_next_indent = true;
-                    self.hlist.push(HItem::Kern {
-                        width: -bibhang,
-                        explicit: true,
-                    });
-                } else {
-                    self.carryover.left_margin_extra = indent;
-                    self.carryover.suppress_next_indent = true;
-                    let mbox = self.text_box(&marker, eqtb.font(), eqtb.color_rgba(), span, fonts);
-                    self.hlist.push(HItem::Kern { width: -(mbox.width + Scaled::from_pt_f64(5.0)), explicit: true });
-                    self.hlist.push(HItem::Box(mbox));
-                    self.hlist.push(HItem::Kern { width: Scaled::from_pt_f64(5.0), explicit: true });
-                }
+                self.layout_list_item(&marker, indent, dest, eqtb, fonts, hyphen, span);
             }
             StomachCommand::InlineMath {
                 formula,

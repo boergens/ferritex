@@ -406,6 +406,60 @@ impl<'a> TexVm<'a> {
                 ("algorithmicend", 0u8, Self::str_to_other_tokens("end", SourceSpan::default())),
                 ("captionsenglish", 0u8, Vec::new()),
                 ("natexlab", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
+                ("citenamefont", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
+                ("bibnamefont", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
+                ("bibfnamefont", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
+                ("latin", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
+                ("href@noop", 2u8, vec![Token::new(TokenKind::ParamSlot(2), SourceSpan::default())]),
+                ("doibase", 0u8, Self::str_to_other_tokens("http://dx.doi.org/", SourceSpan::default())),
+                (
+                    "Eprint",
+                    0u8,
+                    vec![Token::new(
+                        TokenKind::ControlSeq(self.interner.intern("href")),
+                        SourceSpan::default(),
+                    )],
+                ),
+                ("BibitemOpen", 0u8, Vec::new()),
+                ("bibitemStop", 0u8, Vec::new()),
+                (
+                    "bibitemNoStop",
+                    0u8,
+                    vec![
+                        Token::new(
+                            TokenKind::Char {
+                                ch: '.',
+                                cat: CatCode::Other,
+                            },
+                            SourceSpan::default(),
+                        ),
+                        Token::new(
+                            TokenKind::Char {
+                                ch: ' ',
+                                cat: CatCode::Space,
+                            },
+                            SourceSpan::default(),
+                        ),
+                    ],
+                ),
+                ("EOS", 0u8, Vec::new()),
+                (
+                    "BibitemShut",
+                    1u8,
+                    {
+                        let mut v = vec![Token::new(
+                            TokenKind::ControlSeq(self.interner.intern("csname")),
+                            SourceSpan::default(),
+                        )];
+                        v.extend(Self::str_to_other_tokens("bibitem", SourceSpan::default()));
+                        v.push(Token::new(TokenKind::ParamSlot(1), SourceSpan::default()));
+                        v.push(Token::new(
+                            TokenKind::ControlSeq(self.interner.intern("endcsname")),
+                            SourceSpan::default(),
+                        ));
+                        v
+                    },
+                ),
                 ("showarticletitle", 1u8, vec![Token::new(TokenKind::ParamSlot(1), SourceSpan::default())]),
                 (
                     "MR",

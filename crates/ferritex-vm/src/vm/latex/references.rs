@@ -1,57 +1,691 @@
 //! Citations, cross-references, hyperref/cleveref, siunitx and bibliography-style macros.
 
 use crate::vm::*;
+use super::classes::LAYOUT_CLASS_REG;
+
+/// Engine-private `Eqtb` count slot storing active citation/bibliography mode and flags.
+/// Automatically snapshotted and hashed by `Checkpoint` with zero extra `TexVm` fields.
+pub(in crate::vm) const CITE_STATE_REG: usize = 4282;
+const CITE_MODE_MASK: i32 = 0x07;
+const CITE_MODE_PLAIN: i32 = 0;
+const CITE_MODE_NUMBERS: i32 = 1;
+const CITE_MODE_AUTHORYEAR: i32 = 2;
+const CITE_FLAG_EXPLICIT: i32 = 1 << 3;
+const CITE_FLAG_CITE_IS_CITEP: i32 = 1 << 4;
+const CITE_FLAG_ALT_DELIM: i32 = 1 << 5;
+const CITE_FLAG_SORT_COMPRESS: i32 = 1 << 6;
+
+const NATBIB_META_PREFIX: &str = "\x1FNB\x1F";
+const NUM_META_PREFIX: &str = "\x1FNUM\x1F";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::vm) enum ParsedBibLabel {
+    Natbib {
+        short_author: String,
+        year: String,
+        full_author: String,
+        from_authoryear_macro: bool,
+    },
+    Manual(String),
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedCite {
+    Natbib {
+        num: usize,
+        short_author: String,
+        year: String,
+        full_author: String,
+    },
+    Manual {
+        num: usize,
+        label: String,
+    },
+    Numeric {
+        num: usize,
+    },
+}
 
 impl<'a> TexVm<'a> {
-    /// Format `\bibitem[...]` optional label tokens without running `expand_token_vec`
-    /// (which can report `Unbalanced write command` on `.bst` helper groups or undefined
-    /// `.bst` macros like `\astroncite`), while formatting `\citeauthoryear`, `\astroncite`,
-    /// `\citename`, `\harvardand`, and 0-arg user macros cleanly.
-    pub(in crate::vm) fn format_bibitem_label_tokens(&self, toks: &[Token]) -> String {
-        let expanded = self.expand_zero_arg_macros(toks);
+    #[inline]
+    fn cite_state(&self) -> i32 {
+        self.eqtb.count(CITE_STATE_REG)
+    }
+
+    #[inline]
+    fn cite_mode(&self) -> i32 {
+        self.cite_state() & CITE_MODE_MASK
+    }
+
+    fn set_cite_state(&mut self, next: i32) {
+        self.eqtb.set_count(CITE_STATE_REG, next, true);
+    }
+
+    fn is_authoryear_cite_mode(&self) -> bool {
+        if self
+            .env_stack
+            .iter()
+            .any(|e| matches!(e.as_str(), "mcitethebibliography" | "mcbibliography"))
+        {
+            return false;
+        }
+        self.cite_mode() == CITE_MODE_AUTHORYEAR
+    }
+
+    fn is_numeric_natbib_mode(&self) -> bool {
+        if self
+            .env_stack
+            .iter()
+            .any(|e| matches!(e.as_str(), "mcitethebibliography" | "mcbibliography"))
+        {
+            return true;
+        }
+        let mode = self.cite_mode();
+        if mode == CITE_MODE_NUMBERS {
+            return true;
+        }
+        if mode == CITE_MODE_AUTHORYEAR {
+            return false;
+        }
+        let cls_kind = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        matches!(cls_kind, 1 | 2 | 3 | 6 | 7 | 8 | 9)
+    }
+
+    fn cite_delims(&self, authoryear: bool) -> (char, char) {
+        let alt = (self.cite_state() & CITE_FLAG_ALT_DELIM) != 0;
+        match (authoryear, alt) {
+            (true, false) | (false, true) => ('(', ')'),
+            (true, true) | (false, false) => ('[', ']'),
+        }
+    }
+
+    pub(in crate::vm) fn apply_cite_style_options(&mut self, raw_opts: &str, explicit: bool) {
+        let mut cur = self.cite_state();
+        let mut new_mode: Option<i32> = None;
+        let mut saw_round = false;
+        let mut saw_square = false;
+        for part in raw_opts.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let key = item
+                .split_once('=')
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), Some(v.trim().to_ascii_lowercase())))
+                .unwrap_or_else(|| (item.to_ascii_lowercase(), None));
+            match (key.0.as_str(), key.1.as_deref()) {
+                ("numbers" | "super" | "acmnumeric" | "ieee" | "numeric", None | Some("true")) => {
+                    new_mode = Some(CITE_MODE_NUMBERS);
+                }
+                ("numbers" | "super", Some("false")) => {
+                    new_mode = Some(CITE_MODE_AUTHORYEAR);
+                }
+                (
+                    "authoryear" | "acmauthoryear" | "ay" | "harvard" | "chicago",
+                    None | Some("true"),
+                ) => {
+                    new_mode = Some(CITE_MODE_AUTHORYEAR);
+                }
+                ("citestyle" | "bibstyle" | "style", Some(v)) => {
+                    if matches!(v, "numbers" | "super" | "numeric" | "acmnumeric" | "ieee") {
+                        new_mode = Some(CITE_MODE_NUMBERS);
+                    } else if matches!(v, "authoryear" | "acmauthoryear" | "ay" | "harvard") {
+                        new_mode = Some(CITE_MODE_AUTHORYEAR);
+                    }
+                }
+                ("round" | "paren" | "parens", _) => saw_round = true,
+                ("square" | "brackets", _) => saw_square = true,
+                ("sort&compress" | "compress", None | Some("true")) => {
+                    cur |= CITE_FLAG_SORT_COMPRESS;
+                }
+                _ => {}
+            }
+        }
+        if let Some(m) = new_mode {
+            cur = (cur & !CITE_MODE_MASK) | m;
+            if explicit {
+                cur |= CITE_FLAG_EXPLICIT;
+            }
+        }
+        let eff_ay = (cur & CITE_MODE_MASK) == CITE_MODE_AUTHORYEAR;
+        if (eff_ay && saw_square) || (!eff_ay && saw_round) {
+            cur |= CITE_FLAG_ALT_DELIM;
+        } else if (eff_ay && saw_round) || (!eff_ay && saw_square) {
+            cur &= !CITE_FLAG_ALT_DELIM;
+        }
+        self.set_cite_state(cur);
+    }
+
+    pub(in crate::vm) fn prim_document_class_with_cite_hook(
+        &mut self,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        if self.in_document {
+            return self.prim_document_class(span);
+        }
+        let opts = self.try_read_bracket_tokens();
+        let class_name = self.read_braced_or_word_text();
+        let opt_plain = opts
+            .as_ref()
+            .map(|t| self.tokens_to_plain_text(t))
+            .unwrap_or_default();
+        let cls_base = class_name
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or(class_name.trim())
+            .to_ascii_lowercase();
+
+        let has_opt = |needle: &str| {
+            opt_plain
+                .split(',')
+                .any(|o| o.trim().eq_ignore_ascii_case(needle))
+        };
+        if has_opt("authoryear") || has_opt("harv") {
+            self.set_cite_state(CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT);
+        } else if has_opt("numbers") || has_opt("super") || has_opt("sort&compress") {
+            let mut st = CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT;
+            if has_opt("sort&compress") || has_opt("compress") {
+                st |= CITE_FLAG_SORT_COMPRESS;
+            }
+            self.set_cite_state(st);
+        } else if (self.cite_state() & CITE_FLAG_EXPLICIT) == 0 {
+            match cls_base.as_str() {
+                "revtex4-2" | "revtex4-1" | "revtex4" | "achemso" => {
+                    self.set_cite_state(CITE_MODE_NUMBERS | CITE_FLAG_SORT_COMPRESS);
+                }
+                "ieeetran" | "ieeeconf" | "ieeecolor" | "ieeetran4pscc" | "elsarticle"
+                | "elsart" | "elsart3p" | "elsart5p" | "acmart" | "sigconf" | "sig-alternate"
+                | "sig-alternate-05-2015" | "sigplanconf" | "llncs" | "lncs" | "iopart"
+                | "jhep" | "mdpi" | "spie" | "lipics" | "lipics-v2019" | "lipics-v2021" => {
+                    self.set_cite_state(CITE_MODE_NUMBERS);
+                }
+                "mnras" | "aa" | "aastex" | "aastex62" | "aastex63" | "aastex631"
+                | "emulateapj" | "jmlr" => {
+                    self.set_cite_state(CITE_MODE_AUTHORYEAR);
+                }
+                _ => {}
+            }
+        }
+
+        let mut replay = Vec::new();
+        if let Some(ref opt_toks) = opts {
+            replay.push(Token::new(
+                TokenKind::Char {
+                    ch: '[',
+                    cat: CatCode::Other,
+                },
+                span,
+            ));
+            replay.extend_from_slice(opt_toks);
+            replay.push(Token::new(
+                TokenKind::Char {
+                    ch: ']',
+                    cat: CatCode::Other,
+                },
+                span,
+            ));
+        }
+        replay.push(Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        ));
+        replay.extend(Self::str_to_other_tokens(&class_name, span));
+        replay.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        self.push_tokens(replay);
+        self.prim_document_class(span)
+    }
+
+    pub(in crate::vm) fn prim_use_package_with_cite_hook(
+        &mut self,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let opts = self.try_read_bracket_tokens();
+        let pkg = self.read_braced_or_word_text();
+        let direct_opts = opts
+            .as_ref()
+            .map(|t| self.tokens_to_plain_text(t))
+            .unwrap_or_default();
+        let cls_opts = self.get_internal_str("__ftx_class_opts").unwrap_or_default();
+
+        for raw_p in pkg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let base = raw_p
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_p)
+                .to_ascii_lowercase();
+            let passed = self
+                .get_internal_str(&format!("__ftx_opt_sty:{base}"))
+                .unwrap_or_default();
+            let combined = format!("{cls_opts},{passed},{direct_opts}");
+            match base.as_str() {
+                "natbib" => {
+                    let prev_flags = self.cite_state() & CITE_FLAG_CITE_IS_CITEP;
+                    let has_num = combined.split(',').any(|o| {
+                        matches!(
+                            o.trim().to_ascii_lowercase().as_str(),
+                            "numbers" | "super"
+                        )
+                    });
+                    let next_base = if has_num {
+                        CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT | prev_flags
+                    } else {
+                        CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT | prev_flags
+                    };
+                    self.set_cite_state(next_base);
+                    self.apply_cite_style_options(&combined, true);
+                }
+                "cite" | "overcite" | "mcite" | "mciteplus" | "achemso" => {
+                    self.set_cite_state(
+                        CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT | CITE_FLAG_SORT_COMPRESS,
+                    );
+                }
+                "apacite" | "harvard" | "chicago" | "named" | "astron" | "authordate1-4" => {
+                    self.set_cite_state(CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT);
+                }
+                _ => {
+                    if base.starts_with("acl")
+                        || base.starts_with("emnlp")
+                        || base.starts_with("naacl")
+                        || base.starts_with("eacl")
+                        || base.starts_with("coling")
+                        || base.starts_with("conll")
+                        || base.starts_with("tacl")
+                        || base.starts_with("ijcnlp")
+                        || base.starts_with("aacl")
+                    {
+                        self.set_cite_state(
+                            CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT | CITE_FLAG_CITE_IS_CITEP,
+                        );
+                    } else if base.starts_with("icml")
+                        || base.starts_with("jmlr")
+                        || base.starts_with("aistats")
+                        || base.starts_with("uai")
+                        || base.starts_with("iclr")
+                    {
+                        let has_num = combined
+                            .split(',')
+                            .any(|o| o.trim().eq_ignore_ascii_case("numbers"));
+                        if !has_num {
+                            self.set_cite_state(CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT);
+                        }
+                    } else if (base.starts_with("neurips") || base.starts_with("nips"))
+                        && (self.cite_state() & CITE_FLAG_EXPLICIT) == 0
+                    {
+                        self.set_cite_state(CITE_MODE_NUMBERS);
+                    }
+                }
+            }
+        }
+
+        let mut replay = Vec::new();
+        if let Some(ref opt_toks) = opts {
+            replay.push(Token::new(
+                TokenKind::Char {
+                    ch: '[',
+                    cat: CatCode::Other,
+                },
+                span,
+            ));
+            replay.extend_from_slice(opt_toks);
+            replay.push(Token::new(
+                TokenKind::Char {
+                    ch: ']',
+                    cat: CatCode::Other,
+                },
+                span,
+            ));
+        }
+        replay.push(Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        ));
+        replay.extend(Self::str_to_other_tokens(&pkg, span));
+        replay.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        self.push_tokens(replay);
+        self.prim_use_package(span)
+    }
+
+    pub(in crate::vm) fn note_bib_style(&mut self, style_raw: &str) {
+        let st = style_raw
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or(style_raw.trim())
+            .trim_end_matches(".bst")
+            .to_ascii_lowercase();
+        let cur = self.cite_state();
+        if st.contains("acl_natbib") || st == "acl" {
+            if (cur & CITE_FLAG_EXPLICIT) == 0 || (cur & CITE_MODE_MASK) == CITE_MODE_AUTHORYEAR {
+                self.set_cite_state(
+                    (cur & !CITE_MODE_MASK) | CITE_MODE_AUTHORYEAR | CITE_FLAG_CITE_IS_CITEP,
+                );
+            }
+            return;
+        }
+        if (cur & CITE_FLAG_EXPLICIT) != 0 {
+            return;
+        }
+        if st.starts_with("apsrev")
+            || st.starts_with("aipnum")
+            || st.starts_with("ieeetr")
+            || st.starts_with("unsrt")
+            || matches!(st.as_str(), "plain" | "abbrv" | "achemso" | "spmpsci")
+            || st.contains("elsarticle-num")
+            || st.starts_with("splncs")
+        {
+            self.set_cite_state((cur & !CITE_MODE_MASK) | CITE_MODE_NUMBERS);
+        } else if st.contains("harv")
+            || st.contains("-names")
+            || st.starts_with("apalike")
+            || st.starts_with("chicago")
+            || matches!(
+                st.as_str(),
+                "mnras" | "aa" | "acmauthoryear" | "agsm" | "dcu" | "kluwer" | "aaai" | "named"
+            )
+            || st.starts_with("aasjournal")
+        {
+            self.set_cite_state((cur & !CITE_MODE_MASK) | CITE_MODE_AUTHORYEAR);
+        }
+    }
+
+    fn collapse_bib_ws(s: &str) -> String {
+        s.replace('~', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn bib_tokens_to_text(&self, slice: &[Token], drop_natexlab: bool) -> String {
         let mut out = String::new();
         let mut i = 0usize;
-        let take_group = |vm: &Self, slice: &[Token], idx: &mut usize| -> String {
-            while *idx < slice.len()
-                && matches!(
-                    slice[*idx].kind,
+        while i < slice.len() {
+            let tok = slice[i];
+            match tok.kind {
+                TokenKind::Char { ch, cat } => {
+                    if !matches!(cat, CatCode::BeginGroup | CatCode::EndGroup) {
+                        out.push(ch);
+                    }
+                    i += 1;
+                }
+                TokenKind::ControlSeq(id) => {
+                    let name = self.interner.resolve(id);
+                    match name {
+                        "protect" | "relax" | "bgroup" | "egroup" => {
+                            i += 1;
+                        }
+                        "natexlab" => {
+                            i += 1;
+                            let grp = self.take_bib_group_text(slice, &mut i, drop_natexlab);
+                            if !drop_natexlab {
+                                out.push_str(&grp);
+                            }
+                        }
+                        "citenamefont" | "bibnamefont" | "bibfnamefont" | "latin" | "emph"
+                        | "textit" | "textrm" | "textbf" | "textsc" | "Citename" | "citename" => {
+                            i += 1;
+                            let grp = self.take_bib_group_text(slice, &mut i, drop_natexlab);
+                            out.push_str(&grp);
+                        }
+                        "harvardand" | "BBA" | "BBAA" => {
+                            i += 1;
+                            out.push('&');
+                        }
+                        "BOthers" | "BOthersPeriod" => {
+                            i += 1;
+                            out.push_str("et al.");
+                        }
+                        "'" | "`" | "\"" | "^" | "~" | "=" | "H" | "v" | "u" | "c" | "." | "d"
+                        | "b" | "k" | "r" | "t" => {
+                            i += 1;
+                            let mut depth = 0i32;
+                            let mut base_ch = ' ';
+                            while i < slice.len() {
+                                match slice[i].kind {
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    } => i += 1,
+                                    TokenKind::Char {
+                                        cat: CatCode::BeginGroup,
+                                        ..
+                                    } => {
+                                        depth += 1;
+                                        i += 1;
+                                    }
+                                    TokenKind::Char {
+                                        cat: CatCode::EndGroup,
+                                        ..
+                                    } => {
+                                        i += 1;
+                                        if depth <= 1 {
+                                            break;
+                                        }
+                                        depth -= 1;
+                                    }
+                                    TokenKind::ControlSeq(cid) => {
+                                        let cn = self.interner.resolve(cid);
+                                        if cn == "i" {
+                                            base_ch = 'i';
+                                            i += 1;
+                                        } else if cn == "j" {
+                                            base_ch = 'j';
+                                            i += 1;
+                                        } else {
+                                            break;
+                                        }
+                                        while depth > 0 && i < slice.len() {
+                                            if self.is_end_group_token(&slice[i]) {
+                                                depth -= 1;
+                                            }
+                                            i += 1;
+                                        }
+                                        break;
+                                    }
+                                    TokenKind::Char { ch, .. } => {
+                                        base_ch = ch;
+                                        i += 1;
+                                        while depth > 0 && i < slice.len() {
+                                            if self.is_end_group_token(&slice[i]) {
+                                                depth -= 1;
+                                            }
+                                            i += 1;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            out.push(apply_latex_accent(name, base_ch));
+                        }
+                        _ => {
+                            out.push_str(&self.tokens_to_plain_text(&[tok]));
+                            i += 1;
+                        }
+                    }
+                }
+                TokenKind::ParamSlot(_) => i += 1,
+            }
+        }
+        out
+    }
+
+    fn take_bib_group_text(&self, slice: &[Token], idx: &mut usize, drop_natexlab: bool) -> String {
+        while *idx < slice.len()
+            && matches!(
+                slice[*idx].kind,
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                }
+            )
+        {
+            *idx += 1;
+        }
+        if *idx < slice.len() && self.is_begin_group_token(&slice[*idx]) {
+            *idx += 1;
+            let start = *idx;
+            let mut d = 1i32;
+            while *idx < slice.len() && d > 0 {
+                if self.is_begin_group_token(&slice[*idx]) {
+                    d += 1;
+                } else if self.is_end_group_token(&slice[*idx]) {
+                    d -= 1;
+                    if d == 0 {
+                        let res = self.bib_tokens_to_text(&slice[start..*idx], drop_natexlab);
+                        *idx += 1;
+                        return res;
+                    }
+                }
+                *idx += 1;
+            }
+            return self.bib_tokens_to_text(&slice[start..*idx], drop_natexlab);
+        }
+        if *idx < slice.len() {
+            let single = [slice[*idx]];
+            *idx += 1;
+            return self.bib_tokens_to_text(&single, drop_natexlab);
+        }
+        String::new()
+    }
+
+    fn unwrap_outer_brace_slice<'b>(&self, slice: &'b [Token]) -> &'b [Token] {
+        let mut s = slice;
+        loop {
+            while let Some(first) = s.first() {
+                if matches!(
+                    first.kind,
                     TokenKind::Char {
                         cat: CatCode::Space,
                         ..
                     }
-                )
-            {
-                *idx += 1;
+                ) {
+                    s = &s[1..];
+                } else {
+                    break;
+                }
             }
-            if *idx < slice.len() && vm.is_begin_group_token(&slice[*idx]) {
-                *idx += 1;
-                let start = *idx;
-                let mut d = 1i32;
-                while *idx < slice.len() && d > 0 {
-                    if vm.is_begin_group_token(&slice[*idx]) {
-                        d += 1;
-                    } else if vm.is_end_group_token(&slice[*idx]) {
-                        d -= 1;
-                        if d == 0 {
-                            let res = vm.tokens_to_plain_text(&slice[start..*idx]);
-                            *idx += 1;
-                            return res;
+            while let Some(last) = s.last() {
+                if matches!(
+                    last.kind,
+                    TokenKind::Char {
+                        cat: CatCode::Space,
+                        ..
+                    }
+                ) {
+                    s = &s[..s.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            if s.len() >= 2
+                && self.is_begin_group_token(&s[0])
+                && self.is_end_group_token(&s[s.len() - 1])
+            {
+                let mut depth = 0i32;
+                let mut wraps_all = true;
+                for (idx, t) in s.iter().enumerate() {
+                    if self.is_begin_group_token(t) {
+                        depth += 1;
+                    } else if self.is_end_group_token(t) {
+                        depth -= 1;
+                        if depth == 0 && idx + 1 < s.len() {
+                            wraps_all = false;
+                            break;
                         }
                     }
-                    *idx += 1;
                 }
-                return vm.tokens_to_plain_text(&slice[start..*idx]);
+                if wraps_all && depth == 0 {
+                    s = &s[1..s.len() - 1];
+                    continue;
+                }
             }
-            if *idx < slice.len() {
-                let single = [slice[*idx]];
-                *idx += 1;
-                return vm.tokens_to_plain_text(&single);
+            break;
+        }
+        s
+    }
+
+    fn has_valid_natbib_year(year: &str, allow_empty: bool) -> bool {
+        let y = year.trim();
+        if y.is_empty() {
+            return allow_empty;
+        }
+        let lower = y.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "in press" | "forthcoming" | "to appear" | "submitted" | "n.d." | "nd" | "unpub."
+        ) {
+            return true;
+        }
+        let bytes = y.as_bytes();
+        if bytes.len() >= 4 {
+            for win in bytes.windows(4) {
+                if win.iter().all(|b| b.is_ascii_digit()) {
+                    if let Ok(s) = core::str::from_utf8(win) {
+                        if let Ok(n) = s.parse::<u16>() {
+                            if (1000..=2999).contains(&n) {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
-            String::new()
-        };
-        while i < expanded.len() {
-            let tok = expanded[i];
-            if let TokenKind::ControlSeq(id) = tok.kind {
+        }
+        false
+    }
+
+    pub(in crate::vm) fn split_natbib_short_year_long(
+        raw: &str,
+        natbib_hint: bool,
+    ) -> Option<(String, String, String)> {
+        let s = Self::collapse_bib_ws(raw);
+        let open_idx = s.find('(')?;
+        let short = s[..open_idx].trim();
+        if short.is_empty() {
+            return None;
+        }
+        let rest = &s[open_idx + 1..];
+        let close_rel = rest.find(')')?;
+        let year = rest[..close_rel].trim();
+        let full = rest[close_rel + 1..].trim();
+        let allow_empty = natbib_hint && full.is_empty();
+        if !Self::has_valid_natbib_year(year, allow_empty) {
+            return None;
+        }
+        Some((short.to_string(), year.to_string(), full.to_string()))
+    }
+
+    /// Parse `\bibitem[...]` optional bracket tokens into either structured `natbib`
+    /// `(short_author, year, full_author)` metadata or a genuine manual short label (`Knuth84`).
+    pub(in crate::vm) fn parse_bibitem_bracket_tokens(
+        &self,
+        toks: &[Token],
+        drop_natexlab: bool,
+    ) -> ParsedBibLabel {
+        let expanded = self.expand_zero_arg_macros(toks);
+        let slice = self.unwrap_outer_brace_slice(&expanded);
+        let mut saw_natbib_cs = false;
+        let mut i = 0usize;
+        while i < slice.len() {
+            if let TokenKind::ControlSeq(id) = slice[i].kind {
                 let name = self.interner.resolve(id);
                 match name {
                     "protect" | "relax" | "bgroup" | "egroup" => {
@@ -60,13 +694,20 @@ impl<'a> TexVm<'a> {
                     }
                     "citeauthoryear" => {
                         i += 1;
-                        let g1 = take_group(self, &expanded, &mut i);
-                        let g2 = take_group(self, &expanded, &mut i);
-                        // Optional 3rd group `{year}` (`mnras.bst` / `natbib`) vs 2-arg `{author}{year}`
+                        let g1 = Self::collapse_bib_ws(&self.take_bib_group_text(
+                            slice,
+                            &mut i,
+                            drop_natexlab,
+                        ));
+                        let g2 = Self::collapse_bib_ws(&self.take_bib_group_text(
+                            slice,
+                            &mut i,
+                            drop_natexlab,
+                        ));
                         let mut probe = i;
-                        while probe < expanded.len()
+                        while probe < slice.len()
                             && matches!(
-                                expanded[probe].kind,
+                                slice[probe].kind,
                                 TokenKind::Char {
                                     cat: CatCode::Space,
                                     ..
@@ -75,54 +716,282 @@ impl<'a> TexVm<'a> {
                         {
                             probe += 1;
                         }
-                        if probe < expanded.len() && self.is_begin_group_token(&expanded[probe]) {
-                            let g3 = take_group(self, &expanded, &mut i);
-                            let auth = if !g2.trim().is_empty() { g2 } else { g1 };
-                            out.push_str(&format!("{} ({})", auth.trim(), g3.trim()));
-                        } else {
-                            out.push_str(&format!("{} ({})", g1.trim(), g2.trim()));
+                        if probe < slice.len() && self.is_begin_group_token(&slice[probe]) {
+                            let g3 = Self::collapse_bib_ws(&self.take_bib_group_text(
+                                slice,
+                                &mut i,
+                                drop_natexlab,
+                            ));
+                            let short = if !g2.is_empty() { g2 } else { g1.clone() };
+                            let full = if !g1.is_empty() { g1 } else { short.clone() };
+                            return ParsedBibLabel::Natbib {
+                                short_author: short,
+                                year: g3,
+                                full_author: full,
+                                from_authoryear_macro: true,
+                            };
                         }
-                        continue;
+                        return ParsedBibLabel::Natbib {
+                            short_author: g1.clone(),
+                            year: g2,
+                            full_author: g1,
+                            from_authoryear_macro: true,
+                        };
                     }
                     "astroncite" => {
                         i += 1;
-                        let g1 = take_group(self, &expanded, &mut i);
-                        let g2 = take_group(self, &expanded, &mut i);
-                        out.push_str(&format!("{} ({})", g1.trim(), g2.trim()));
-                        continue;
+                        let g1 = Self::collapse_bib_ws(&self.take_bib_group_text(
+                            slice,
+                            &mut i,
+                            drop_natexlab,
+                        ));
+                        let g2 = Self::collapse_bib_ws(&self.take_bib_group_text(
+                            slice,
+                            &mut i,
+                            drop_natexlab,
+                        ));
+                        return ParsedBibLabel::Natbib {
+                            short_author: g1.clone(),
+                            year: g2,
+                            full_author: g1,
+                            from_authoryear_macro: true,
+                        };
                     }
-                    "citename" => {
-                        i += 1;
-                        let g1 = take_group(self, &expanded, &mut i);
-                        out.push_str(&g1);
-                        continue;
-                    }
-                    "harvardand" | "BBA" | "BBAA" | "BOthers" | "BOthersPeriod" => {
-                        i += 1;
-                        out.push_str(match name {
-                            "BOthers" | "BOthersPeriod" => "et al.",
-                            _ => "&",
-                        });
-                        continue;
+                    "citenamefont" | "bibnamefont" | "bibfnamefont" | "natexlab" | "latin"
+                    | "citename" | "harvardand" | "BBA" | "BBAA" | "BOthers"
+                    | "BOthersPeriod" => {
+                        saw_natbib_cs = true;
                     }
                     _ => {}
                 }
             }
-            out.push_str(&self.tokens_to_plain_text(&[tok]));
             i += 1;
         }
-        out.replace('~', " ")
+
+        let plain = Self::collapse_bib_ws(&self.bib_tokens_to_text(slice, drop_natexlab));
+        let natbib_hint = saw_natbib_cs || self.cite_mode() != CITE_MODE_PLAIN;
+        if let Some((short_author, year, full_author)) =
+            Self::split_natbib_short_year_long(&plain, natbib_hint)
+        {
+            ParsedBibLabel::Natbib {
+                short_author,
+                year,
+                full_author,
+                from_authoryear_macro: false,
+            }
+        } else {
+            ParsedBibLabel::Manual(plain)
+        }
+    }
+
+    fn encode_natbib_meta(
+        num: usize,
+        short_author: &str,
+        year: &str,
+        full_author: &str,
+    ) -> String {
+        format!("{NATBIB_META_PREFIX}{num}\x1F{short_author}\x1F{year}\x1F{full_author}")
+    }
+
+    fn decode_natbib_meta(raw: &str) -> Option<(usize, &str, &str, &str)> {
+        let rest = raw.strip_prefix(NATBIB_META_PREFIX)?;
+        let mut it = rest.splitn(4, '\x1F');
+        let num = it.next()?.parse::<usize>().ok()?;
+        let short_author = it.next()?;
+        let year = it.next()?;
+        let full_author = it.next().unwrap_or("");
+        Some((num, short_author, year, full_author))
+    }
+
+    fn resolve_cite_entry(&mut self, kt: &str) -> ResolvedCite {
+        let next_id = self.citations.len() + 1;
+        let fallback_num = *self.citations.entry(kt.to_string()).or_insert(next_id);
+        if let Some(raw) = self.citation_labels.get(kt) {
+            if let Some((num, short_a, yr, full_a)) = Self::decode_natbib_meta(raw) {
+                return ResolvedCite::Natbib {
+                    num,
+                    short_author: short_a.to_string(),
+                    year: yr.to_string(),
+                    full_author: full_a.to_string(),
+                };
+            }
+            if let Some(num_s) = raw.strip_prefix(NUM_META_PREFIX) {
+                let num = num_s.parse::<usize>().unwrap_or(fallback_num);
+                return ResolvedCite::Numeric { num };
+            }
+            return ResolvedCite::Manual {
+                num: fallback_num,
+                label: raw.clone(),
+            };
+        }
+        ResolvedCite::Numeric { num: fallback_num }
+    }
+
+    fn numeric_bib_indent_pt(&self) -> f64 {
+        let cls_kind = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        match cls_kind {
+            1 => 21.66,
+            2 => 16.0,
+            _ => 20.5556,
+        }
+    }
+
+    /// `dispatch_primitive` for `PrimId::BibItem`.
+    pub(in crate::vm) fn prim_bibitem(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let raw_opt = self.try_read_bracket_tokens();
+        let key = self.read_braced_or_word_text();
+        let kt = key.trim().to_string();
+
+        let seq = (self.eqtb.count(CountReg::ENUM_IV) + 1).max(1) as usize;
+        self.eqtb.set_count(CountReg::ENUM_IV, seq as i32, false);
+        let is_num_mode = self.is_numeric_natbib_mode();
+        if seq == 1 {
+            // REVTeX (`cls_kind == 2`) sets `thebibliography` in `9pt / 10.5pt` (`pdflatex` measured).
+            if (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 2 {
+                let mut fk = self.eqtb.font();
+                fk.size_sp = Scaled::from_pt_f64(9.0);
+                self.eqtb.set_font(fk, false);
+                self.eqtb.set_skip(
+                    SkipReg::BASELINESKIP,
+                    GlueSpec::fixed(Scaled::from_pt_f64(10.5)),
+                    false,
+                );
+            }
+            // `natbib.sty`: `\ifNAT@numbers \def\natexlab#1{}` so `1991{\natexlab{a}}` -> `1991`.
+            if is_num_mode {
+                if let (Some(nl_id), Some(gob_id)) = (
+                    self.interner.lookup("natexlab"),
+                    self.interner.lookup("@gobble"),
+                ) {
+                    let gob_b = self.eqtb.cs(gob_id);
+                    if !matches!(gob_b, CsBinding::Undefined) {
+                        self.eqtb.set_cs(nl_id, gob_b, false);
+                    }
+                }
+            }
+        }
+
+        let num_indent = Scaled::from_pt_f64(self.numeric_bib_indent_pt());
+        let dest = Some(format!("cite:{kt}"));
+        let ig_id = self.interner.intern("ignorespaces");
+        self.push_tokens(vec![Token::new(TokenKind::ControlSeq(ig_id), span)]);
+
+        if let Some(opt_toks) = raw_opt {
+            let parsed = self.parse_bibitem_bracket_tokens(&opt_toks, is_num_mode);
+            match parsed {
+                ParsedBibLabel::Natbib {
+                    short_author,
+                    year,
+                    full_author,
+                    from_authoryear_macro,
+                } => {
+                    self.citations.insert(kt.clone(), seq);
+                    self.citation_labels.insert(
+                        kt,
+                        Self::encode_natbib_meta(seq, &short_author, &year, &full_author),
+                    );
+                    let authoryear = if is_num_mode {
+                        false
+                    } else {
+                        self.is_authoryear_cite_mode() || from_authoryear_macro
+                    };
+                    if authoryear {
+                        return Some(StomachCommand::ListItem {
+                            marker: String::new(),
+                            indent: Scaled::ZERO,
+                            dest,
+                            span,
+                        });
+                    }
+                    return Some(StomachCommand::ListItem {
+                        marker: format!("[{seq}]"),
+                        indent: num_indent,
+                        dest,
+                        span,
+                    });
+                }
+                ParsedBibLabel::Manual(clean) if !clean.is_empty() => {
+                    let _ = *self.citations.entry(kt.clone()).or_insert(seq);
+                    self.citation_labels.insert(kt, clean.clone());
+                    let marker = format!("[{clean}]");
+                    // Keep hanging indent compact (`20.56pt..=36pt`, matching `article.cls`
+                    // `thebibliography` `\leftmargin`); oversized manual labels protrude cleanly
+                    // on line 1 without crushing continuation lines.
+                    let est_pt = ((marker.chars().count() as f64) * 5.0 + 5.0)
+                        .clamp(self.numeric_bib_indent_pt(), 36.0);
+                    return Some(StomachCommand::ListItem {
+                        marker,
+                        indent: Scaled::from_pt_f64(est_pt),
+                        dest,
+                        span,
+                    });
+                }
+                ParsedBibLabel::Manual(_) => {}
+            }
+        }
+
+        let prev = *self.citations.entry(kt.clone()).or_insert(seq);
+        if prev != seq {
+            self.citations.insert(kt.clone(), seq);
+            self.citation_labels
+                .insert(kt, format!("{NUM_META_PREFIX}{seq}"));
+        }
+        Some(StomachCommand::ListItem {
+            marker: format!("[{seq}]"),
+            indent: num_indent,
+            dest,
+            span,
+        })
+    }
+
+    fn read_cite_optional_notes(&mut self) -> (Option<String>, Option<String>, bool) {
+        let opt1 = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_zero_arg_macros(&t);
+            Self::collapse_bib_ws(&self.tokens_to_plain_text(&exp))
+        });
+        let opt2 = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_zero_arg_macros(&t);
+            Self::collapse_bib_ws(&self.tokens_to_plain_text(&exp))
+        });
+        let had_any_bracket = opt1.is_some() || opt2.is_some();
+        let (pre, post) = match (opt1, opt2) {
+            (Some(a), Some(b)) => (
+                Some(a).filter(|s| !s.is_empty()),
+                Some(b).filter(|s| !s.is_empty()),
+            ),
+            (Some(a), None) => (None, Some(a).filter(|s| !s.is_empty())),
+            (None, Some(b)) => (None, Some(b).filter(|s| !s.is_empty())),
+            (None, None) => (None, None),
+        };
+        (pre, post, had_any_bracket)
     }
 
     /// `dispatch_primitive` for `PrimId::Cite`.
     pub(in crate::vm) fn prim_cite(&mut self, span: SourceSpan) -> Option<StomachCommand> {
-        let opt_note = self.try_read_bracket_tokens().map(|t| {
-            let exp = self.expand_zero_arg_macros(&t);
-            self.tokens_to_plain_text(&exp).replace('~', " ")
-        });
+        let cname = self
+            .scan_status
+            .cur_cs
+            .map(|id| self.bound_prim_name(id).to_string())
+            .unwrap_or_else(|| String::from("cite"));
+        let star = self.consume_optional_star();
+        let (pre_note, post_note, had_brackets) = self.read_cite_optional_notes();
         let keys = self.read_braced_or_word_text();
-        let mut labels = Vec::new();
+
+        let is_online = matches!(cname.as_str(), "onlinecite" | "citenum" | "citen");
+        let is_yearpar = matches!(cname.as_str(), "citeyearpar" | "shortcite");
+        let is_bare_alp = matches!(cname.as_str(), "citealp" | "Citealp");
+        let authoryear = !is_online && self.is_authoryear_cite_mode();
+
+        let mut parts = Vec::new();
         let mut first_key: Option<String> = None;
+
+        // In standard `natbib` author-year mode, `\cite{k}` without `[...]` acts like `\citet{k}`
+        // ("Author (Year)") unless an ACL-style package redefined `\cite` to `\citep`.
+        let plain_cite_as_citet = authoryear
+            && cname == "cite"
+            && !had_brackets
+            && (self.cite_state() & CITE_FLAG_CITE_IS_CITEP) == 0;
+
         for k in keys.split(',') {
             let kt = k.trim();
             if kt.is_empty() {
@@ -131,20 +1000,148 @@ impl<'a> TexVm<'a> {
             if first_key.is_none() {
                 first_key = Some(kt.to_string());
             }
-            if let Some(custom_lbl) = self.citation_labels.get(kt) {
-                labels.push(custom_lbl.clone());
+            let entry = self.resolve_cite_entry(kt);
+            if is_online {
+                let n = match entry {
+                    ResolvedCite::Natbib { num, .. }
+                    | ResolvedCite::Manual { num, .. }
+                    | ResolvedCite::Numeric { num } => num,
+                };
+                parts.push(n.to_string());
+                continue;
+            }
+            if is_yearpar {
+                match entry {
+                    ResolvedCite::Natbib { num, year, .. } => {
+                        parts.push(if year.is_empty() {
+                            num.to_string()
+                        } else {
+                            year
+                        });
+                    }
+                    ResolvedCite::Manual { num, label } => {
+                        let (_, yr) = Self::extract_author_year_from_cite(kt, Some(&label), num);
+                        parts.push(yr);
+                    }
+                    ResolvedCite::Numeric { num } => {
+                        if authoryear {
+                            let (_, yr) = Self::extract_author_year_from_cite(kt, None, num);
+                            parts.push(yr);
+                        } else {
+                            parts.push(num.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            if authoryear {
+                let (auth, yr) = match entry {
+                    ResolvedCite::Natbib {
+                        num,
+                        short_author,
+                        year,
+                        full_author,
+                    } => {
+                        let a = if star && !full_author.is_empty() {
+                            full_author
+                        } else {
+                            short_author
+                        };
+                        let y = if year.is_empty() {
+                            num.to_string()
+                        } else {
+                            year
+                        };
+                        (a, y)
+                    }
+                    ResolvedCite::Manual { label, .. } => {
+                        parts.push(label);
+                        continue;
+                    }
+                    ResolvedCite::Numeric { num } => {
+                        Self::extract_author_year_from_cite(kt, None, num)
+                    }
+                };
+                if plain_cite_as_citet {
+                    let (op, cl) = self.cite_delims(true);
+                    parts.push(format!("{auth} {op}{yr}{cl}"));
+                } else {
+                    parts.push(format!("{auth}, {yr}"));
+                }
             } else {
-                let next_id = self.citations.len() + 1;
-                let id = *self.citations.entry(kt.to_string()).or_insert(next_id);
-                labels.push(id.to_string());
+                match entry {
+                    ResolvedCite::Natbib { num, .. } | ResolvedCite::Numeric { num } => {
+                        parts.push(num.to_string());
+                    }
+                    ResolvedCite::Manual { label, .. } => {
+                        parts.push(label);
+                    }
+                }
             }
         }
-        let formatted = match opt_note {
-            Some(n) if !n.trim().is_empty() => {
-                format!("[{}, {}]", labels.join(", "), n.trim())
+
+        if !authoryear
+            && (self.cite_state() & CITE_FLAG_SORT_COMPRESS) != 0
+            && parts.len() >= 2
+            && parts.iter().all(|p| p.parse::<usize>().is_ok())
+        {
+            let mut nums: Vec<usize> = parts.iter().filter_map(|p| p.parse::<usize>().ok()).collect();
+            nums.sort_unstable();
+            nums.dedup();
+            let mut compressed = Vec::new();
+            let mut idx = 0usize;
+            while idx < nums.len() {
+                let start = nums[idx];
+                let mut end = start;
+                while idx + 1 < nums.len() && nums[idx + 1] == end + 1 {
+                    idx += 1;
+                    end = nums[idx];
+                }
+                if end >= start + 2 {
+                    compressed.push(format!("{start}\u{2013}{end}"));
+                } else if end == start + 1 {
+                    compressed.push(start.to_string());
+                    compressed.push(end.to_string());
+                } else {
+                    compressed.push(start.to_string());
+                }
+                idx += 1;
             }
-            _ => format!("[{}]", labels.join(", ")),
+            parts = compressed;
+        }
+
+        let formatted = if is_online || is_bare_alp {
+            let sep = if authoryear { "; " } else { ", " };
+            let core = parts.join(sep);
+            match (&pre_note, &post_note) {
+                (Some(pre), Some(pn)) => format!("{pre} {core}, {pn}"),
+                (Some(pre), None) => format!("{pre} {core}"),
+                (None, Some(pn)) => format!("{core}, {pn}"),
+                (None, None) => core,
+            }
+        } else if plain_cite_as_citet {
+            parts.join("; ")
+        } else if is_yearpar {
+            let (op, cl) = self.cite_delims(authoryear || self.cite_mode() != CITE_MODE_PLAIN);
+            let core = parts.join(", ");
+            match (&pre_note, &post_note) {
+                (Some(pre), Some(pn)) => format!("{op}{pre} {core}, {pn}{cl}"),
+                (Some(pre), None) => format!("{op}{pre} {core}{cl}"),
+                (None, Some(pn)) => format!("{op}{core}, {pn}{cl}"),
+                (None, None) => format!("{op}{core}{cl}"),
+            }
+        } else {
+            let (op, cl) = self.cite_delims(authoryear);
+            let sep = if authoryear { "; " } else { ", " };
+            let core = parts.join(sep);
+            match (&pre_note, &post_note) {
+                (Some(pre), Some(pn)) => format!("{op}{pre} {core}, {pn}{cl}"),
+                (Some(pre), None) => format!("{op}{pre} {core}{cl}"),
+                (None, Some(pn)) => format!("{op}{core}, {pn}{cl}"),
+                (None, None) => format!("{op}{core}{cl}"),
+            }
         };
+
         if self.hyperref_cfg.enabled {
             if let Some(fk) = first_key {
                 return self.emit_hyperlink_with_text(
@@ -162,25 +1159,17 @@ impl<'a> TexVm<'a> {
 
     /// `dispatch_primitive` for `PrimId::CiteT`, `PrimId::CiteAuthor`, `PrimId::CiteYear`.
     pub(in crate::vm) fn prim_cite_t(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
-        let _ = self.consume_optional_star();
-        let opt1 = self.try_read_bracket_tokens().map(|t| {
-            let exp = self.expand_zero_arg_macros(&t);
-            self.tokens_to_plain_text(&exp).replace('~', " ")
-        });
-        let opt2 = self.try_read_bracket_tokens().map(|t| {
-            let exp = self.expand_zero_arg_macros(&t);
-            self.tokens_to_plain_text(&exp).replace('~', " ")
-        });
-        let (pre_note, post_note) = match (opt1, opt2) {
-            (Some(a), Some(b)) => (
-                Some(a.trim().to_string()).filter(|s| !s.is_empty()),
-                Some(b.trim().to_string()).filter(|s| !s.is_empty()),
-            ),
-            (Some(a), None) => (None, Some(a.trim().to_string()).filter(|s| !s.is_empty())),
-            (None, Some(b)) => (None, Some(b.trim().to_string()).filter(|s| !s.is_empty())),
-            (None, None) => (None, None),
-        };
+        let cname = self
+            .scan_status
+            .cur_cs
+            .map(|id| self.bound_prim_name(id).to_string())
+            .unwrap_or_else(|| String::from("citet"));
+        let star = self.consume_optional_star() || cname == "citefullauthor";
+        let (pre_note, post_note, _) = self.read_cite_optional_notes();
         let keys = self.read_braced_or_word_text();
+        let is_citealt = matches!(cname.as_str(), "citealt" | "Citealt");
+        let is_num = self.is_numeric_natbib_mode();
+
         let mut parts = Vec::new();
         let mut first_key: Option<String> = None;
         for k in keys.split(',') {
@@ -191,22 +1180,58 @@ impl<'a> TexVm<'a> {
             if first_key.is_none() {
                 first_key = Some(kt.to_string());
             }
-            let next_id = self.citations.len() + 1;
-            let num_id = *self.citations.entry(kt.to_string()).or_insert(next_id);
-            let custom = self.citation_labels.get(kt).cloned();
-            let (author_s, year_s) =
-                Self::extract_author_year_from_cite(kt, custom.as_deref(), num_id);
+            let entry = self.resolve_cite_entry(kt);
+            let (author_s, year_s, num_s) = match entry {
+                ResolvedCite::Natbib {
+                    num,
+                    short_author,
+                    year,
+                    full_author,
+                } => {
+                    let a = if star && !full_author.is_empty() {
+                        full_author
+                    } else {
+                        short_author
+                    };
+                    let y = if year.is_empty() {
+                        num.to_string()
+                    } else {
+                        year
+                    };
+                    (a, y, num.to_string())
+                }
+                ResolvedCite::Manual { num, label } => {
+                    let (a, y) = Self::extract_author_year_from_cite(kt, Some(&label), num);
+                    (a, y, label)
+                }
+                ResolvedCite::Numeric { num } => {
+                    let (a, y) = Self::extract_author_year_from_cite(kt, None, num);
+                    (a, y, num.to_string())
+                }
+            };
             match prim {
                 PrimId::CiteAuthor => parts.push(author_s),
                 PrimId::CiteYear => parts.push(year_s),
                 _ => {
-                    let bracket_part = match (&pre_note, &post_note) {
-                        (Some(pre), Some(pn)) => format!("[{pre} {year_s}, {pn}]"),
-                        (Some(pre), None) => format!("[{pre} {year_s}]"),
-                        (None, Some(pn)) => format!("[{year_s}, {pn}]"),
-                        (None, None) => format!("[{year_s}]"),
-                    };
-                    parts.push(format!("{author_s} {bracket_part}"));
+                    let tag = if is_num { &num_s } else { &year_s };
+                    if is_citealt {
+                        let tail = match (&pre_note, &post_note) {
+                            (Some(pre), Some(pn)) => format!("{pre} {tag}, {pn}"),
+                            (Some(pre), None) => format!("{pre} {tag}"),
+                            (None, Some(pn)) => format!("{tag}, {pn}"),
+                            (None, None) => tag.clone(),
+                        };
+                        parts.push(format!("{author_s} {tail}"));
+                    } else {
+                        let (op, cl) = self.cite_delims(!is_num);
+                        let bracket_part = match (&pre_note, &post_note) {
+                            (Some(pre), Some(pn)) => format!("{op}{pre} {tag}, {pn}{cl}"),
+                            (Some(pre), None) => format!("{op}{pre} {tag}{cl}"),
+                            (None, Some(pn)) => format!("{op}{tag}, {pn}{cl}"),
+                            (None, None) => format!("{op}{tag}{cl}"),
+                        };
+                        parts.push(format!("{author_s} {bracket_part}"));
+                    }
                 }
             }
         }
@@ -505,10 +1530,27 @@ impl<'a> TexVm<'a> {
         match name.as_str() {
             "bibpunct" => {
                 let _ = self.try_read_bracket_tokens();
-                for _ in 0..6 {
-                    let _ = self.read_macro_arg();
+                let open_t = self.read_macro_arg();
+                let _close_t = self.read_macro_arg();
+                let _sep_t = self.read_macro_arg();
+                let style_t = self.read_macro_arg();
+                let _yrsep_t = self.read_macro_arg();
+                let _common_t = self.read_macro_arg();
+                let open_s = self.tokens_to_plain_text(&open_t);
+                let style_s = self.tokens_to_plain_text(&style_t);
+                let mut cur = self.cite_state();
+                match style_s.trim() {
+                    "n" | "s" => cur = (cur & !CITE_MODE_MASK) | CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT,
+                    "a" => cur = (cur & !CITE_MODE_MASK) | CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT,
+                    _ => {}
                 }
-                self.approximate(span, "\\bibpunct: citation punctuation settings ignored");
+                let eff_ay = (cur & CITE_MODE_MASK) == CITE_MODE_AUTHORYEAR;
+                if (eff_ay && open_s.trim() == "[") || (!eff_ay && open_s.trim() == "(") {
+                    cur |= CITE_FLAG_ALT_DELIM;
+                } else if (eff_ay && open_s.trim() == "(") || (!eff_ay && open_s.trim() == "[") {
+                    cur &= !CITE_FLAG_ALT_DELIM;
+                }
+                self.set_cite_state(cur);
             }
             "urldef" => {
                 let cmd_toks = self.read_macro_arg();
@@ -592,13 +1634,33 @@ impl<'a> TexVm<'a> {
             }
             _ => {
                 let _ = self.try_read_bracket_tokens();
-                let _ = self.read_macro_arg();
+                let arg = self.read_macro_arg();
                 if name == "setcitestyle" {
-                    self.approximate(span, "\\setcitestyle: citation style ignored");
+                    let s = self.tokens_to_plain_text(&arg);
+                    self.apply_cite_style_options(&s, true);
                 }
             }
         }
         None
+    }
+
+    pub(in crate::vm) fn eval_wave3_bib_expand(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Vec<Token> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "bibinfo" | "bibfield" => {
+                let _field = self.read_macro_arg();
+                self.read_macro_arg()
+            }
+            "harvardand" => Self::str_to_other_tokens("and", span),
+            "harvardyearleft" => Self::str_to_other_tokens("(", span),
+            "harvardyearright" => Self::str_to_other_tokens(")", span),
+            "EndOfBibitem" => Vec::new(),
+            _ => Vec::new(),
+        }
     }
 
     pub(in crate::vm) fn handle_wave3_bib_astro_cmd(
@@ -608,18 +1670,18 @@ impl<'a> TexVm<'a> {
     ) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
-            "biboptions"
-            | "citestyle"
-            | "shortcites"
+            "biboptions" | "citestyle" => {
+                let arg = self.read_macro_arg();
+                let s = self.tokens_to_plain_text(&arg);
+                self.apply_cite_style_options(&s, true);
+            }
+            "shortcites"
             | "mciteSetBstSublistMode"
             | "mciteSetBstMaxWidthForm"
             | "mcitedefaultmidpunct"
             | "mcitedefaultseppunct"
             | "mcitedefaultendpunct" => {
                 let _ = self.read_macro_arg();
-                if matches!(name.as_str(), "biboptions" | "citestyle") {
-                    self.approximate(span, format!("\\{name}: citation style ignored"));
-                }
             }
             "mciteSetBstMidEndSepPunct" => {
                 let _ = self.read_macro_arg();
@@ -643,19 +1705,35 @@ impl<'a> TexVm<'a> {
                 return self.dispatch_primitive(PrimId::Cite, c_id, span);
             }
             "harvarditem" => {
-                let _abbr = self.try_read_bracket_tokens();
-                let full = self.read_braced_or_word_text();
-                let year = self.read_braced_or_word_text();
+                let abbr = self
+                    .try_read_bracket_tokens()
+                    .map(|t| Self::collapse_bib_ws(&self.tokens_to_plain_text(&t)));
+                let full = Self::collapse_bib_ws(&self.read_braced_or_word_text());
+                let year = Self::collapse_bib_ws(&self.read_braced_or_word_text());
                 let key = self.read_braced_or_word_text();
                 let kt = key.trim().to_string();
-                let next_id = self.citations.len() + 1;
-                let id = *self.citations.entry(kt.clone()).or_insert(next_id);
-                let clean_lbl = format!("{} ({})", full.trim(), year.trim());
-                self.citation_labels.insert(kt.clone(), clean_lbl);
-                let marker = format!("[{id}]");
+                let seq = (self.eqtb.count(CountReg::ENUM_IV) + 1).max(1) as usize;
+                self.eqtb.set_count(CountReg::ENUM_IV, seq as i32, false);
+                self.citations.insert(kt.clone(), seq);
+                let short = abbr.filter(|s| !s.is_empty()).unwrap_or_else(|| full.clone());
+                self.citation_labels.insert(
+                    kt.clone(),
+                    Self::encode_natbib_meta(seq, &short, &year, &full),
+                );
+                let ig_id = self.interner.intern("ignorespaces");
+                self.push_tokens(vec![Token::new(TokenKind::ControlSeq(ig_id), span)]);
+                let is_num = self.is_numeric_natbib_mode();
+                if is_num {
+                    return Some(StomachCommand::ListItem {
+                        marker: format!("[{seq}]"),
+                        indent: Scaled::from_pt_f64(self.numeric_bib_indent_pt()),
+                        dest: Some(format!("cite:{kt}")),
+                        span,
+                    });
+                }
                 return Some(StomachCommand::ListItem {
-                    marker,
-                    indent: Scaled::from_pt_f64(24.0),
+                    marker: String::new(),
+                    indent: Scaled::ZERO,
                     dest: Some(format!("cite:{kt}")),
                     span,
                 });
@@ -1269,6 +2347,120 @@ impl<'a> TexVm<'a> {
         })
     }
 
+    pub(in crate::vm) fn normalize_href_url(raw_url: &str) -> String {
+        let trimmed = raw_url.trim();
+        if let Some(rest) = trimmed.strip_prefix("\\doibase") {
+            let doi = rest
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .trim();
+            return format!("http://dx.doi.org/{doi}");
+        }
+        trimmed.to_string()
+    }
+
+    pub(in crate::vm) fn emit_hyperlink_with_tokens(
+        &mut self,
+        target: LinkTarget,
+        body_toks: Vec<Token>,
+        color_rgba: u32,
+        typewriter: bool,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let has_math = body_toks.iter().any(|t| match t.kind {
+            TokenKind::Char {
+                cat: CatCode::MathShift,
+                ..
+            } => true,
+            TokenKind::ControlSeq(id) => matches!(self.interner.resolve(id), "(" | "ensuremath"),
+            _ => false,
+        });
+        let end_id = self.interner.intern("__ferritex_endlink");
+        let mut seq = Vec::with_capacity(body_toks.len() + 10);
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        ));
+        if typewriter {
+            let tt_id = self.interner.intern("ttfamily");
+            seq.push(Token::new(TokenKind::ControlSeq(tt_id), span));
+        }
+        if self.hyperref_cfg.colorlinks {
+            let color_id = self.interner.intern("color");
+            let hex = format!(
+                "#{:02x}{:02x}{:02x}",
+                (color_rgba >> 24) & 0xff,
+                (color_rgba >> 16) & 0xff,
+                (color_rgba >> 8) & 0xff
+            );
+            seq.push(Token::new(TokenKind::ControlSeq(color_id), span));
+            seq.push(Token::new(
+                TokenKind::Char {
+                    ch: '{',
+                    cat: CatCode::BeginGroup,
+                },
+                span,
+            ));
+            seq.extend(Self::str_to_other_tokens(&hex, span));
+            seq.push(Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            ));
+        }
+        for mut tok in body_toks {
+            if !has_math {
+                if let TokenKind::Char {
+                    ch,
+                    cat: CatCode::Subscript | CatCode::Superscript,
+                } = tok.kind
+                {
+                    tok.kind = TokenKind::Char {
+                        ch,
+                        cat: CatCode::Other,
+                    };
+                }
+            }
+            seq.push(tok);
+        }
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        seq.push(Token::new(TokenKind::ControlSeq(end_id), span));
+        self.push_tokens(seq);
+        self.in_hmode_hint = true;
+
+        let border = if self.hyperref_cfg.colorlinks {
+            None
+        } else {
+            Some(color_rgba)
+        };
+        let target = match target {
+            LinkTarget::ExternalUrl(mut u) => {
+                if u.len() > 2048 {
+                    u.truncate(u.floor_char_boundary(2048));
+                }
+                LinkTarget::ExternalUrl(u)
+            }
+            other => other,
+        };
+        Some(StomachCommand::StartLink {
+            target,
+            border_rgba: border,
+            span,
+        })
+    }
+
     pub(in crate::vm) fn infer_kind_from_label_prefix(key: &str) -> String {
         let lower = key.to_ascii_lowercase();
         if lower.starts_with("sec:") || lower.starts_with("subsec:") {
@@ -1530,10 +2722,17 @@ impl<'a> TexVm<'a> {
         fallback_num: usize,
     ) -> (String, String) {
         if let Some(lbl) = custom_lbl {
-            if let Some((a, rest)) = lbl.split_once('(') {
-                let yr = rest.trim_end_matches(')').trim();
-                if !a.trim().is_empty() && !yr.is_empty() {
-                    return (a.trim().to_string(), yr.to_string());
+            if let Some((_, short_a, yr, _)) = Self::decode_natbib_meta(lbl) {
+                let y = if yr.is_empty() {
+                    fallback_num.to_string()
+                } else {
+                    yr.to_string()
+                };
+                return (short_a.to_string(), y);
+            }
+            if let Some((a, yr, _)) = Self::split_natbib_short_year_long(lbl, true) {
+                if !a.is_empty() && !yr.is_empty() {
+                    return (a, yr);
                 }
             }
             return (lbl.to_string(), fallback_num.to_string());

@@ -650,6 +650,19 @@ impl<'a> TexVm<'a> {
                 {
                     Ok(self.eval_wave4_imsart_expand(cs_id, tok.span))
                 }
+                Some(PrimId::Wave3BibAstroCmd)
+                    if matches!(
+                        self.bound_prim_name(cs_id),
+                        "bibinfo"
+                            | "bibfield"
+                            | "EndOfBibitem"
+                            | "harvardand"
+                            | "harvardyearleft"
+                            | "harvardyearright"
+                    ) =>
+                {
+                    Ok(self.eval_wave3_bib_expand(cs_id, tok.span))
+                }
                 Some(PrimId::Wave4KernelCmd)
                     if matches!(
                         self.bound_prim_name(cs_id),

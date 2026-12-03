@@ -546,6 +546,105 @@ impl StomachBuilder {
         self.try_ship_pages(eqtb, fonts, false);
     }
 
+    /// Layout `\item` and `\bibitem` (`thebibliography` numeric `[1]`, manual `[Knuth84]`, and
+    /// `natbib` author-year `\bibhang` hanging-indent items). Clamps `left_margin_extra` so an
+    /// oversized label can never crush continuation lines to a 1-word or negative column width.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn layout_list_item(
+        &mut self,
+        marker: &str,
+        indent: Scaled,
+        dest: Option<String>,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        self.flush_paragraph(eqtb, fonts, hyphen);
+        let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        // Measured from pdflatex: REVTeX (`cls_kind == 2`) and IEEEtran (`cls_kind == 1`) use
+        // `\itemsep = 0pt` in `thebibliography`; standard classes/lists use a compact item gap.
+        let vgap_pt = if is_bib_item && matches!(cls_kind, 1 | 2) {
+            0.0
+        } else {
+            3.0
+        };
+        if vgap_pt > 0.0 {
+            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(vgap_pt)), true, span);
+        }
+        if let Some(dname) = dest {
+            self.emit_destination(dname);
+        }
+
+        let hsize = eqtb.dimen(DimenReg::HSIZE);
+        let avail = (hsize - self.carryover.right_margin_extra).max(Scaled::from_pt_f64(72.0));
+        let max_bib_hang = Scaled::from_sp(avail.sp() / 4).max(Scaled::from_pt_f64(20.5556));
+
+        // Legacy fallback check in case a caller passed a raw `[Author(Year)...]` marker.
+        let legacy_natbib_ay = is_bib_item
+            && marker.starts_with('[')
+            && marker.ends_with(']')
+            && marker.contains('(')
+            && marker.contains(')');
+
+        if is_bib_item && (marker.is_empty() || legacy_natbib_ay) {
+            // `natbib.sty` author-year bibliography: flush-left first line, no `[...]` prefix,
+            // continuation lines indented by `\bibhang` (default `1em`, or customized via `\setlength`).
+            let cfg_hang = eqtb.skip(SkipReg::LATEX_BIBHANG).width;
+            let bibhang = if cfg_hang.sp() > 0 {
+                cfg_hang.min(max_bib_hang)
+            } else {
+                fonts.em_quad(eqtb.font()).min(max_bib_hang)
+            };
+            self.carryover.left_margin_extra = bibhang;
+            self.carryover.suppress_next_indent = true;
+            self.hlist.push(HItem::Kern {
+                width: -bibhang,
+                explicit: true,
+            });
+            return;
+        }
+
+        let left_margin = if is_bib_item {
+            indent.clamp(Scaled::from_pt_f64(12.0), max_bib_hang)
+        } else {
+            indent.min((avail - Scaled::from_pt_f64(36.0)).max(Scaled::ZERO))
+        };
+        self.carryover.left_margin_extra = left_margin;
+        self.carryover.suppress_next_indent = true;
+
+        if marker.is_empty() {
+            return;
+        }
+        let mbox = self.text_box(marker, eqtb.font(), eqtb.color_rgba(), span, fonts);
+        let labelsep = Scaled::from_pt_f64(5.0);
+        if mbox.width + labelsep <= left_margin {
+            self.hlist.push(HItem::Kern {
+                width: -(mbox.width + labelsep),
+                explicit: true,
+            });
+            self.hlist.push(HItem::Box(mbox));
+            self.hlist.push(HItem::Kern {
+                width: labelsep,
+                explicit: true,
+            });
+        } else {
+            // Oversized manual label (`\bibitem[AlphaEtAl2026...]{k}` or `\item[Long term]`):
+            // start flush at `x = 0` (`-left_margin`), draw the label + `\labelsep` inline on
+            // line 1, and wrap continuation lines cleanly at `left_margin` (matching `pdflatex`).
+            self.hlist.push(HItem::Kern {
+                width: -left_margin,
+                explicit: true,
+            });
+            self.hlist.push(HItem::Box(mbox));
+            self.hlist.push(HItem::Kern {
+                width: labelsep,
+                explicit: true,
+            });
+        }
+    }
+
     fn resolve_rich_inline_font(
         base_font: FontKey,
         style: ferritex_vm::vm::RichStyleKind,
