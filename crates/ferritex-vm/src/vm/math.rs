@@ -290,6 +290,19 @@ fn log_like(name: &str) -> Option<(bool, &'static str)> {
         "projlim" => (true, "proj\u{1}lim"),
         "argmin" => (true, "arg\u{1}min"),
         "argmax" => (true, "arg\u{1}max"),
+        "Tr" => (false, "Tr"),
+        "tr" => (false, "tr"),
+        "rank" => (false, "rank"),
+        "diag" => (false, "diag"),
+        "sgn" => (false, "sgn"),
+        "sign" => (false, "sign"),
+        "erf" => (false, "erf"),
+        "erfc" => (false, "erfc"),
+        "sech" => (false, "sech"),
+        "csch" => (false, "csch"),
+        "lcm" => (false, "lcm"),
+        "Var" => (false, "Var"),
+        "Cov" => (false, "Cov"),
         _ => return None,
     })
 }
@@ -498,6 +511,68 @@ fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
         "rbrack" => "]",
         "llbracket" => "[\\mkern-2.5mu[",
         "rrbracket" => "]\\mkern-2.5mu]",
+        "llangle" => "\\langle\\mkern-3mu\\langle",
+        "rrangle" => "\\rangle\\mkern-3mu\\rangle",
+        "mapsfrom" => "\\leftarrow\\mkern-3mu\\mapstochar",
+        "longmapsfrom" => "\\longleftarrow\\mkern-3mu\\mapstochar",
+        "Mapsto" => "\\mapstochar\\Rightarrow",
+        "dashrightarrow" | "dasharrow" => "\\mathrel{-\\mkern-3mu\\rightarrow}",
+        "dashleftarrow" => "\\mathrel{\\leftarrow\\mkern-3mu-}",
+        "iiiint" => "\\iint\\mkern-6mu\\iint",
+        "idotsint" => "\\intop\\cdots\\intop\\nolimits",
+        "ointclockwise" | "varointclockwise" | "ointctrclockwise" | "fint" => "\\oint",
+        "bigtimes" => "\\mathop{\\mathchar\"0202}",
+        "openone" => "{\\mathrm{1}}",
+        "dif" => "\\mathrm{d}",
+        "la" => "\\lesssim",
+        "ga" => "\\gtrsim",
+        "sun" => "\\odot",
+        "earth" => "\\oplus",
+        "degr" => "{}^{\\circ}",
+        "arcmin" => "{}'",
+        "arcsec" => "{}''",
+        "Perp" | "bigperp" | "indep" => "\\perp\\mkern-9mu\\perp",
+        // upgreek upright/slanted Greek fallbacks
+        "upalpha" => "\\alpha",
+        "upbeta" => "\\beta",
+        "upgamma" => "\\gamma",
+        "updelta" => "\\delta",
+        "upepsilon" => "\\epsilon",
+        "upvarepsilon" => "\\varepsilon",
+        "upzeta" => "\\zeta",
+        "upeta" => "\\eta",
+        "uptheta" => "\\theta",
+        "upvartheta" => "\\vartheta",
+        "upiota" => "\\iota",
+        "upkappa" => "\\kappa",
+        "uplambda" => "\\lambda",
+        "upmu" => "\\mu",
+        "upnu" => "\\nu",
+        "upxi" => "\\xi",
+        "uppi" => "\\pi",
+        "upvarpi" => "\\varpi",
+        "uprho" => "\\rho",
+        "upvarrho" => "\\varrho",
+        "upsigma" => "\\sigma",
+        "upvarsigma" => "\\varsigma",
+        "uptau" => "\\tau",
+        "upupsilon" => "\\upsilon",
+        "upphi" => "\\phi",
+        "upvarphi" => "\\varphi",
+        "upchi" => "\\chi",
+        "uppsi" => "\\psi",
+        "upomega" => "\\omega",
+        "Upgamma" => "\\Gamma",
+        "Updelta" => "\\Delta",
+        "Uptheta" => "\\Theta",
+        "Uplambda" => "\\Lambda",
+        "Upxi" => "\\Xi",
+        "Uppi" => "\\Pi",
+        "Upsigma" => "\\Sigma",
+        "Upupsilon" => "\\Upsilon",
+        "Upphi" => "\\Phi",
+        "Uppsi" => "\\Psi",
+        "Upomega" => "\\Omega",
         _ => return None,
     })
 }
@@ -1179,7 +1254,17 @@ impl<'a> TexVm<'a> {
             "vmatrix" => (ArrayKind::Array, Vec::new(), Some(pb("vert")), Some(pb("vert")), true),
             "Vmatrix" => (ArrayKind::Array, Vec::new(), Some(pb("Vert")), Some(pb("Vert")), true),
             "smallmatrix" => (ArrayKind::SmallMatrix, Vec::new(), None, None, false),
-            "cases" | "dcases" => (ArrayKind::Cases, Vec::new(), Some(pb("lbrace")), Some(Delimiter::NULL), false),
+            "cases" | "dcases" | "rcases" | "drcases" => (
+                ArrayKind::Cases,
+                Vec::new(),
+                if env.contains("rcases") { Some(Delimiter::NULL) } else { Some(pb("lbrace")) },
+                if env.contains("rcases") { Some(pb("rbrace")) } else { Some(Delimiter::NULL) },
+                false,
+            ),
+            "tikzcd" => {
+                let _ = self.try_read_bracket_tokens();
+                (ArrayKind::Array, Vec::new(), None, None, true)
+            }
             "aligned" | "alignedat" | "gathered" | "split" => {
                 let _ = self.try_read_bracket_tokens();
                 if env == "alignedat" {
@@ -1465,6 +1550,16 @@ impl<'a> TexVm<'a> {
                     self.skip_cr_options();
                 }
             }
+            "endaligned" | "endgathered" | "endlgathered" | "endrgathered" | "endsplit"
+            | "endequation" => {
+                if end
+                    .env
+                    .as_deref()
+                    .map_or(false, |e| format!("end{e}") == name)
+                {
+                    return Some(MathStop::EndEnv);
+                }
+            }
             "end" => {
                 let env = self.read_braced_or_word_text();
                 let env = env.trim();
@@ -1690,6 +1785,20 @@ impl<'a> TexVm<'a> {
             }
             "nobreak" => l.push(MathItem::Penalty(10_000)),
             "allowbreak" => l.push(MathItem::Penalty(0)),
+            "break" => l.push(MathItem::Penalty(-10_000)),
+            "mspace" => {
+                let arg = self.read_braced_or_word_text();
+                self.push_scantokens_str(&format!("\\mskip {}\\relax}}", arg.trim()), span);
+                let items = self.scan_math_group(st);
+                l.items.extend(items);
+            }
+            "leftroot" | "uproot" => {
+                if self.peek_is_begin_group() {
+                    let _ = self.read_macro_arg();
+                } else {
+                    let _ = self.read_integer();
+                }
+            }
             "nonscript" => l.push(MathItem::Glue {
                 spec: GlueSpec::ZERO,
                 kind: MathGlueKind::NonScript,
@@ -1958,14 +2067,22 @@ impl<'a> TexVm<'a> {
             "mathrm" => self.math_alphabet(fam::RM as i32, l, st, span),
             "mathnormal" => self.math_alphabet(fam::MI as i32, l, st, span),
             "mathcal" => self.math_alphabet(fam::SY as i32, l, st, span),
-            "mathbb" | "mathbbm" | "mathds" | "bbold" => self.math_alphabet(fam::AMSB as i32, l, st, span),
+            "mathbb" | "mathbbm" | "mathds" | "bbold" | "Bbb" => self.math_alphabet(fam::AMSB as i32, l, st, span),
             "mathbf" => self.math_alphabet(fam::BF as i32, l, st, span),
             "mathit" => self.math_alphabet(fam::IT as i32, l, st, span),
             "mathsf" => self.math_alphabet(fam::SF as i32, l, st, span),
             "mathtt" => self.math_alphabet(fam::TT as i32, l, st, span),
-            "mathfrak" => self.math_alphabet(fam::FRAK as i32, l, st, span),
-            "mathscr" => self.math_alphabet(fam::SCR as i32, l, st, span),
+            "mathfrak" | "frak" => self.math_alphabet(fam::FRAK as i32, l, st, span),
+            "mathscr" | "scr" => self.math_alphabet(fam::SCR as i32, l, st, span),
             "bold" => self.math_alphabet(fam::BF as i32, l, st, span),
+            "vb" | "va" | "vu" => {
+                let _ = self.consume_optional_star();
+                let saved = st.bold;
+                st.bold = true;
+                let f = self.scan_math_field(st);
+                st.bold = saved;
+                l.noad(NoadKind::Ord, f, span);
+            }
             "lefteqn" => self.math_comp(NoadKind::Ord, l, st, span),
             "rm" | "rmfamily" | "upshape" | "normalfont" | "mdseries" => st.fam = fam::RM as i32,
             "bf" | "bfseries" => st.fam = fam::BF as i32,
@@ -2008,7 +2125,242 @@ impl<'a> TexVm<'a> {
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
+            "raisebox" => {
+                let _ = self.read_macro_arg();
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_bracket_tokens();
+                let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            "makebox" | "framebox" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_bracket_tokens();
+                let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            "parbox" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+                let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            "scalebox" => {
+                let _ = self.read_macro_arg();
+                let _ = self.try_read_bracket_tokens();
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "resizebox" => {
+                let _ = self.consume_optional_star();
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "rotatebox" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "llap" | "rlap" => {
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "mathpalette" => {
+                let cmd = self.read_macro_arg();
+                let arg = self.read_macro_arg();
+                let mut toks = cmd;
+                toks.extend(Self::str_to_tokens("{\\textstyle}{", span));
+                toks.extend(arg);
+                toks.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                let items = self.scan_tokens_as_group(toks, st);
+                l.items.extend(items);
+            }
+            "scalerel" | "stretchrel" => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let a = self.scan_math_field(st);
+                let _b = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, a, span);
+            }
             // ---- accents ----
+            "Hat" | "Check" | "Tilde" | "Acute" | "Grave" | "Dot" | "Ddot" | "Breve" | "Bar"
+            | "Vec" | "widebar" | "overbar" | "vv" => {
+                let mapped = match name.as_str() {
+                    "Hat" => "hat",
+                    "Check" => "check",
+                    "Tilde" => "tilde",
+                    "Acute" => "acute",
+                    "Grave" => "grave",
+                    "Dot" => "dot",
+                    "Ddot" => "ddot",
+                    "Breve" => "breve",
+                    "Vec" | "vv" => "vec",
+                    _ => "bar",
+                };
+                if name == "vv" {
+                    let _ = self.consume_optional_star();
+                }
+                let code = lookup(MATH_ACCENTS, mapped).unwrap_or(0x7016) as u32;
+                let (_, c) = resolve_mathchar(code, st);
+                self.math_comp(NoadKind::Accent(c), l, st, span);
+            }
+            "dddot" | "ddddot" => {
+                let base = self.scan_math_field(st);
+                let count = if name == "ddddot" { 4 } else { 3 };
+                let dots: Vec<MathItem> = (0..count)
+                    .map(|_| MathItem::ord_char(MathChar::new(fam::RM, b'.'), span))
+                    .collect();
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                op.sup = MathField::List(dots);
+                l.noad(NoadKind::Ord, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "accentset" | "underaccent" => {
+                let acc = self.scan_math_field(st);
+                let base = self.scan_math_field(st);
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                if name == "underaccent" {
+                    op.sub = acc;
+                } else {
+                    op.sup = acc;
+                }
+                l.noad(NoadKind::Ord, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "undertilde" | "utilde" => {
+                let base = self.scan_math_field(st);
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                op.sub = char_field(fam::SY, 0x18);
+                l.noad(NoadKind::Ord, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "buildrel" => {
+                let mut top_toks = Vec::new();
+                let mut depth = 0i32;
+                while let Some(t) = self.next_raw_token() {
+                    match t.kind {
+                        TokenKind::Char { cat: CatCode::BeginGroup, .. } => depth += 1,
+                        TokenKind::Char { cat: CatCode::EndGroup, .. } => depth = (depth - 1).max(0),
+                        TokenKind::ControlSeq(cid) if depth == 0 && self.interner.resolve(cid) == "over" => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                    top_toks.push(t);
+                }
+                let top = collapse_field(self.scan_tokens_as_group(top_toks, st));
+                let base = self.scan_math_field(st);
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                op.sup = top;
+                l.noad(NoadKind::Rel, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "sideset" => {
+                let pre = self.scan_math_field(st);
+                let post = self.scan_math_field(st);
+                let op = self.scan_math_field(st);
+                if !pre.is_empty() {
+                    l.noad(NoadKind::Ord, pre, span);
+                }
+                l.noad(NoadKind::Op(Limits::Limits), op, span);
+                if !post.is_empty() {
+                    l.noad(NoadKind::Ord, post, span);
+                }
+            }
+            "prescript" => {
+                let sup = self.scan_math_field(st);
+                let sub = self.scan_math_field(st);
+                let arg = self.scan_math_field(st);
+                let mut pre = Noad::new(NoadKind::Ord, MathField::Empty, span);
+                pre.sup = sup;
+                pre.sub = sub;
+                l.push(MathItem::Noad(pre));
+                l.noad(NoadKind::Ord, arg, span);
+            }
+            "centernot" => {
+                let (_, not_c) = resolve_mathchar(0x3236, st);
+                l.noad(NoadKind::Rel, MathField::Char(not_c), span);
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Rel, f, span);
+            }
+            "mathlarger" | "mathsmaller" | "larger" | "smaller" => {
+                let _ = self.try_read_bracket_tokens();
+                if matches!(name.as_str(), "mathlarger" | "mathsmaller") {
+                    let f = self.scan_math_field(st);
+                    l.noad(NoadKind::Ord, f, span);
+                }
+            }
+            "qed" | "qedhere" | "IEEEQED" | "IEEEQEDclosed" | "IEEEQEDopen" => {
+                let (_, sq) = resolve_mathchar(0x0403, st);
+                l.noad(NoadKind::Ord, MathField::Char(sq), span);
+            }
+            "Set" | "Braket" | "Bra" | "Ket" => {
+                let body = self.read_macro_arg();
+                let (open_s, close_s) = match name.as_str() {
+                    "Set" => ("\\left\\{", "\\right\\}"),
+                    "Bra" => ("\\left\\langle ", "\\right\\rvert"),
+                    "Ket" => ("\\left\\lvert ", "\\right\\rangle"),
+                    _ => ("\\left\\langle ", "\\right\\rangle"),
+                };
+                let mut expanded_mid = Vec::with_capacity(body.len() + 8);
+                let mut d = 0i32;
+                let mid_id = self.interner.intern("middle");
+                for t in body {
+                    match t.kind {
+                        TokenKind::Char { cat: CatCode::BeginGroup, .. } => {
+                            d += 1;
+                            expanded_mid.push(t);
+                        }
+                        TokenKind::Char { cat: CatCode::EndGroup, .. } => {
+                            d = (d - 1).max(0);
+                            expanded_mid.push(t);
+                        }
+                        TokenKind::Char { ch: '|', .. } if d == 0 && matches!(name.as_str(), "Set" | "Braket") => {
+                            expanded_mid.push(Token::new(TokenKind::ControlSeq(mid_id), t.span));
+                            expanded_mid.push(t);
+                        }
+                        _ => expanded_mid.push(t),
+                    }
+                }
+                let mut full = self.tokenize_tex_snippet(open_s, span);
+                full.extend(expanded_mid);
+                full.extend(self.tokenize_tex_snippet(close_s, span));
+                let items = self.scan_tokens_as_group(full, st);
+                l.items.extend(items);
+            }
+            "xymatrix" => {
+                // Skip optional `@R=...`, `@C=...`, `@1`, `@!0` spacing specs before `{`.
+                let mut guard = 0usize;
+                while guard < 64 && !self.peek_is_begin_group() {
+                    guard += 1;
+                    let Some(t) = self.next_raw_token() else {
+                        break;
+                    };
+                    if self.is_begin_group_token(&t) {
+                        self.back_input(t);
+                        break;
+                    }
+                }
+                if self.peek_is_begin_group() {
+                    let _ = self.next_expanded_token();
+                    let rows = self.scan_math_rows(None, st);
+                    let mut arr = self.new_math_array(ArrayKind::Array, rows, Vec::new(), true);
+                    arr.col_sep = Scaled::from_pt_int(14);
+                    l.noad(NoadKind::Ord, MathField::Array(Box::new(arr)), span);
+                }
+            }
+            "ar" => {
+                self.scan_xypic_arrow(l, st, span);
+            }
+            "arrow" | "rar" | "lar" | "dar" | "uar" | "drar" | "urar" | "dlar" | "ular" => {
+                self.scan_tikzcd_arrow(&name, l, st, span);
+            }
             n if lookup(MATH_ACCENTS, n).is_some() => {
                 let code = lookup(MATH_ACCENTS, n).unwrap_or(0) as u32;
                 let (_, c) = resolve_mathchar(code, st);
@@ -2088,7 +2440,8 @@ impl<'a> TexVm<'a> {
             }
             "xrightarrow" | "xleftarrow" | "xleftrightarrow" | "xRightarrow" | "xLeftarrow"
             | "xLeftrightarrow" | "xhookrightarrow" | "xhookleftarrow" | "xmapsto"
-            | "xrightleftharpoons" => {
+            | "xrightleftharpoons" | "xLongleftarrow" | "xLongrightarrow"
+            | "xLongleftrightarrow" | "xlongequal" => {
                 let sub_opt = self
                     .try_read_bracket_tokens()
                     .map(|t| collapse_field(self.scan_tokens_as_group(t, st)));
@@ -2096,9 +2449,10 @@ impl<'a> TexVm<'a> {
                 let arrow_sym = match name.as_str() {
                     "xleftarrow" | "xhookleftarrow" => MathChar::new(fam::SY, 0x20),
                     "xleftrightarrow" => MathChar::new(fam::SY, 0x24),
-                    "xRightarrow" => MathChar::new(fam::SY, 0x29),
-                    "xLeftarrow" => MathChar::new(fam::SY, 0x28),
-                    "xLeftrightarrow" => MathChar::new(fam::SY, 0x2C),
+                    "xRightarrow" | "xLongrightarrow" => MathChar::new(fam::SY, 0x29),
+                    "xLeftarrow" | "xLongleftarrow" => MathChar::new(fam::SY, 0x28),
+                    "xLeftrightarrow" | "xLongleftrightarrow" => MathChar::new(fam::SY, 0x2C),
+                    "xlongequal" => MathChar::new(fam::RM, b'='),
                     _ => MathChar::new(fam::SY, 0x21),
                 };
                 let mut op = Noad::new(
@@ -2167,17 +2521,25 @@ impl<'a> TexVm<'a> {
                 self.push_scantokens_str(&matrix_src, span);
             }
             // ---- delimiters ----
-            "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
-            | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
+            "big" | "Big" | "bigg" | "Bigg" | "biggg" | "Biggg" | "bigl" | "Bigl" | "biggl"
+            | "Biggl" | "bigggl" | "Bigggl" | "bigr" | "Bigr" | "biggr" | "Biggr" | "bigggr"
+            | "Bigggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
                 let base = name.trim_end_matches(['l', 'r', 'm']);
                 let base = if base.is_empty() { "big" } else { base };
                 let (permille, kernel) = match base {
                     "Big" => (1500, 11.5),
                     "bigg" => (2000, 14.5),
-                    "Bigg" => (2500, 17.5),
+                    "Bigg" | "biggg" | "Biggg" => (2500, 17.5),
                     _ => (1000, 8.5),
                 };
-                let d = self.scan_math_delimiter();
+                // In latex.ltx / amsmath.sty, `\Big` & co. are 1-argument macros (`\Big{\langle}`
+                // as well as `\Big\langle`).
+                let d = if self.peek_is_begin_group() {
+                    let grp = self.read_macro_arg();
+                    self.delimiter_from_tokens(grp)
+                } else {
+                    self.scan_math_delimiter()
+                };
                 let big = MathField::Big(BigDelimiter {
                     delim: d,
                     ams_factor_permille: if ams { permille } else { 0 },
@@ -2210,15 +2572,18 @@ impl<'a> TexVm<'a> {
                     l.noad(NoadKind::Inner, MathField::List(items), span);
                 }
             }
-            "vdots" | "ddots" => {
+            "vdots" | "ddots" | "iddots" | "adots" | "Ddots" => {
                 l.noad(
-                    if name == "ddots" { NoadKind::Inner } else { NoadKind::Ord },
-                    MathField::Dots(name == "ddots"),
+                    if name == "vdots" { NoadKind::Ord } else { NoadKind::Inner },
+                    MathField::Dots(name != "vdots"),
                     span,
                 );
             }
             // ---- phantoms ----
             "phantom" | "vphantom" | "hphantom" | "smash" | "mathstrut" => {
+                if name == "smash" {
+                    let _ = self.try_read_bracket_tokens();
+                }
                 let list = if name == "mathstrut" {
                     vec![MathItem::noad(NoadKind::Open, char_field(0, b'('), span)]
                 } else {
@@ -2268,6 +2633,9 @@ impl<'a> TexVm<'a> {
                 let env = env.trim().to_string();
                 self.math_environment(&env, l, st, span);
             }
+            "aligned" | "gathered" | "lgathered" | "rgathered" | "split" => {
+                self.math_environment(&name, l, st, span);
+            }
             "substack" => {
                 // `\subarray{c}#1\endsubarray`: the rows of the braced argument.
                 if self.peek_is_begin_group() {
@@ -2293,6 +2661,26 @@ impl<'a> TexVm<'a> {
                 st.tag = RowTag::Tag(t.trim().to_string(), star);
             }
             "nonumber" | "notag" => st.tag = RowTag::NoTag,
+            "raisetag" => {
+                let _ = self.read_macro_arg();
+            }
+            "stackMath" | "stackText" => {}
+            "ensurestackMath" => {
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "stackon" | "stackunder" | "stackanchor" => {
+                let _ = self.try_read_bracket_tokens();
+                let base = self.scan_math_field(st);
+                let other = self.scan_math_field(st);
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                if name == "stackon" {
+                    op.sup = other;
+                } else {
+                    op.sub = other;
+                }
+                l.noad(NoadKind::Ord, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
             // `\/` in math is a kern of width zero (§1112).
             "/" => l.push(MathItem::Kern {
                 width: Scaled::ZERO,
@@ -2461,7 +2849,9 @@ impl<'a> TexVm<'a> {
                     composite(&name, ams)
                 };
                 if let Some(src) = comp {
-                    self.push_scantokens_str(src, span);
+                    self.push_scantokens_str(&format!("{src}}}"), span);
+                    let items = self.scan_math_group(st);
+                    l.items.extend(items);
                     return None;
                 }
                 match self.eqtb.cs(id) {
@@ -2891,6 +3281,232 @@ impl<'a> TexVm<'a> {
             toks.push(t);
         }
         self.scan_tokens_as_group(toks, st)
+    }
+
+    /// Parse `xy`-pic `\ar@[style][dir]^{sup}_{sub}` inside `\xymatrix{...}` or math mode.
+    fn scan_xypic_arrow(&mut self, l: &mut MList, st: &mut MathState, span: SourceSpan) {
+        let mut dir = String::new();
+        let mut sup_items: Vec<MathItem> = Vec::new();
+        let mut sub_items: Vec<MathItem> = Vec::new();
+        let mut guard = 0usize;
+
+        while guard < 64 {
+            guard += 1;
+            let Some(tok) = self.next_raw_token() else {
+                break;
+            };
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => continue,
+                TokenKind::Char { ch: '@', .. } => {
+                    let Some(m) = self.next_raw_token() else {
+                        break;
+                    };
+                    if self.is_begin_group_token(&m) {
+                        let _ = self.read_balanced_group_already_opened();
+                    } else if let TokenKind::Char { ch, .. } = m.kind {
+                        let close = match ch {
+                            '/' => Some('/'),
+                            '(' => Some(')'),
+                            '<' => Some('>'),
+                            _ => None,
+                        };
+                        if let Some(cl) = close {
+                            let mut d = 0i32;
+                            while let Some(t2) = self.next_raw_token() {
+                                match t2.kind {
+                                    TokenKind::Char { cat: CatCode::BeginGroup, .. } => d += 1,
+                                    TokenKind::Char { cat: CatCode::EndGroup, .. } => d = (d - 1).max(0),
+                                    TokenKind::Char { ch: c2, .. } if c2 == cl && d == 0 => break,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                TokenKind::Char { ch: '[', .. } => {
+                    let mut d = 0i32;
+                    let mut buf = String::new();
+                    while let Some(t2) = self.next_raw_token() {
+                        match t2.kind {
+                            TokenKind::Char { cat: CatCode::BeginGroup, .. } => d += 1,
+                            TokenKind::Char { cat: CatCode::EndGroup, .. } => d = (d - 1).max(0),
+                            TokenKind::Char { ch: ']', .. } if d == 0 => break,
+                            TokenKind::Char { ch: c2, .. } if !c2.is_whitespace() => buf.push(c2),
+                            _ => {}
+                        }
+                    }
+                    dir = buf;
+                }
+                TokenKind::Char { ch: '"', .. } => {
+                    while let Some(t2) = self.next_raw_token() {
+                        if matches!(t2.kind, TokenKind::Char { ch: '"', .. }) {
+                            break;
+                        }
+                    }
+                }
+                TokenKind::Char {
+                    cat: CatCode::Superscript | CatCode::Subscript,
+                    ..
+                }
+                | TokenKind::Char { ch: '^' | '_' | '|', .. } => {
+                    let is_sub = matches!(
+                        tok.kind,
+                        TokenKind::Char { cat: CatCode::Subscript, .. }
+                            | TokenKind::Char { ch: '_', .. }
+                    );
+                    // Optional xy-pic label placement modifier: `-`, `.`, `!`, or `(0.5)`
+                    loop {
+                        let Some(p) = self.next_raw_token() else {
+                            break;
+                        };
+                        match p.kind {
+                            TokenKind::Char { cat: CatCode::Space, .. } => continue,
+                            TokenKind::Char { ch: '-' | '.' | '!', .. } => continue,
+                            TokenKind::Char { ch: '(', .. } => {
+                                while let Some(t2) = self.next_raw_token() {
+                                    if matches!(t2.kind, TokenKind::Char { ch: ')', .. }) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {
+                                self.back_input(p);
+                                break;
+                            }
+                        }
+                    }
+                    // Read the label token or braced group
+                    let mut lbl_toks = Vec::new();
+                    while let Some(lt) = self.next_raw_token() {
+                        if matches!(lt.kind, TokenKind::Char { cat: CatCode::Space, .. }) {
+                            continue;
+                        }
+                        if self.is_begin_group_token(&lt) {
+                            lbl_toks = self.read_balanced_group_already_opened();
+                        } else {
+                            lbl_toks.push(lt);
+                        }
+                        break;
+                    }
+                    if !lbl_toks.is_empty() {
+                        let scanned = self.scan_tokens_as_group(lbl_toks, st);
+                        if is_sub {
+                            sub_items.extend(scanned);
+                        } else {
+                            sup_items.extend(scanned);
+                        }
+                    }
+                }
+                _ => {
+                    self.back_input(tok);
+                    break;
+                }
+            }
+        }
+
+        let is_right = !dir.is_empty() && dir.chars().all(|c| c == 'r');
+        let is_left = !dir.is_empty() && dir.chars().all(|c| c == 'l');
+        if is_right || is_left {
+            let sym = if is_left {
+                MathChar::new(fam::SY, 0x20)
+            } else {
+                MathChar::new(fam::SY, 0x21)
+            };
+            let mut op = Noad::new(NoadKind::Op(Limits::Limits), MathField::Char(sym), span);
+            if !sup_items.is_empty() {
+                op.sup = collapse_field(sup_items);
+            }
+            if !sub_items.is_empty() {
+                op.sub = collapse_field(sub_items);
+            }
+            l.noad(NoadKind::Rel, MathField::List(vec![MathItem::Noad(op)]), span);
+        } else {
+            if !sup_items.is_empty() || !sub_items.is_empty() {
+                let mut op = Noad::new(NoadKind::Ord, MathField::Empty, span);
+                if !sup_items.is_empty() {
+                    op.sup = collapse_field(sup_items);
+                }
+                if !sub_items.is_empty() {
+                    op.sub = collapse_field(sub_items);
+                }
+                l.push(MathItem::Noad(op));
+            }
+        }
+    }
+
+    /// Parse `tikz-cd` `\arrow[...]` / `\arrow{r}{f}` / `\rar[...]` inside `tikzcd` or math mode.
+    fn scan_tikzcd_arrow(&mut self, cmd: &str, l: &mut MList, st: &mut MathState, span: SourceSpan) {
+        let mut is_left = cmd.starts_with('l');
+        let mut is_right = cmd.starts_with('r') || cmd == "arrow";
+        let mut label_toks: Vec<Token> = Vec::new();
+
+        if let Some(opt_toks) = self.try_read_bracket_tokens() {
+            let opt_txt = self.tokens_to_plain_text(&opt_toks);
+            for part in opt_txt.split(',') {
+                let t = part.trim();
+                if t == "l" || t == "ll" || t == "leftarrow" {
+                    is_left = true;
+                    is_right = false;
+                } else if !t.is_empty() && t.chars().all(|c| matches!(c, 'd' | 'u')) {
+                    is_left = false;
+                    is_right = false;
+                }
+            }
+            // Extract quoted `"label"` tokens from `[r, "f"']` if present
+            let mut in_q = false;
+            for t in opt_toks {
+                if matches!(t.kind, TokenKind::Char { ch: '"', .. }) {
+                    if in_q {
+                        break;
+                    }
+                    in_q = true;
+                    continue;
+                }
+                if in_q {
+                    label_toks.push(t);
+                }
+            }
+        }
+
+        if cmd == "arrow" && self.peek_is_begin_group() {
+            let dir_toks = self.read_macro_arg();
+            let d_s = self.tokens_to_plain_text(&dir_toks);
+            let dt = d_s.trim();
+            is_left = !dt.is_empty() && dt.chars().all(|c| c == 'l');
+            is_right = !dt.is_empty() && dt.chars().all(|c| c == 'r');
+            let _ = self.try_read_bracket_tokens();
+            if self.peek_is_begin_group() {
+                label_toks = self.read_macro_arg();
+                let _ = self.try_read_bracket_tokens();
+            }
+        }
+
+        let sup_items = if label_toks.is_empty() {
+            Vec::new()
+        } else {
+            self.scan_tokens_as_group(label_toks, st)
+        };
+
+        if is_right || is_left {
+            let sym = if is_left {
+                MathChar::new(fam::SY, 0x20)
+            } else {
+                MathChar::new(fam::SY, 0x21)
+            };
+            let mut op = Noad::new(NoadKind::Op(Limits::Limits), MathField::Char(sym), span);
+            if !sup_items.is_empty() {
+                op.sup = collapse_field(sup_items);
+            }
+            l.noad(NoadKind::Rel, MathField::List(vec![MathItem::Noad(op)]), span);
+        } else if !sup_items.is_empty() {
+            let mut op = Noad::new(NoadKind::Ord, MathField::Empty, span);
+            op.sup = collapse_field(sup_items);
+            l.push(MathItem::Noad(op));
+        }
     }
 }
 

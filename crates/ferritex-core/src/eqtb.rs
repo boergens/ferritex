@@ -482,6 +482,8 @@ impl CountReg {
     pub const NEXT_CUSTOM_DIMEN: usize = 4236;
     /// Scratch slot for LaTeX/package integer parameters (`\interdisplaylinepenalty`, etc.).
     pub const LATEX_MISC_COUNT: usize = 4237;
+    /// Packed allocator state for native `\newcount`, `\newdimen`, `\newskip`, `\newbox`, etc.
+    pub const NEXT_ALLOC_REG: usize = 4239;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
     /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
     pub const PDF_INT_PARAMS_BASE: usize = 4240;
@@ -550,6 +552,11 @@ impl DimenReg {
     pub const LATEX_FBOXSEP: usize = 4148;
     pub const LATEX_FBOXRULE: usize = 4149;
     pub const LATEX_MISC_DIMEN: usize = 4150;
+    pub const LATEX_MAXDIMEN: usize = 4155;
+    pub const LATEX_ZERO_DIMEN: usize = 4156;
+    pub const LATEX_ONE_PT: usize = 4157;
+    pub const LATEX_JOT: usize = 4158;
+    pub const LATEX_ARRAYRULEWIDTH: usize = 4159;
     pub const TOTAL_SLOTS: usize = 4160;
 }
 
@@ -581,6 +588,10 @@ impl SkipReg {
     pub const LATEX_ITEMSEP: usize = 4117;
     pub const LATEX_TOPSEP: usize = 4118;
     pub const LATEX_MISC_SKIP: usize = 4119;
+    pub const LATEX_ZERO_SKIP: usize = 4124;
+    pub const LATEX_SMALLSKIP_AMOUNT: usize = 4125;
+    pub const LATEX_MEDSKIP_AMOUNT: usize = 4126;
+    pub const LATEX_BIGSKIP_AMOUNT: usize = 4127;
     pub const TOTAL_SLOTS: usize = 4128;
 }
 
@@ -1003,6 +1014,10 @@ impl Eqtb {
         dimens.set(DimenReg::LATEX_ARRAYCOLSEP, Scaled::from_pt_f64(5.0));
         dimens.set(DimenReg::LATEX_FBOXSEP, Scaled::from_pt_f64(3.0));
         dimens.set(DimenReg::LATEX_FBOXRULE, Scaled::from_pt_f64(0.4));
+        dimens.set(DimenReg::LATEX_MAXDIMEN, Scaled::MAX_DIMEN);
+        dimens.set(DimenReg::LATEX_ONE_PT, Scaled::ONE_PT);
+        dimens.set(DimenReg::LATEX_JOT, Scaled::from_pt_int(3));
+        dimens.set(DimenReg::LATEX_ARRAYRULEWIDTH, Scaled::from_pt_f64(0.4));
 
         let mut skips = CowPageTable::new(GlueSpec::ZERO, SkipReg::TOTAL_SLOTS);
         skips.set(
@@ -1039,6 +1054,26 @@ impl Eqtb {
             ),
         );
         skips.set(SkipReg::PARFILL_SKIP, GlueSpec::hfil());
+        skips.set(
+            SkipReg::LATEX_SMALLSKIP_AMOUNT,
+            GlueSpec::new(Scaled::from_pt_int(3), Scaled::ONE_PT, Scaled::ONE_PT),
+        );
+        skips.set(
+            SkipReg::LATEX_MEDSKIP_AMOUNT,
+            GlueSpec::new(
+                Scaled::from_pt_int(6),
+                Scaled::from_pt_int(2),
+                Scaled::from_pt_int(2),
+            ),
+        );
+        skips.set(
+            SkipReg::LATEX_BIGSKIP_AMOUNT,
+            GlueSpec::new(
+                Scaled::from_pt_int(12),
+                Scaled::from_pt_int(4),
+                Scaled::from_pt_int(4),
+            ),
+        );
 
         let muskips = CowPageTable::new(GlueSpec::ZERO, MuskipReg::TOTAL_SLOTS);
         let mut microtype_codes = CowPageTable::new(0i32, 768);

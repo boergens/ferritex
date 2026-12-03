@@ -192,6 +192,19 @@ pub fn compile_tikzpicture(
                     named_styles.insert(name, val);
                 }
                 s = after_val.trim_start();
+            } else if let Some(rest) = s.strip_prefix("\\begin{scope}") {
+                let r = rest.trim_start();
+                s = if r.starts_with('[') {
+                    take_bracket_str(r).0.trim_start()
+                } else {
+                    r
+                };
+            } else if let Some(rest) = s.strip_prefix("\\end{scope}") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("\\begin{pgfonlayer}") {
+                s = take_braced_str(rest.trim_start()).0.trim_start();
+            } else if let Some(rest) = s.strip_prefix("\\end{pgfonlayer}") {
+                s = rest.trim_start();
             } else {
                 break;
             }
@@ -216,8 +229,11 @@ pub fn compile_tikzpicture(
             );
         } else if s.starts_with("\\draw")
             || s.starts_with("\\filldraw")
+            || s.starts_with("\\shadedraw")
+            || s.starts_with("\\shade")
             || s.starts_with("\\fill")
             || s.starts_with("\\path")
+            || s.starts_with("\\clip")
         {
             parse_path_stmt(
                 s,
@@ -1113,11 +1129,17 @@ fn parse_path_stmt(
 ) {
     let (default_draw, default_fill, mut cur) = if let Some(r) = stmt.strip_prefix("\\filldraw") {
         (true, true, r)
+    } else if let Some(r) = stmt.strip_prefix("\\shadedraw") {
+        (true, true, r)
     } else if let Some(r) = stmt.strip_prefix("\\draw") {
         (true, false, r)
     } else if let Some(r) = stmt.strip_prefix("\\fill") {
         (false, true, r)
+    } else if let Some(r) = stmt.strip_prefix("\\shade") {
+        (false, true, r)
     } else if let Some(r) = stmt.strip_prefix("\\path") {
+        (false, false, r)
+    } else if let Some(r) = stmt.strip_prefix("\\clip") {
         (false, false, r)
     } else {
         return;
