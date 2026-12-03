@@ -1028,6 +1028,9 @@ fn shift_line_spans(line: &mut BrokenLine, from: usize, byte_delta: isize, line_
     for (_, _, span) in &mut line.vadjusts {
         span.shift_after(from, byte_delta, line_delta);
     }
+    for fl in &mut line.footnotes {
+        shift_line_spans(fl, from, byte_delta, line_delta);
+    }
 }
 
 fn shift_vitem_spans(items: &mut [VItem], from: usize, byte_delta: isize, line_delta: i32) {
@@ -1053,11 +1056,14 @@ fn shift_carryover_spans(co: &mut EngineCarryover, from: usize, byte_delta: isiz
         .pending_top_floats
         .iter_mut()
         .chain(p.pending_bottom_floats.iter_mut())
+        .chain(p.deferred_bottom_floats.iter_mut())
         .chain(p.pending_spanning_floats.iter_mut())
     {
         shift_vitem_spans(&mut f.vitems, from, byte_delta, line_delta);
     }
 }
+
+const LAYOUT_CLASS_REG: usize = 4238;
 
 struct SavedVListContext {
     hlist: Vec<HItem>,
@@ -1070,6 +1076,8 @@ struct SavedVListContext {
     centering: bool,
     suppress_next_indent: bool,
     resumed_after_display: bool,
+    col_top_float_height: Scaled,
+    col_top_float_items_len: usize,
     width: Scaled,
 }
 
@@ -1086,11 +1094,14 @@ struct StomachBuilder {
     char_run: Vec<PendingChar>,
     char_run_font: FontKey,
     saved_caption_centering: Option<bool>,
+    caption_start_vitems_len: Option<usize>,
     in_spanning_header: bool,
     pending_outlines: Vec<OutlineEntry>,
     active_link: Option<(LinkTarget, Option<u32>, SourceSpan, Vec<HItem>)>,
     subfig_stack: Vec<SavedVListContext>,
     float_stack: Vec<(String, bool, SavedVListContext)>,
+    deferred_abstract_ctx: Option<(i32, Scaled, SavedVListContext)>,
+    deferred_abstract_vitems: Vec<VItem>,
     /// Boxes being built (`\hbox{...}` etc.), innermost last.
     box_stack: Vec<OpenLayoutBox>,
 }
@@ -1138,6 +1149,8 @@ impl StomachBuilder {
             && self.pending_outlines.is_empty()
             && !self.in_spanning_header
             && self.saved_caption_centering.is_none()
+            && self.deferred_abstract_ctx.is_none()
+            && self.deferred_abstract_vitems.is_empty()
     }
 
     fn new(base_shipped_count: usize) -> Self {
@@ -1151,11 +1164,14 @@ impl StomachBuilder {
             char_run: Vec::with_capacity(32),
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
+            caption_start_vitems_len: None,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            deferred_abstract_ctx: None,
+            deferred_abstract_vitems: Vec::new(),
             box_stack: Vec::new(),
         }
     }
@@ -1171,11 +1187,14 @@ impl StomachBuilder {
             char_run: Vec::with_capacity(32),
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
+            caption_start_vitems_len: None,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            deferred_abstract_ctx: None,
+            deferred_abstract_vitems: Vec::new(),
             box_stack: Vec::new(),
         }
     }
@@ -1212,7 +1231,9 @@ impl StomachBuilder {
             set_space_factor(eqtb, 1000);
         }
         match cmd {
-            StomachCommand::BeginDocument { .. } => {}
+            StomachCommand::BeginDocument { .. } => {
+                apply_begin_document_geometry(eqtb);
+            }
             StomachCommand::RecordLabel { key, .. } => {
                 self.emit_destination(format!("label:{key}"));
             }
@@ -1225,6 +1246,9 @@ impl StomachBuilder {
                 color_rgba,
                 span,
             } => {
+                if is_combining_mark(ch) && self.try_compose_combining_char(ch, font, color_rgba, span, eqtb, fonts) {
+                    return;
+                }
                 adjust_space_factor(eqtb, ch.is_ascii().then_some(ch as u8));
                 let ls_permille = eqtb.count(CountReg::LETTERSPACE_PERMILLE);
                 if ls_permille != 0 {
@@ -1459,7 +1483,7 @@ impl StomachBuilder {
                 if inline_superscript && !marker.is_empty() {
                     let sup_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(7.0));
                     let mut mbox =
-                        self.make_marker_box(&marker, sup_fk, eqtb.color_rgba(), span, fonts);
+                        self.text_box(&marker, sup_fk, eqtb.color_rgba(), span, fonts);
                     // Shift inline footnote number upward (`-3.8pt`)
                     for el in &mut mbox.elements {
                         if let LayoutElement::GlyphRun { baseline_y, .. } = el {
@@ -1470,21 +1494,23 @@ impl StomachBuilder {
                     self.hlist.push(HItem::Box(mbox));
                 }
 
-                // Format bottom-of-page footnote lines (`\insert\footins`)
+                // Format bottom-of-page footnote lines (`\insert\footins`, `\@makefntext`:
+                // `\parindent 1em\noindent\hb@xt@1.8em{\hss\@makefnmark}#1` — zero gap after mark)
                 let fn_fk = FontKey::styled(FontStyle::Roman, font_size);
                 let mut fn_items: Vec<HItem> = Vec::with_capacity(text.len() + 8);
                 if !marker.is_empty() {
                     let sup_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(6.5));
                     let mut mbox =
-                        self.make_marker_box(&marker, sup_fk, eqtb.color_rgba(), span, fonts);
+                        self.text_box(&marker, sup_fk, eqtb.color_rgba(), span, fonts);
                     for el in &mut mbox.elements {
                         if let LayoutElement::GlyphRun { baseline_y, .. } = el {
                             *baseline_y -= Scaled::from_pt_f64(2.8);
                         }
                     }
-                    fn_items.push(HItem::Kern { width: Scaled::from_pt_f64(10.0), explicit: true });
+                    let box_w = Scaled::from_pt_f64(14.4);
+                    let lead = (box_w - mbox.width).max(Scaled::from_pt_f64(4.0));
+                    fn_items.push(HItem::Kern { width: lead, explicit: true });
                     fn_items.push(HItem::Box(mbox));
-                    fn_items.push(HItem::Kern { width: Scaled::from_pt_f64(3.5), explicit: true });
                 }
                 typeset_text_hitems(&mut fn_items, &text, fn_fk, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
                 let fn_params = ParagraphParams {
@@ -1510,14 +1536,20 @@ impl StomachBuilder {
                 .with_eqtb_extras(eqtb);
                 let fn_lines =
                     break_paragraph_with_eqtb(&fn_items, &fn_params, Some(hyphen), Some(fonts), Some(eqtb));
-                if self.carryover.pending_footnotes.is_empty() && !fn_lines.is_empty() {
-                    // Reserve space for `\skip\footins` (`10pt`) + `\footnoterule`
-                    self.carryover.footnote_height += Scaled::from_pt_f64(12.0);
-                }
-                for fl in fn_lines {
-                    self.carryover.footnote_height +=
-                        (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
-                    self.carryover.pending_footnotes.push(fl);
+                if !fn_lines.is_empty() {
+                    if !self.in_hbox() && !self.hlist.is_empty() {
+                        self.hlist.push(HItem::InsertFootnotes(fn_lines));
+                    } else {
+                        if self.carryover.pending_footnotes.is_empty() {
+                            // Reserve space for `\skip\footins` (`10pt`) + `\footnoterule`
+                            self.carryover.footnote_height += Scaled::from_pt_f64(12.0);
+                        }
+                        for fl in fn_lines {
+                            self.carryover.footnote_height +=
+                                (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+                            self.carryover.pending_footnotes.push(fl);
+                        }
+                    }
                 }
             }
             StomachCommand::MakeTitle {
@@ -1527,7 +1559,55 @@ impl StomachBuilder {
                 span,
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
-                self.layout_maketitle(&title, &author, &date, eqtb, fonts, hyphen, span);
+                self.carryover.maketitle_seen = true;
+                let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+                let cls_kind = cls_flags & 0xFF;
+                let explicit_date = (cls_flags & 256) != 0;
+                let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
+                let eff_date = if standard || explicit_date {
+                    date.as_str()
+                } else {
+                    ""
+                };
+                if !standard
+                    && eqtb.count(CountReg::COLUMN_COUNT) >= 2
+                    && !self.in_spanning_header
+                {
+                    let saved_hsize = eqtb.dimen(DimenReg::HSIZE);
+                    let full_tw = eqtb.dimen(DimenReg::FULL_TEXTWIDTH).max(saved_hsize);
+                    let saved_ctx = self.save_vlist_context(full_tw);
+                    eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
+                    self.in_spanning_header = true;
+                    self.layout_maketitle(&title, &author, eff_date, eqtb, fonts, hyphen, span);
+                    if cls_kind == 2 && !self.deferred_abstract_vitems.is_empty() {
+                        let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
+                        self.carryover.pending_vitems.extend(abs_items);
+                        self.push_vertical_glue(
+                            GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+                            false,
+                            span,
+                        );
+                    }
+                    self.in_spanning_header = false;
+                    let hdr_items = core::mem::take(&mut self.carryover.pending_vitems);
+                    eqtb.set_dimen(DimenReg::HSIZE, saved_hsize, false);
+                    self.restore_vlist_context(saved_ctx);
+                    self.carryover.top_spanning_height += vlist_natural_height(&hdr_items);
+                    self.carryover.top_spanning_vitems.extend(hdr_items);
+                    if !self.deferred_abstract_vitems.is_empty() {
+                        let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
+                        self.carryover.pending_vitems.extend(abs_items);
+                    }
+                    self.recompute_carryover_totals();
+                    self.inject_top_floats_at_column_start(eqtb);
+                } else {
+                    self.layout_maketitle(&title, &author, eff_date, eqtb, fonts, hyphen, span);
+                    if !self.deferred_abstract_vitems.is_empty() {
+                        let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
+                        self.carryover.pending_vitems.extend(abs_items);
+                        self.recompute_carryover_totals();
+                    }
+                }
                 self.try_ship_pages(eqtb, fonts, false);
             }
             StomachCommand::SectionHeading {
@@ -1541,11 +1621,63 @@ impl StomachBuilder {
             }
             StomachCommand::BeginAbstract { span } => {
                 let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
+                let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
                 if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
                     // article.cls, two columns: \section*{\abstractname}.
                     self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
                 } else if standard {
                     self.begin_standard_abstract(eqtb, fonts, hyphen, span);
+                } else if matches!(cls_kind, 2 | 3) && !self.carryover.maketitle_seen {
+                    // revtex4-2 and acmart: `\begin{abstract}...\end{abstract}` precedes
+                    // `\maketitle` in source and is emitted inside/after `\maketitle`.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
+                    let target_w = if cls_kind == 2 {
+                        eqtb.dimen(DimenReg::FULL_TEXTWIDTH).max(prev_hsize)
+                    } else {
+                        prev_hsize
+                    };
+                    let saved = self.save_vlist_context(target_w);
+                    eqtb.set_dimen(DimenReg::HSIZE, target_w, false);
+                    self.deferred_abstract_ctx = Some((cls_kind, prev_hsize, saved));
+                    if cls_kind == 2 {
+                        // revtex4-2: spanning abstract under affiliation, indented 0.5in each side, no "Abstract" heading.
+                        self.carryover.left_margin_extra = Scaled::from_pt_f64(36.0);
+                        self.carryover.right_margin_extra = Scaled::from_pt_f64(36.0);
+                        self.carryover.suppress_next_indent = true;
+                    } else {
+                        // acmart: column-1 abstract starting with "Abstract" section heading.
+                        self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
+                    }
+                    let mut fk = eqtb.font();
+                    fk.size_sp = Scaled::from_pt_f64(9.0);
+                    eqtb.set_font(fk, false);
+                    eqtb.set_skip(
+                        SkipReg::BASELINESKIP,
+                        GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                        false,
+                    );
+                } else if cls_kind == 1 {
+                    // IEEEtran: bold inline `Abstract—` run-in paragraph in 9pt bold on 10pt leading.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.carryover.suppress_next_indent = false;
+                    let bold9 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(9.0));
+                    eqtb.set_font(bold9, false);
+                    eqtb.set_skip(
+                        SkipReg::BASELINESKIP,
+                        GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+                        false,
+                    );
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        "Abstract\u{2014}",
+                        bold9,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
                 } else {
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
@@ -1574,6 +1706,18 @@ impl StomachBuilder {
                 }
             }
             StomachCommand::EndAbstract { span } => {
+                if let Some((cls_kind, prev_hsize, saved)) = self.deferred_abstract_ctx.take() {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.carryover.left_margin_extra = Scaled::ZERO;
+                    self.carryover.right_margin_extra = Scaled::ZERO;
+                    if cls_kind == 3 {
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                    }
+                    self.deferred_abstract_vitems = core::mem::take(&mut self.carryover.pending_vitems);
+                    eqtb.set_dimen(DimenReg::HSIZE, prev_hsize, false);
+                    self.restore_vlist_context(saved);
+                    return;
+                }
                 let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
                 if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
                     self.flush_paragraph(eqtb, fonts, hyphen);
@@ -1585,10 +1729,27 @@ impl StomachBuilder {
                     let (_, small_t) = abstract_list_seps(eqtb.count(CountReg::CLASS_PT));
                     self.addvspace(small_t, span);
                 } else {
+                    let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.carryover.left_margin_extra = Scaled::ZERO;
                     self.carryover.right_margin_extra = Scaled::ZERO;
-                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
+                    if cls_kind == 1 {
+                        // IEEEtran.cls: `\vspace{1.34\baselineskip}\par` (`13.73pt` + empty hbox so
+                        // `\section`'s `\addvspace` adds on top rather than collapsing).
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(13.73)), false, span);
+                        self.carryover.pending_vitems.push(VItem::Line(BrokenLine {
+                            width: Scaled::ZERO,
+                            height: Scaled::ZERO,
+                            depth: Scaled::ZERO,
+                            left_offset: Scaled::ZERO,
+                            elements: Vec::new(),
+                            vadjusts: Vec::new(),
+                            footnotes: Vec::new(),
+                            span,
+                        }));
+                    } else {
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
+                    }
                     self.try_ship_pages(eqtb, fonts, false);
                 }
             }
@@ -1611,15 +1772,32 @@ impl StomachBuilder {
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), true, span);
-                self.carryover.left_margin_extra = indent;
-                self.carryover.suppress_next_indent = true;
+                let is_natbib_authoryear = dest
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("cite:"))
+                    && marker.starts_with('[')
+                    && marker.ends_with(")]")
+                    && marker.contains('(');
                 if let Some(dname) = dest {
                     self.emit_destination(dname);
                 }
-                let mbox = self.make_marker_box(&marker, eqtb.font(), eqtb.color_rgba(), span, fonts);
-                self.hlist.push(HItem::Kern { width: -(mbox.width + Scaled::from_pt_f64(5.0)), explicit: true });
-                self.hlist.push(HItem::Box(mbox));
-                self.hlist.push(HItem::Kern { width: Scaled::from_pt_f64(5.0), explicit: true });
+                if is_natbib_authoryear {
+                    // natbib.sty author-year bibliography: `\bibhang` = 1em hanging indent, no `[Author(Year)]` label.
+                    let bibhang = fonts.em_quad(eqtb.font());
+                    self.carryover.left_margin_extra = bibhang;
+                    self.carryover.suppress_next_indent = true;
+                    self.hlist.push(HItem::Kern {
+                        width: -bibhang,
+                        explicit: true,
+                    });
+                } else {
+                    self.carryover.left_margin_extra = indent;
+                    self.carryover.suppress_next_indent = true;
+                    let mbox = self.text_box(&marker, eqtb.font(), eqtb.color_rgba(), span, fonts);
+                    self.hlist.push(HItem::Kern { width: -(mbox.width + Scaled::from_pt_f64(5.0)), explicit: true });
+                    self.hlist.push(HItem::Box(mbox));
+                    self.hlist.push(HItem::Kern { width: Scaled::from_pt_f64(5.0), explicit: true });
+                }
             }
             StomachCommand::InlineMath {
                 formula,
@@ -1642,43 +1820,158 @@ impl StomachBuilder {
             }
             StomachCommand::StartCaption { prefix, span } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(4.0)), false, span);
-                self.saved_caption_centering = Some(self.carryover.centering);
-                self.carryover.centering = !prefix.starts_with("Algorithm ");
-                self.carryover.suppress_next_indent = true;
-                let cap_pt = if prefix.starts_with("Algorithm ") {
-                    9.5
+                let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+                let is_algo = prefix.starts_with("Algorithm ");
+                let above_pt = if is_algo {
+                    3.0
+                } else if self.carryover.has_boxes_on_page {
+                    10.0
                 } else {
-                    9.0
+                    2.0
                 };
-                let bold_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt));
-                let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
-                for ch in prefix.chars() {
-                    if ch == ' ' {
-                        // `\figurename\nobreakspace\thefigure`: a tie.
-                        self.flush_char_run(fonts);
-                        self.hlist.push(HItem::Penalty { penalty: 10_000 });
-                        self.hlist.push(HItem::Glue {
-                            spec: fonts.space_glue(bold_fk),
-                            span,
-                        });
-                    } else {
-                        self.push_char_with_lig_kern(ch, bold_fk, eqtb.color_rgba(), span, fonts);
-                    }
+                if above_pt > 0.0 {
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(above_pt)), false, span);
                 }
-                self.flush_char_run(fonts);
-                self.hlist.push(HItem::Glue {
-                    spec: fonts.space_glue(rm_fk),
-                    span,
-                });
+                self.saved_caption_centering = Some(self.carryover.centering);
+                self.caption_start_vitems_len = None;
+                self.carryover.suppress_next_indent = true;
+
+                if cls_kind == 1 && prefix.starts_with("Figure ") {
+                    // IEEEtran figure caption: 8pt left-aligned `Fig. N.` + 1em space + text.
+                    self.carryover.centering = false;
+                    let num = prefix
+                        .trim_start_matches("Figure ")
+                        .trim_end_matches(':');
+                    let ieee_pre = format!("Fig. {num}.");
+                    let fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        &ieee_pre,
+                        fk,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        false,
+                        None,
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: fonts.space_glue(fk),
+                        span,
+                    });
+                } else if cls_kind == 1 && prefix.starts_with("Table ") {
+                    // IEEEtran table caption: centered `TABLE I` on its own line above centered caption text.
+                    self.carryover.centering = true;
+                    let num_s = prefix.trim_start_matches("Table ").trim_end_matches(':');
+                    let rom = num_s
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .map(to_upper_roman)
+                        .unwrap_or_else(|| num_s.to_string());
+                    let tbl_line = format!("TABLE {rom}");
+                    let fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        &tbl_line,
+                        fk,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        false,
+                        None,
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::hfil(),
+                        span,
+                    });
+                    self.hlist.push(HItem::Penalty { penalty: -10_000 });
+                } else {
+                    // article.cls \@makecaption: justified when > 1 line, centered when 1 line;
+                    // algorithm.sty \floatc@ruled: left-aligned `{\bfseries Algorithm N} Title`.
+                    self.carryover.centering = false;
+                    if !is_algo {
+                        self.caption_start_vitems_len = Some(self.carryover.pending_vitems.len());
+                    }
+                    let class_pt = eqtb.count(CountReg::CLASS_PT);
+                    let (cap_pt, _) = if is_algo {
+                        latex_size_pt(class_pt, LatexSize::Normal)
+                    } else {
+                        latex_size_pt(class_pt, LatexSize::Footnote)
+                    };
+                    let disp_prefix = if is_algo {
+                        prefix.trim_end_matches(':')
+                    } else {
+                        prefix.as_str()
+                    };
+                    let bold_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt));
+                    let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
+                    for ch in disp_prefix.chars() {
+                        if ch == ' ' {
+                            // `\figurename\nobreakspace\thefigure`: a tie.
+                            self.flush_char_run(fonts);
+                            self.hlist.push(HItem::Penalty { penalty: 10_000 });
+                            self.hlist.push(HItem::Glue {
+                                spec: fonts.space_glue(bold_fk),
+                                span,
+                            });
+                        } else {
+                            self.push_char_with_lig_kern(ch, bold_fk, eqtb.color_rgba(), span, fonts);
+                        }
+                    }
+                    self.flush_char_run(fonts);
+                    self.hlist.push(HItem::Glue {
+                        spec: fonts.space_glue(rm_fk),
+                        span,
+                    });
+                }
             }
             StomachCommand::EndCaption => {
+                let start_idx = self.caption_start_vitems_len.take();
                 self.flush_paragraph(eqtb, fonts, hyphen);
+                // article.cls \@makecaption: center a single-line caption box inside \hsize.
+                if let Some(s_idx) = start_idx {
+                    let line_indices: Vec<usize> = (s_idx..self.carryover.pending_vitems.len())
+                        .filter(|&i| matches!(self.carryover.pending_vitems[i], VItem::Line(_)))
+                        .collect();
+                    if line_indices.len() == 1 {
+                        let li = line_indices[0];
+                        let hsize = eqtb.dimen(DimenReg::HSIZE);
+                        if let VItem::Line(ref mut ln) = self.carryover.pending_vitems[li] {
+                            let used_w = ln
+                                .elements
+                                .iter()
+                                .filter_map(|el| match el {
+                                    LayoutElement::GlyphRun { x, width, .. }
+                                    | LayoutElement::Rule { x, width, .. }
+                                    | LayoutElement::Image { x, width, .. }
+                                    | LayoutElement::VectorGraphic { x, width, .. } => {
+                                        Some(*x + *width)
+                                    }
+                                    _ => None,
+                                })
+                                .max()
+                                .unwrap_or(Scaled::ZERO);
+                            let shift = Scaled::from_sp(((hsize - used_w).sp().max(0)) / 2);
+                            if shift.sp() > 0 {
+                                for el in &mut ln.elements {
+                                    match el {
+                                        LayoutElement::GlyphRun { x, .. }
+                                        | LayoutElement::Rule { x, .. }
+                                        | LayoutElement::Image { x, .. }
+                                        | LayoutElement::VectorGraphic { x, .. }
+                                        | LayoutElement::LinkAnnotation { x, .. }
+                                        | LayoutElement::Destination { x, .. } => *x += shift,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(prev) = self.saved_caption_centering.take() {
                     self.carryover.centering = prev;
                 }
                 self.push_vertical_glue(
-                    GlueSpec::fixed(Scaled::from_pt_f64(3.0)),
+                    GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
                     false,
                     SourceSpan::default(),
                 );
@@ -1727,7 +2020,6 @@ impl StomachBuilder {
                         });
                         self.carryover.natural_height += Scaled::from_pt_f64(0.85);
                     }
-                    self.push_vertical_glue(glue, false, span);
                     let raw_float_vitems = core::mem::take(&mut self.carryover.pending_vitems);
                     // Keep float contents + caption indivisible (`\nobreak` = `Penalty(10_000)` between internal items)
                     let mut float_vitems = Vec::with_capacity(raw_float_vitems.len() * 2);
@@ -1818,7 +2110,7 @@ impl StomachBuilder {
                 if let Some(cap_str) = caption {
                     let cap_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(8.8));
                     let cap_box =
-                        self.make_marker_box(&cap_str, cap_fk, eqtb.color_rgba(), span, fonts);
+                        self.text_box(&cap_str, cap_fk, eqtb.color_rgba(), span, fonts);
                     let mut cap_elems = Vec::new();
                     blit_box(&mut cap_elems, &cap_box, Scaled::ZERO, Scaled::ZERO);
                     self.append_line_to_vlist(
@@ -1829,6 +2121,7 @@ impl StomachBuilder {
                             left_offset: self.carryover.left_margin_extra,
                             elements: cap_elems,
                             vadjusts: Vec::new(),
+                            footnotes: Vec::new(),
                             span,
                         },
                         eqtb,
@@ -1912,7 +2205,7 @@ impl StomachBuilder {
                     if line_numbers {
                         if let Some(ln_no) = ln_opt {
                             let ln_s = format!("{ln_no}");
-                            let nb = self.make_marker_box(&ln_s, num_fk, 0x6474_8bff, span, fonts);
+                            let nb = self.text_box(&ln_s, num_fk, 0x6474_8bff, span, fonts);
                             let nx = (gutter_w - Scaled::from_pt_f64(4.0) - nb.width)
                                 .max(Scaled::from_pt_f64(2.0));
                             blit_box(&mut elems, &nb, nx, base_y);
@@ -1941,6 +2234,7 @@ impl StomachBuilder {
                         left_offset: self.carryover.left_margin_extra,
                         elements: elems,
                         vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
                         span,
                     },
                     eqtb,
@@ -1955,7 +2249,37 @@ impl StomachBuilder {
                     - self.carryover.left_margin_extra
                     - self.carryover.right_margin_extra)
                     .max(Scaled::from_pt_int(80));
-                let has_numbers = lines.iter().any(|l| l.line_number.is_some());
+                // In algpseudocode.sty, `\State \Return expr` is one numbered line (`\Return` is inline);
+                // drop empty `\State` placeholders immediately preceding `\Return` (or another inline keyword)
+                // and renumber sequentially.
+                let is_empty_state = |l: &ferritex_vm::AlgorithmicLine| {
+                    l.line_number.is_some()
+                        && l.keyword_prefix.is_none()
+                        && l.keyword_suffix.is_none()
+                        && l.comment.is_none()
+                        && l.body.segments.iter().all(|s| match s {
+                            TableCellSegment::Text { text, .. } => text.trim().is_empty(),
+                            TableCellSegment::Math(_) => false,
+                        })
+                };
+                let mut filtered_lines = Vec::with_capacity(lines.len());
+                let mut seq_num = 0u32;
+                for (idx, l) in lines.iter().enumerate() {
+                    if is_empty_state(l)
+                        && lines
+                            .get(idx + 1)
+                            .is_some_and(|nx| nx.line_number.is_some() && nx.keyword_prefix.is_some())
+                    {
+                        continue;
+                    }
+                    let mut cloned = l.clone();
+                    if cloned.line_number.is_some() {
+                        seq_num += 1;
+                        cloned.line_number = Some(seq_num);
+                    }
+                    filtered_lines.push(cloned);
+                }
+                let has_numbers = filtered_lines.iter().any(|l| l.line_number.is_some());
                 let gutter_w = if has_numbers {
                     Scaled::from_pt_f64(16.0)
                 } else {
@@ -1966,11 +2290,11 @@ impl StomachBuilder {
                 let kw_fk = FontKey::styled(FontStyle::Bold, body_sz);
                 let cmt_sz = Scaled::from_pt_f64(8.2);
 
-                for alg_ln in &lines {
+                for alg_ln in &filtered_lines {
                     let mut elems = Vec::new();
                     if let Some(n) = alg_ln.line_number {
                         let ns = format!("{n}:");
-                        let nb = self.make_marker_box(&ns, num_fk, 0x4755_69ff, span, fonts);
+                        let nb = self.text_box(&ns, num_fk, 0x4755_69ff, span, fonts);
                         let nx = (gutter_w - Scaled::from_pt_f64(3.5) - nb.width).max(Scaled::ZERO);
                         blit_box(&mut elems, &nb, nx, Scaled::ZERO);
                     }
@@ -1998,10 +2322,11 @@ impl StomachBuilder {
                     let mut row_d = Scaled::from_pt_f64(2.8);
 
                     if let Some(ref pre_kw) = alg_ln.keyword_prefix {
+                        let trimmed_pre = pre_kw.trim_end();
                         let kb =
-                            self.make_marker_box(pre_kw, kw_fk, eqtb.color_rgba(), span, fonts);
+                            self.text_box(trimmed_pre, kw_fk, eqtb.color_rgba(), span, fonts);
                         let space_tail = if pre_kw.ends_with(' ') {
-                            Scaled::from_pt_f64(2.6)
+                            fonts.space_glue(kw_fk).width
                         } else {
                             Scaled::ZERO
                         };
@@ -2026,12 +2351,12 @@ impl StomachBuilder {
 
                     if let Some(ref suf_kw) = alg_ln.keyword_suffix {
                         let space_lead = if suf_kw.starts_with(' ') {
-                            Scaled::from_pt_f64(2.6)
+                            fonts.space_glue(kw_fk).width
                         } else {
                             Scaled::ZERO
                         };
                         cur_x += space_lead;
-                        let kb = self.make_marker_box(
+                        let kb = self.text_box(
                             suf_kw.trim_start(),
                             kw_fk,
                             eqtb.color_rgba(),
@@ -2073,6 +2398,7 @@ impl StomachBuilder {
                             left_offset: self.carryover.left_margin_extra,
                             elements: elems,
                             vadjusts: Vec::new(),
+                            footnotes: Vec::new(),
                             span,
                         },
                         eqtb,
@@ -2315,7 +2641,7 @@ impl StomachBuilder {
                 self.carryover.top_spanning_height += vlist_natural_height(&hdr_items);
                 self.carryover.top_spanning_vitems.extend(hdr_items);
                 self.recompute_carryover_totals();
-                self.inject_top_floats_if_empty(eqtb);
+                self.inject_top_floats_at_column_start(eqtb);
             }
             StomachCommand::ColumnBreak => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
@@ -2505,6 +2831,7 @@ impl StomachBuilder {
                 left_offset: right,
                 elements: lb.elements,
                 vadjusts: Vec::new(),
+                footnotes: Vec::new(),
                 span,
             };
             self.append_line_to_vlist(line, eqtb);
@@ -2688,6 +3015,7 @@ impl StomachBuilder {
                         left_offset: table_x,
                         elements: elems,
                         vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
                         span,
                     };
                     self.append_line_to_vlist(line, eqtb);
@@ -2720,7 +3048,7 @@ impl StomachBuilder {
                         FontStyle::Roman
                     };
                     let fk = FontKey::styled(style, base_size);
-                    self.make_marker_box(text, fk, color, span, fonts)
+                    self.text_box(text, fk, color, span, fonts)
                 }
                 TableCellSegment::Math(formula) => {
                     let _ = base_size;
@@ -2768,6 +3096,57 @@ impl StomachBuilder {
                 explicit: true,
             });
         }
+    }
+
+    fn try_compose_combining_char(
+        &mut self,
+        comb: char,
+        font: FontKey,
+        color_rgba: u32,
+        span: SourceSpan,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+    ) -> bool {
+        if let Some(last_pc) = self.char_run.last().map(|pc| (pc.code as char, pc.color_rgba, pc.span)) {
+            if let Some(composed) = compose_combining_accent(last_pc.0, comb) {
+                let run_font = self.char_run_font;
+                self.char_run.pop();
+                self.flush_char_run(fonts);
+                self.hlist.push(isolated_glyph(
+                    composed,
+                    run_font,
+                    last_pc.1,
+                    last_pc.2.merge(span),
+                    fonts,
+                ));
+                set_space_factor(eqtb, 1000);
+                return true;
+            }
+        }
+        if let Some(HItem::Glyph {
+            ch: prev_ch,
+            font: prev_fk,
+            color_rgba: prev_col,
+            span: prev_sp,
+            lig: None,
+            ..
+        }) = self.hlist.last().cloned()
+        {
+            if let Some(composed) = compose_combining_accent(prev_ch, comb) {
+                self.hlist.pop();
+                self.hlist.push(isolated_glyph(
+                    composed,
+                    prev_fk,
+                    prev_col,
+                    prev_sp.merge(span),
+                    fonts,
+                ));
+                set_space_factor(eqtb, 1000);
+                return true;
+            }
+        }
+        let _ = (font, color_rgba);
+        false
     }
 
     fn push_char_with_lig_kern(
@@ -2882,20 +3261,139 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
             self.flush_paragraph(eqtb, fonts, hyphen);
+            let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+            let in_appendix = eqtb.count(CountReg::APPENDIX_MODE) > 0;
+            // IEEEtran (`cls_kind == 1`) and revtex4-2 (`cls_kind == 2`):
+            // `\section` uses Roman numerals (`I. TITLE`, centered) and `\subsection` uses letters (`A. Title`).
+            if matches!(cls_kind, 1 | 2) && !in_appendix {
+                let class_pt = eqtb.count(CountReg::CLASS_PT);
+                let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+                let ex = fonts.ex_height(FontKey::styled(
+                    FontStyle::Roman,
+                    Scaled::from_pt_f64(normal_pt),
+                ));
+                let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
+                let (pre_glue, post_glue) = if cls_kind == 1 {
+                    // IEEEtran.cls exact skips in multiples of \baselineskip = 12pt:
+                    // \section: 1.125bls (13.5pt) +- 0.5625bls (6.75pt) above, 0.2625bls (3.15pt) + 0.375bls (4.5pt) below
+                    // \subsection: 1.3125bls (15.75pt) +- 0.5625bls (6.75pt) above, 0.2625bls (3.15pt) + 0.1875bls (2.25pt) below
+                    let pt = Scaled::from_pt_f64;
+                    if level == 1 {
+                        (
+                            GlueSpec::new(pt(13.5), pt(6.75), pt(6.75)),
+                            GlueSpec::new(pt(3.15), pt(4.5), Scaled::ZERO),
+                        )
+                    } else {
+                        (
+                            GlueSpec::new(pt(15.75), pt(6.75), pt(6.75)),
+                            GlueSpec::new(pt(3.15), pt(2.25), Scaled::ZERO),
+                        )
+                    }
+                } else {
+                    (
+                        GlueSpec::new(ex_f(2.6), ex_f(0.8), ex_f(0.2)),
+                        GlueSpec::new(ex_f(1.2), ex_f(0.2), Scaled::ZERO),
+                    )
+                };
+                self.addvspace(pre_glue, span);
+                let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+                let (heading_str, h_style, centered) = match (level, number.as_deref()) {
+                    (1, Some(n_str)) => {
+                        let rom = n_str
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .map(to_upper_roman)
+                            .unwrap_or_else(|| n_str.to_string());
+                        let st = if cls_kind == 2 {
+                            FontStyle::Bold
+                        } else {
+                            FontStyle::Roman
+                        };
+                        (format!("{rom}. {}", title.to_uppercase()), st, true)
+                    }
+                    (1, None) => {
+                        let st = if cls_kind == 2 {
+                            FontStyle::Bold
+                        } else {
+                            FontStyle::Roman
+                        };
+                        (title.to_uppercase(), st, true)
+                    }
+                    (2, Some(n_str)) => {
+                        let sub_n = n_str
+                            .rsplit_once('.')
+                            .and_then(|(_, r)| r.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        let letter = if (1..=26).contains(&sub_n) {
+                            ((b'A' + (sub_n - 1) as u8) as char).to_string()
+                        } else {
+                            sub_n.to_string()
+                        };
+                        let (st, cen) = if cls_kind == 1 {
+                            (FontStyle::Italic, false)
+                        } else {
+                            (FontStyle::Bold, true)
+                        };
+                        (format!("{letter}. {title}"), st, cen)
+                    }
+                    _ => (
+                        match number {
+                            Some(ref n) => format!("{n}. {title}"),
+                            None => title.clone(),
+                        },
+                        FontStyle::Italic,
+                        false,
+                    ),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: heading_str.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(h_style, Scaled::from_pt_f64(normal_pt)),
+                    Scaled::from_pt_f64(normal_bls),
+                    centered,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = cls_kind != 1;
+                self.try_ship_pages(eqtb, fonts, false);
+                return;
+            }
             // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
             // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
             // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
             // font's at the heading.
             let class_pt = eqtb.count(CountReg::CLASS_PT);
-            let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+            let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
             let ex = fonts.ex_height(FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)));
             let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
-            let (pre_ex, post_ex, size) = match level {
-                1 => (3.5, 2.3, LatexSize::Large2),
-                2 => (3.25, 1.5, LatexSize::Large),
-                _ => (3.25, 1.5, LatexSize::Normal),
+            let (pre_ex, post_ex, pt_size, heading_bls) = if cls_kind == 3 {
+                // acmart sigplan: compact bold headings (`11pt` section, `10pt` subsection).
+                match level {
+                    1 => (1.8, 0.8, 11.0, 13.0),
+                    _ => (1.4, 0.5, normal_pt, normal_bls),
+                }
+            } else {
+                let (pre, post, sz) = match level {
+                    1 => (3.5, 2.3, LatexSize::Large2),
+                    2 => (3.25, 1.5, LatexSize::Large),
+                    _ => (3.25, 1.5, LatexSize::Normal),
+                };
+                let (ps, hbls) = latex_size_pt(class_pt, sz);
+                (pre, post, ps, hbls)
             };
-            let (pt_size, heading_bls) = latex_size_pt(class_pt, size);
             let post_glue = GlueSpec::new(ex_f(post_ex), ex_f(0.2), Scaled::ZERO);
             self.addvspace(GlueSpec::new(ex_f(pre_ex), ex_f(1.0), ex_f(0.2)), span);
             let sec_dest = format!(
@@ -3117,9 +3615,18 @@ impl StomachBuilder {
     ) {
         let class_pt = eqtb.count(CountReg::CLASS_PT);
         let pt = Scaled::from_pt_f64;
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
-        let (large_pt, large_bls) = latex_size_pt(class_pt, LatexSize::Large);
-        let (title_pt, title_bls) = latex_size_pt(class_pt, LatexSize::Large3);
+        let (large_pt, large_bls) = if cls_kind == 1 {
+            (11.0, 13.2)
+        } else {
+            latex_size_pt(class_pt, LatexSize::Large)
+        };
+        let (title_pt, title_bls) = if cls_kind == 1 {
+            (24.0, 28.0)
+        } else {
+            latex_size_pt(class_pt, LatexSize::Large3)
+        };
         let normal_em = fonts.em_quad(FontKey::styled(FontStyle::Roman, pt(normal_pt)));
         let em_f = |f: f64| Scaled::from_sp((normal_em.sp() as f64 * f).round() as i32);
         // \topsep + \partopsep (size10/11/12.clo), added around the center environment.
@@ -3141,9 +3648,13 @@ impl StomachBuilder {
             eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
         }
         // \vskip 2em; the center environment's \addvspace{\topsep+\partopsep} adds nothing
-        // after it, since 2em is larger.
-        let two_em = em_f(2.0);
-        self.push_vertical_glue(GlueSpec::fixed(two_em.max(pt(topsep))), false, span);
+        // after it, since 2em is larger. IEEEtran \@maketitle uses 8pt top glue and 10pt pre-author glue.
+        let top_title_glue = if cls_kind == 1 {
+            pt(8.0)
+        } else {
+            em_f(2.0).max(pt(topsep))
+        };
+        self.push_vertical_glue(GlueSpec::fixed(top_title_glue), false, span);
 
         if !title.trim().is_empty() {
             self.typeset_standalone_block(
@@ -3157,7 +3668,8 @@ impl StomachBuilder {
                 span,
             );
         }
-        self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
+        let pre_author_glue = if cls_kind == 1 { pt(10.0) } else { em_f(1.5) };
+        self.push_vertical_glue(GlueSpec::fixed(pre_author_glue), false, span);
 
         // Authors: one tabular[t]{c} per \and-separated name, rows from \\ (zero
         // \baselineskip inside, so rows are struts of .7/.3 \baselineskip stacked).
@@ -3246,6 +3758,7 @@ impl StomachBuilder {
                         left_offset: self.carryover.left_margin_extra,
                         elements,
                         vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
                         span,
                     },
                     eqtb,
@@ -3257,26 +3770,35 @@ impl StomachBuilder {
 
         // \vskip 1em {\large \@date}: the paragraph ends at \end{center}, outside the group,
         // so its lines use the normal \baselineskip.
-        self.push_vertical_glue(GlueSpec::fixed(em_f(1.0)), false, span);
-        if !date.trim().is_empty() {
-            self.typeset_standalone_block(
-                date.trim(),
-                large_key,
-                pt(normal_bls),
-                true,
-                eqtb,
-                fonts,
-                hyphen,
-                span,
-            );
+        let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        if standard || !date.trim().is_empty() {
+            self.push_vertical_glue(GlueSpec::fixed(em_f(1.0)), false, span);
+            if !date.trim().is_empty() {
+                self.typeset_standalone_block(
+                    date.trim(),
+                    large_key,
+                    pt(normal_bls),
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            // \end{center}: \addvspace{\topsep+\partopsep}; then \par\vskip 1.5em.
+            self.push_vertical_glue(GlueSpec::fixed(pt(topsep)), false, span);
+            self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
+        } else if cls_kind == 1 {
+            // IEEEtran.cls \@maketitle: post-author spacer (`41.85pt`, measured from pdfTeX \showoutput).
+            self.push_vertical_glue(GlueSpec::fixed(pt(41.85)), false, span);
+        } else {
+            self.push_vertical_glue(GlueSpec::fixed(pt(12.0)), false, span);
         }
-        // \end{center}: \addvspace{\topsep+\partopsep}; then \par\vskip 1.5em.
-        self.push_vertical_glue(GlueSpec::fixed(pt(topsep)), false, span);
-        self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
     }
 
     /// `text` set in an `\\hbox` at natural width (ligatures and kerns as in paragraphs).
-    fn text_box(&mut self, text: &str, font: FontKey, color: u32, span: SourceSpan, fonts: &FontSystem) -> LayoutBox {
+    fn text_box(&self, text: &str, font: FontKey, color: u32, span: SourceSpan, fonts: &FontSystem) -> LayoutBox {
         let mut items = Vec::new();
         typeset_text_hitems(&mut items, text, font, color, span, fonts, false, None);
         pack_hitems_natural(items, span)
@@ -3491,6 +4013,7 @@ impl StomachBuilder {
                     left_offset: Scaled::ZERO,
                     elements: Vec::new(),
                     vadjusts: Vec::new(),
+                    footnotes: Vec::new(),
                     span,
                 },
                 eqtb,
@@ -3572,6 +4095,7 @@ impl StomachBuilder {
                             left_offset: Scaled::ZERO,
                             elements,
                             vadjusts: Vec::new(),
+                            footnotes: Vec::new(),
                             span,
                         },
                         eqtb,
@@ -3645,6 +4169,8 @@ impl StomachBuilder {
             centering: self.carryover.centering,
             suppress_next_indent: self.carryover.suppress_next_indent,
             resumed_after_display: self.carryover.resumed_after_display,
+            col_top_float_height: self.carryover.col_top_float_height,
+            col_top_float_items_len: self.carryover.col_top_float_items_len,
             width,
         };
         self.carryover.resumed_after_display = false;
@@ -3655,6 +4181,8 @@ impl StomachBuilder {
         self.carryover.has_boxes_on_page = false;
         self.carryover.centering = false;
         self.carryover.suppress_next_indent = true;
+        self.carryover.col_top_float_height = Scaled::ZERO;
+        self.carryover.col_top_float_items_len = 0;
         saved
     }
 
@@ -3669,6 +4197,8 @@ impl StomachBuilder {
         self.carryover.centering = saved.centering;
         self.carryover.suppress_next_indent = saved.suppress_next_indent;
         self.carryover.resumed_after_display = saved.resumed_after_display;
+        self.carryover.col_top_float_height = saved.col_top_float_height;
+        self.carryover.col_top_float_items_len = saved.col_top_float_items_len;
     }
 
     fn emit_destination(&mut self, name: String) {
@@ -3701,9 +4231,29 @@ impl StomachBuilder {
                 left_offset: Scaled::ZERO,
                 elements: vec![dest_el],
                 vadjusts: Vec::new(),
+                footnotes: Vec::new(),
                 span: SourceSpan::default(),
             }));
         }
+    }
+
+    fn inline_vitems_footnote_height(&self) -> Scaled {
+        let mut h = Scaled::ZERO;
+        let mut has_fn = !self.carryover.pending_footnotes.is_empty();
+        for it in &self.carryover.pending_vitems {
+            if let VItem::Line(l) = it {
+                if !l.footnotes.is_empty() {
+                    if !has_fn {
+                        h += Scaled::from_pt_f64(12.0);
+                        has_fn = true;
+                    }
+                    for fl in &l.footnotes {
+                        h += (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+                    }
+                }
+            }
+        }
+        h
     }
 
     fn available_col_vsize(&self, eqtb: &Eqtb) -> Scaled {
@@ -3730,6 +4280,14 @@ impl StomachBuilder {
     ) {
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
         let vsize = eqtb.dimen(DimenReg::VSIZE);
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (top_frac, dbl_top_frac) = match cls_kind {
+            1 => (0.90, 0.80),
+            2 => (0.90, 0.90),
+            3 => (0.97, 0.97),
+            _ => (0.70, 0.72),
+        };
+        let (floatsep, textfloatsep, intextsep) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
         let placement = if spec_str.contains('H') || spec_str.contains('h') {
             FloatPlacement::Here
         } else if spec_str.contains('b') {
@@ -3740,19 +4298,18 @@ impl StomachBuilder {
             FloatPlacement::Top
         };
 
-        let sep_glue = VItem::Glue {
-            spec: GlueSpec::fixed(Scaled::from_pt_f64(8.0)),
-            discardable: false,
-            span: SourceSpan::default(),
-        };
-
         if spanning && is_twocol {
             if self.carryover.active_column == 0
                 && !self.carryover.has_boxes_on_page
+                && self.carryover.pending_spanning_floats.is_empty()
                 && self.carryover.top_spanning_height + float_h
-                    <= Scaled::from_sp(((vsize.sp() as f64) * 0.72) as i32)
+                    <= Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32)
             {
-                vitems.push(sep_glue);
+                vitems.push(VItem::Glue {
+                    spec: textfloatsep,
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
                 let added = vlist_natural_height(&vitems);
                 self.carryover.top_spanning_height += added;
                 self.carryover.top_spanning_vitems.extend(vitems);
@@ -3770,14 +4327,27 @@ impl StomachBuilder {
         let avail = self.available_col_vsize(eqtb);
         match placement {
             FloatPlacement::Here => {
-                if self.carryover.natural_height + float_h <= avail
+                let sep_h = if self.carryover.has_boxes_on_page {
+                    intextsep.width + intextsep.width
+                } else {
+                    intextsep.width
+                };
+                if self.carryover.natural_height + float_h + sep_h - self.carryover.total_shrink - intextsep.shrink <= avail
                     || !self.carryover.has_boxes_on_page
                 {
                     if self.carryover.has_boxes_on_page {
-                        self.carryover.pending_vitems.push(sep_glue.clone());
+                        self.carryover.pending_vitems.push(VItem::Glue {
+                            spec: intextsep,
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
                     }
                     self.carryover.pending_vitems.extend(vitems);
-                    self.carryover.pending_vitems.push(sep_glue);
+                    self.carryover.pending_vitems.push(VItem::Glue {
+                        spec: intextsep,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
                     self.recompute_carryover_totals();
                 } else {
                     self.carryover.pending_top_floats.push(DeferredFloat {
@@ -3789,21 +4359,70 @@ impl StomachBuilder {
                 }
             }
             FloatPlacement::Top => {
-                if !self.carryover.has_boxes_on_page
-                    && float_h <= Scaled::from_sp(((avail.sp() as f64) * 0.78) as i32)
-                {
-                    self.carryover.pending_vitems.extend(vitems);
-                    self.carryover.pending_vitems.push(sep_glue);
-                    self.recompute_carryover_totals();
-                } else if !is_twocol
-                    && self.carryover.natural_height + float_h <= avail
-                    && spec_str.contains('t')
-                {
-                    // Single-column `[t]`: splice at the VERY TOP of the current page if it still fits!
-                    let mut new_top = vitems;
-                    new_top.push(sep_glue);
-                    new_top.append(&mut self.carryover.pending_vitems);
-                    self.carryover.pending_vitems = new_top;
+                // LaTeX \@tryfcolumn / \@addtocurcol: in BOTH one-column and two-column mode, a
+                // `[t]` float splices into the top area of the current column when no earlier
+                // `[t]` float is waiting, `\topfraction` is respected, and the column still fits.
+                let max_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
+                let has_prev_top = self.carryover.col_top_float_items_len > 0;
+                let extra_sep = if has_prev_top { floatsep } else { textfloatsep };
+                let new_top_h = if has_prev_top {
+                    self.carryover.col_top_float_height + floatsep.width + float_h
+                } else {
+                    float_h
+                };
+                let fits_top_frac = new_top_h <= max_top_h
+                    || (!self.carryover.has_boxes_on_page && !has_prev_top && float_h <= avail);
+                let fits_col = self.carryover.natural_height + float_h + extra_sep.width
+                    - self.carryover.total_shrink
+                    - extra_sep.shrink
+                    <= avail
+                    || (!self.carryover.has_boxes_on_page && !has_prev_top);
+
+                if self.carryover.pending_top_floats.is_empty() && fits_top_frac && fits_col {
+                    if has_prev_top {
+                        let ins_pos = self
+                            .carryover
+                            .col_top_float_items_len
+                            .saturating_sub(1)
+                            .min(self.carryover.pending_vitems.len());
+                        let mut ins = Vec::with_capacity(vitems.len() + 2);
+                        ins.push(VItem::Glue {
+                            spec: floatsep,
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
+                        ins.extend(vitems);
+                        let delta_len = ins.len();
+                        self.carryover.pending_vitems.splice(ins_pos..ins_pos, ins);
+                        self.carryover.col_top_float_items_len += delta_len;
+                        self.carryover.col_top_float_height = new_top_h;
+                    } else {
+                        // Drop initial \topskip adjustment glue above the first text line if present:
+                        // textfloatsep now separates the top float from that text line.
+                        if self.carryover.pending_vitems.len() >= 2
+                            && matches!(
+                                self.carryover.pending_vitems[0],
+                                VItem::Glue {
+                                    discardable: false,
+                                    ..
+                                }
+                            )
+                            && matches!(self.carryover.pending_vitems[1], VItem::Line(_))
+                        {
+                            self.carryover.pending_vitems.remove(0);
+                        }
+                        let mut ins = vitems;
+                        ins.push(VItem::Glue {
+                            spec: textfloatsep,
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
+                        let prefix_len = ins.len();
+                        ins.append(&mut self.carryover.pending_vitems);
+                        self.carryover.pending_vitems = ins;
+                        self.carryover.col_top_float_items_len = prefix_len;
+                        self.carryover.col_top_float_height = float_h;
+                    }
                     self.recompute_carryover_totals();
                 } else {
                     self.carryover.pending_top_floats.push(DeferredFloat {
@@ -3815,27 +4434,79 @@ impl StomachBuilder {
                 }
             }
             FloatPlacement::Bottom | FloatPlacement::Page => {
-                self.carryover.pending_bottom_floats.push(DeferredFloat {
-                    placement,
-                    spanning: false,
-                    vitems,
-                    natural_height: float_h,
-                });
+                // LaTeX \@addtocurcol: a `[b]` float attaches to the current column only if
+                // no earlier `[b]` float is deferred, `\bottomfraction` is respected, and the
+                // already-contributed column height still has room for it; otherwise it defers
+                // to a subsequent column instead of retroactively splitting earlier paragraphs.
+                let bot_frac = match cls_kind {
+                    1 => 0.40,
+                    2 => 0.90,
+                    3 => 0.97,
+                    _ => 0.30,
+                };
+                let full_col_avail = (vsize
+                    - self.carryover.top_spanning_height
+                    - self.carryover.footnote_height)
+                    .max(Scaled::from_pt_int(72));
+                let max_bot_h = Scaled::from_sp(((full_col_avail.sp() as f64) * bot_frac) as i32);
+                let cur_bot_h: Scaled = self
+                    .carryover
+                    .pending_bottom_floats
+                    .iter()
+                    .fold(Scaled::ZERO, |a, f| a + f.natural_height);
+                let extra_sep = if self.carryover.pending_bottom_floats.is_empty() {
+                    textfloatsep
+                } else {
+                    floatsep
+                };
+                let fits_bot_frac = cur_bot_h + float_h <= max_bot_h
+                    || (cur_bot_h.sp() == 0 && !self.carryover.has_boxes_on_page && float_h <= full_col_avail);
+                let fits_col = self.carryover.natural_height + float_h + extra_sep.width
+                    - self.carryover.total_shrink
+                    - extra_sep.shrink
+                    <= avail;
+                if self.carryover.deferred_bottom_floats.is_empty() && fits_bot_frac && fits_col {
+                    self.carryover.pending_bottom_floats.push(DeferredFloat {
+                        placement,
+                        spanning: false,
+                        vitems,
+                        natural_height: float_h,
+                    });
+                } else {
+                    self.carryover.deferred_bottom_floats.push(DeferredFloat {
+                        placement,
+                        spanning: false,
+                        vitems,
+                        natural_height: float_h,
+                    });
+                }
             }
         }
     }
 
-    fn inject_top_floats_if_empty(&mut self, eqtb: &Eqtb) {
-        if self.carryover.active_column == 0 && !self.carryover.has_boxes_on_page {
+    /// Place deferred spanning floats (when starting column 0 of a new page) and deferred `[t]`
+    /// floats at the top of the newly started column, even when `pending_vitems` already carries
+    /// split lines from the previous column/page.
+    fn inject_top_floats_at_column_start(&mut self, eqtb: &Eqtb) {
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (top_frac, dbl_top_frac) = match cls_kind {
+            1 => (0.90, 0.80),
+            2 => (0.90, 0.90),
+            3 => (0.97, 0.97),
+            _ => (0.70, 0.72),
+        };
+        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+
+        if self.carryover.active_column == 0 && !self.carryover.pending_spanning_floats.is_empty() {
             let vsize = eqtb.dimen(DimenReg::VSIZE);
-            let max_span_h = Scaled::from_sp(((vsize.sp() as f64) * 0.72) as i32);
+            let max_span_h = Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32);
             while let Some(front) = self.carryover.pending_spanning_floats.first() {
                 if self.carryover.top_spanning_height + front.natural_height <= max_span_h
                     || self.carryover.top_spanning_height.sp() == 0
                 {
                     let mut fl = self.carryover.pending_spanning_floats.remove(0);
                     fl.vitems.push(VItem::Glue {
-                        spec: GlueSpec::fixed(Scaled::from_pt_f64(8.0)),
+                        spec: textfloatsep,
                         discardable: false,
                         span: SourceSpan::default(),
                     });
@@ -3850,21 +4521,27 @@ impl StomachBuilder {
             }
         }
 
-        if !self.carryover.has_boxes_on_page && !self.carryover.pending_top_floats.is_empty() {
+        if self.carryover.col_top_float_items_len == 0 && !self.carryover.pending_top_floats.is_empty() {
             let avail = self.available_col_vsize(eqtb);
-            let max_top_h = Scaled::from_sp(((avail.sp() as f64) * 0.75) as i32);
+            let max_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
             let mut prefix = Vec::new();
             let mut used = Scaled::ZERO;
+            let mut count = 0usize;
             while let Some(front) = self.carryover.pending_top_floats.first() {
-                if used + front.natural_height <= max_top_h || used.sp() == 0 {
+                let sep_before = if count > 0 { floatsep.width } else { Scaled::ZERO };
+                if used + sep_before + front.natural_height <= max_top_h || count == 0 {
                     let fl = self.carryover.pending_top_floats.remove(0);
-                    used += fl.natural_height + Scaled::from_pt_f64(8.0);
+                    if count > 0 {
+                        prefix.push(VItem::Glue {
+                            spec: floatsep,
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
+                        used += floatsep.width;
+                    }
+                    used += fl.natural_height;
                     prefix.extend(fl.vitems);
-                    prefix.push(VItem::Glue {
-                        spec: GlueSpec::fixed(Scaled::from_pt_f64(8.0)),
-                        discardable: false,
-                        span: SourceSpan::default(),
-                    });
+                    count += 1;
                     if used >= max_top_h {
                         break;
                     }
@@ -3873,9 +4550,68 @@ impl StomachBuilder {
                 }
             }
             if !prefix.is_empty() {
+                if self.carryover.pending_vitems.len() >= 2
+                    && matches!(
+                        self.carryover.pending_vitems[0],
+                        VItem::Glue {
+                            discardable: false,
+                            ..
+                        }
+                    )
+                    && matches!(self.carryover.pending_vitems[1], VItem::Line(_))
+                {
+                    self.carryover.pending_vitems.remove(0);
+                }
+                prefix.push(VItem::Glue {
+                    spec: textfloatsep,
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
+                let prefix_len = prefix.len();
                 prefix.append(&mut self.carryover.pending_vitems);
                 self.carryover.pending_vitems = prefix;
+                self.carryover.col_top_float_height = used;
+                self.carryover.col_top_float_items_len = prefix_len;
                 self.recompute_carryover_totals();
+            }
+        }
+
+        if !self.carryover.deferred_bottom_floats.is_empty() {
+            let bot_frac = match cls_kind {
+                1 => 0.40,
+                2 => 0.90,
+                3 => 0.97,
+                _ => 0.30,
+            };
+            let full_col_avail = (eqtb.dimen(DimenReg::VSIZE)
+                - self.carryover.top_spanning_height
+                - self.carryover.footnote_height)
+                .max(Scaled::from_pt_int(72));
+            let max_bot_h = Scaled::from_sp(((full_col_avail.sp() as f64) * bot_frac) as i32);
+            let mut cur_bot_h: Scaled = self
+                .carryover
+                .pending_bottom_floats
+                .iter()
+                .fold(Scaled::ZERO, |a, f| a + f.natural_height);
+            while let Some(front) = self.carryover.deferred_bottom_floats.first() {
+                let extra_sep = if self.carryover.pending_bottom_floats.is_empty() {
+                    textfloatsep
+                } else {
+                    floatsep
+                };
+                let avail_now = self.available_col_vsize(eqtb);
+                let fits_frac = cur_bot_h + front.natural_height <= max_bot_h || cur_bot_h.sp() == 0;
+                let fits_col = self.carryover.natural_height + front.natural_height + extra_sep.width
+                    - self.carryover.total_shrink
+                    - extra_sep.shrink
+                    <= avail_now;
+                if fits_frac && fits_col {
+                    let bf = self.carryover.deferred_bottom_floats.remove(0);
+                    cur_bot_h += bf.natural_height;
+                    self.carryover.pending_bottom_floats.push(bf);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -3883,10 +4619,15 @@ impl StomachBuilder {
     fn force_ship_current_page(&mut self, eqtb: &mut Eqtb, fonts: &FontSystem) {
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
         let cur = core::mem::take(&mut self.carryover.pending_vitems);
+        self.carryover.col_top_float_height = Scaled::ZERO;
+        self.carryover.col_top_float_items_len = 0;
         if is_twocol && self.carryover.active_column == 1 {
             let col1 = core::mem::take(&mut self.carryover.col1_vitems);
             self.ship_assembled_page(col1, Some(cur), eqtb, fonts);
         } else if is_twocol {
+            self.carryover.col1_footnotes = core::mem::take(&mut self.carryover.pending_footnotes);
+            self.carryover.col1_footnote_height = self.carryover.footnote_height;
+            self.carryover.footnote_height = Scaled::ZERO;
             self.ship_assembled_page(cur, Some(Vec::new()), eqtb, fonts);
         } else {
             self.ship_assembled_page(cur, None, eqtb, fonts);
@@ -3927,7 +4668,8 @@ impl StomachBuilder {
                 }
             }
 
-            if self.carryover.natural_height - self.carryover.total_shrink <= effective_vsize {
+            let inline_fn_h = self.inline_vitems_footnote_height();
+            if self.carryover.natural_height + inline_fn_h - self.carryover.total_shrink <= effective_vsize {
                 break;
             }
 
@@ -3935,6 +4677,7 @@ impl StomachBuilder {
                 &self.carryover.pending_vitems,
                 effective_vsize,
                 eqtb.dimen(DimenReg::MAX_DEPTH),
+                !self.carryover.pending_footnotes.is_empty(),
             );
             let col_items: Vec<VItem> = self.carryover.pending_vitems.drain(..break_idx).collect();
             // TeX discards glue and penalties at the top of a page (§1000) — except glue a
@@ -3969,37 +4712,50 @@ impl StomachBuilder {
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
     ) {
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        self.carryover.col_top_float_height = Scaled::ZERO;
+        self.carryover.col_top_float_items_len = 0;
         // Attach any `[b]` bottom floats destined for this column
         if !self.carryover.pending_bottom_floats.is_empty() {
             let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
             col_items.push(VItem::Glue {
-                spec: GlueSpec::fixed(Scaled::from_pt_f64(8.0)),
+                spec: textfloatsep,
                 discardable: false,
                 span: SourceSpan::default(),
             });
-            for bf in bfloats {
+            for (idx, bf) in bfloats.into_iter().enumerate() {
+                if idx > 0 {
+                    col_items.push(VItem::Glue {
+                        spec: floatsep,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                }
                 col_items.extend(bf.vitems);
             }
         }
 
         if is_twocol && self.carryover.active_column == 0 {
+            let mut col1_fn = core::mem::take(&mut self.carryover.pending_footnotes);
+            extract_vitem_footnotes(&mut col_items, &mut col1_fn);
+            self.carryover.col1_footnote_height = footnote_block_height(&col1_fn);
+            self.carryover.col1_footnotes = col1_fn;
             self.carryover.col1_vitems = col_items;
-            self.carryover.col1_footnotes = core::mem::take(&mut self.carryover.pending_footnotes);
-            self.carryover.col1_footnote_height = self.carryover.footnote_height;
             self.carryover.footnote_height = Scaled::ZERO;
             self.carryover.active_column = 1;
             self.recompute_carryover_totals();
-            self.inject_top_floats_if_empty(eqtb);
+            self.inject_top_floats_at_column_start(eqtb);
         } else if is_twocol {
             let col1 = core::mem::take(&mut self.carryover.col1_vitems);
             self.ship_assembled_page(col1, Some(col_items), eqtb, fonts);
             self.carryover.active_column = 0;
             self.recompute_carryover_totals();
-            self.inject_top_floats_if_empty(eqtb);
+            self.inject_top_floats_at_column_start(eqtb);
         } else {
             self.ship_assembled_page(col_items, None, eqtb, fonts);
             self.recompute_carryover_totals();
-            self.inject_top_floats_if_empty(eqtb);
+            self.inject_top_floats_at_column_start(eqtb);
         }
     }
 
@@ -4012,12 +4768,15 @@ impl StomachBuilder {
         self.abandon_open_boxes();
         self.flush_paragraph(eqtb, fonts, hyphen);
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
 
-        // Flush any remaining deferred floats into the final column/page (bounded guard)
+        // Flush any remaining deferred spanning, `[t]`, or deferred `[b]` floats into final columns/pages (bounded guard).
+        // Keep active `[b]` bottom floats attached to the bottom of the final column below `\vfil`.
         let mut float_flush_guard = 0usize;
         while (!self.carryover.pending_spanning_floats.is_empty()
             || !self.carryover.pending_top_floats.is_empty()
-            || !self.carryover.pending_bottom_floats.is_empty())
+            || !self.carryover.deferred_bottom_floats.is_empty())
             && float_flush_guard < 16
         {
             float_flush_guard += 1;
@@ -4026,33 +4785,70 @@ impl StomachBuilder {
                     || self.carryover.has_boxes_on_page
                     || !self.carryover.col1_vitems.is_empty()
                 {
+                    if !self.carryover.pending_bottom_floats.is_empty() {
+                        let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
+                        self.carryover.pending_vitems.push(VItem::Glue {
+                            spec: GlueSpec::hfil(),
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
+                        for (idx, bf) in bfloats.into_iter().enumerate() {
+                            if idx > 0 {
+                                self.carryover.pending_vitems.push(VItem::Glue {
+                                    spec: floatsep,
+                                    discardable: false,
+                                    span: SourceSpan::default(),
+                                });
+                            }
+                            self.carryover.pending_vitems.extend(bf.vitems);
+                        }
+                    }
                     self.force_ship_current_page(eqtb, fonts);
                 }
-                self.inject_top_floats_if_empty(eqtb);
-                // If an oversized spanning float still remains on an already-used top area, ship it standalone
+                self.inject_top_floats_at_column_start(eqtb);
                 if !self.carryover.pending_spanning_floats.is_empty()
                     && !self.carryover.top_spanning_vitems.is_empty()
                 {
                     self.force_ship_current_page(eqtb, fonts);
-                    self.inject_top_floats_if_empty(eqtb);
+                    self.inject_top_floats_at_column_start(eqtb);
+                }
+            }
+            if !self.carryover.deferred_bottom_floats.is_empty() {
+                // Advance to a fresh column/page so deferred `[b]` floats land in the next column.
+                let cur_col = core::mem::take(&mut self.carryover.pending_vitems);
+                if !cur_col.is_empty() || !self.carryover.pending_bottom_floats.is_empty() {
+                    let mut col_with_fil = cur_col;
+                    col_with_fil.push(VItem::Glue {
+                        spec: GlueSpec::hfil(),
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                    self.complete_column_or_page(col_with_fil, is_twocol, eqtb, fonts);
+                }
+                for dbf in core::mem::take(&mut self.carryover.deferred_bottom_floats) {
+                    self.carryover.pending_bottom_floats.push(dbf);
                 }
             }
             for tf in core::mem::take(&mut self.carryover.pending_top_floats) {
                 self.carryover.pending_vitems.extend(tf.vitems);
-            }
-            for bf in core::mem::take(&mut self.carryover.pending_bottom_floats) {
-                self.carryover.pending_vitems.extend(bf.vitems);
+                self.carryover.pending_vitems.push(VItem::Glue {
+                    spec: floatsep,
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
             }
             self.recompute_carryover_totals();
             self.try_ship_pages(eqtb, fonts, false);
         }
 
+        let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
         let has_remaining = self.carryover.has_boxes_on_page
             || !self.carryover.pending_vitems.is_empty()
             || !self.carryover.col1_vitems.is_empty()
             || !self.carryover.top_spanning_vitems.is_empty()
             || !self.carryover.pending_footnotes.is_empty()
-            || !self.carryover.col1_footnotes.is_empty();
+            || !self.carryover.col1_footnotes.is_empty()
+            || !bfloats.is_empty();
 
         if has_remaining {
             let mut rem = core::mem::take(&mut self.carryover.pending_vitems);
@@ -4062,22 +4858,45 @@ impl StomachBuilder {
                 || !self.carryover.col1_vitems.is_empty()
                 || !self.carryover.top_spanning_vitems.is_empty()
                 || !self.carryover.pending_footnotes.is_empty()
-                || !self.carryover.col1_footnotes.is_empty();
+                || !self.carryover.col1_footnotes.is_empty()
+                || !bfloats.is_empty();
 
             if has_visible {
-                // \end{document} is \clearpage, whose \newpage ends the column with \vfil:
-                // the last column is not stretched to the bottom, and columns are not
-                // balanced (LaTeX needs the balance or flushend package for that).
+                // \end{document} is \clearpage, whose \newpage ends the column with \vfil; any `[b]`
+                // bottom floats sit below \vfil at the bottom of the column.
                 rem.push(VItem::Glue {
                     spec: GlueSpec::hfil(),
                     discardable: false,
                     span: SourceSpan::default(),
                 });
+                if !bfloats.is_empty() {
+                    rem.push(VItem::Glue {
+                        spec: textfloatsep,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                    for (idx, bf) in bfloats.into_iter().enumerate() {
+                        if idx > 0 {
+                            rem.push(VItem::Glue {
+                                spec: floatsep,
+                                discardable: false,
+                                span: SourceSpan::default(),
+                            });
+                        }
+                        rem.extend(bf.vitems);
+                    }
+                }
+                self.carryover.col_top_float_height = Scaled::ZERO;
+                self.carryover.col_top_float_items_len = 0;
                 if is_twocol {
                     if self.carryover.active_column == 1 {
                         let col1 = core::mem::take(&mut self.carryover.col1_vitems);
                         self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
                     } else {
+                        self.carryover.col1_footnotes =
+                            core::mem::take(&mut self.carryover.pending_footnotes);
+                        self.carryover.col1_footnote_height = self.carryover.footnote_height;
+                        self.carryover.footnote_height = Scaled::ZERO;
                         self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
                     }
                     self.carryover.active_column = 0;
@@ -4131,7 +4950,7 @@ impl StomachBuilder {
 
     fn ship_assembled_page(
         &mut self,
-        col1_items: Vec<VItem>,
+        mut col1_items: Vec<VItem>,
         col2_items_opt: Option<Vec<VItem>>,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
@@ -4162,14 +4981,16 @@ impl StomachBuilder {
 
         let col_avail_vsize = (vsize - (col_top_y - voffset)).max(Scaled::from_pt_int(72));
 
-        if let Some(col2_items) = col2_items_opt {
+        if let Some(mut col2_items) = col2_items_opt {
             // Two-column page!
-            let col1_fn = core::mem::take(&mut self.carryover.col1_footnotes);
-            let col1_fn_h = self.carryover.col1_footnote_height;
+            let mut col1_fn = core::mem::take(&mut self.carryover.col1_footnotes);
+            extract_vitem_footnotes(&mut col1_items, &mut col1_fn);
+            let col1_fn_h = footnote_block_height(&col1_fn);
             self.carryover.col1_footnote_height = Scaled::ZERO;
 
-            let col2_fn = core::mem::take(&mut self.carryover.pending_footnotes);
-            let col2_fn_h = self.carryover.footnote_height;
+            let mut col2_fn = core::mem::take(&mut self.carryover.pending_footnotes);
+            extract_vitem_footnotes(&mut col2_items, &mut col2_fn);
+            let col2_fn_h = footnote_block_height(&col2_fn);
             self.carryover.footnote_height = Scaled::ZERO;
 
             let c1_end_y = render_vitems_at(
@@ -4222,8 +5043,9 @@ impl StomachBuilder {
             }
         } else {
             // Single-column page!
-            let footnotes = core::mem::take(&mut self.carryover.pending_footnotes);
-            let fn_reserved = self.carryover.footnote_height;
+            let mut footnotes = core::mem::take(&mut self.carryover.pending_footnotes);
+            extract_vitem_footnotes(&mut col1_items, &mut footnotes);
+            let fn_reserved = footnote_block_height(&footnotes);
             self.carryover.footnote_height = Scaled::ZERO;
 
             let end_y = render_vitems_at(
@@ -4244,23 +5066,56 @@ impl StomachBuilder {
             );
         }
 
-        // Centered running page number footer across full text width
+        // Running page number: IEEEtran puts page numbers in the header (pages 1+), revtex4-2 puts
+        // page numbers in the header on pages 2+ (`\thispagestyle{titlepage}` on page 1), acmart
+        // `[nonacm]` suppresses page numbers, and standard classes center the page number in the footer.
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = cls_flags & 0xFF;
+        let nonacm = (cls_flags & 512) != 0;
         let pg_str = display_num.to_string();
         let (normal_pt, _) = latex_size_pt(eqtb.count(CountReg::CLASS_PT), LatexSize::Normal);
-        let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt));
-        let pg_box = self.make_marker_box(&pg_str, pg_fk, 0x0000_00ff, SourceSpan::default(), fonts);
-        let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
-        // LaTeX's \footskip: 30pt from the bottom of the text block to the footer baseline.
-        let footer_y = voffset + vsize + Scaled::from_pt_int(30);
-        elements.push(LayoutElement::GlyphRun {
-            x: footer_x,
-            baseline_y: footer_y,
-            text: pg_str,
-            font: pg_fk,
-            width: pg_box.width,
-            color_rgba: 0x0000_00ff,
-            span: SourceSpan::default(),
-        });
+        if cls_kind == 3 && nonacm {
+            // acmart [nonacm]: no page number.
+        } else if cls_kind == 2 && display_num == 1 {
+            // revtex4-2 page 1 (\thispagestyle{titlepage}): no page number.
+        } else if matches!(cls_kind, 1 | 2) {
+            let hdr_pt = if cls_kind == 1 { 8.0 } else { normal_pt };
+            let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(hdr_pt));
+            let pg_box = self.text_box(&pg_str, pg_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+            let hdr_x = if display_num % 2 != 0 {
+                hoffset + full_tw - pg_box.width
+            } else {
+                hoffset
+            };
+            let hdr_y = (voffset - Scaled::from_pt_f64(20.0)).max(Scaled::from_pt_f64(24.0));
+            elements.insert(
+                0,
+                LayoutElement::GlyphRun {
+                    x: hdr_x,
+                    baseline_y: hdr_y,
+                    text: pg_str,
+                    font: pg_fk,
+                    width: pg_box.width,
+                    color_rgba: 0x0000_00ff,
+                    span: SourceSpan::default(),
+                },
+            );
+        } else {
+            let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt));
+            let pg_box = self.text_box(&pg_str, pg_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+            let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
+            // LaTeX's \footskip: 30pt from the bottom of the text block to the footer baseline.
+            let footer_y = voffset + vsize + Scaled::from_pt_int(30);
+            elements.push(LayoutElement::GlyphRun {
+                x: footer_x,
+                baseline_y: footer_y,
+                text: pg_str,
+                font: pg_fk,
+                width: pg_box.width,
+                color_rgba: 0x0000_00ff,
+                span: SourceSpan::default(),
+            });
+        }
 
         let page_number = self.total_shipped_count() + 1;
         let bg_raw = eqtb.count(CountReg::PAGE_BG_RGBA) as u32;
@@ -4291,6 +5146,27 @@ impl StomachBuilder {
             eqtb.set_skip(SkipReg::LAST_SKIP, GlueSpec::ZERO, true);
         }
     }
+}
+
+fn extract_vitem_footnotes(items: &mut [VItem], out: &mut Vec<BrokenLine>) {
+    for it in items {
+        if let VItem::Line(l) = it {
+            if !l.footnotes.is_empty() {
+                out.extend(core::mem::take(&mut l.footnotes));
+            }
+        }
+    }
+}
+
+fn footnote_block_height(footnotes: &[BrokenLine]) -> Scaled {
+    if footnotes.is_empty() {
+        return Scaled::ZERO;
+    }
+    let mut h = Scaled::from_pt_f64(12.0);
+    for fl in footnotes {
+        h += (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+    }
+    h
 }
 
 fn vlist_natural_height(items: &[VItem]) -> Scaled {
@@ -4561,7 +5437,10 @@ fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
                 text.push(' ');
             }
             // A discretionary in a box shows its no-break text, the items after it.
-            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
+            HItem::Penalty { .. }
+            | HItem::VAdjust { .. }
+            | HItem::InsertFootnotes(_)
+            | HItem::Disc { .. } => {}
         }
     }
     let target = match spec {
@@ -4623,7 +5502,10 @@ fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
                 flush(&mut run, &mut elements);
                 x += set.glue_width(&spec);
             }
-            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
+            HItem::Penalty { .. }
+            | HItem::VAdjust { .. }
+            | HItem::InsertFootnotes(_)
+            | HItem::Disc { .. } => {}
         }
     }
     flush(&mut run, &mut elements);
@@ -5164,6 +6046,13 @@ fn isolated_glyph(ch: char, font: FontKey, color_rgba: u32, span: SourceSpan, fo
     }
     let gm = if let Some(base_ascii) = unicode_accent_base_ascii(ch) {
         fonts.glyph(font, base_ascii)
+    } else if is_combining_mark(ch) {
+        ferritex_fonts::GlyphMetrics {
+            width: Scaled::ZERO,
+            height: Scaled::ZERO,
+            depth: Scaled::ZERO,
+            italic: Scaled::ZERO,
+        }
     } else {
         ferritex_fonts::GlyphMetrics {
             width: Scaled::from_sp(((font.size_sp.sp() as f64) * 0.55) as i32),
@@ -5200,6 +6089,7 @@ fn typeset_text_hitems(
     unrestricted: bool,
     eqtb: Option<&Eqtb>,
 ) {
+    let composed_text = normalize_combining_accents(text);
     let mut codes: Vec<u8> = Vec::new();
     let flush = |codes: &mut Vec<u8>, out: &mut Vec<HItem>| {
         if codes.is_empty() {
@@ -5211,7 +6101,7 @@ fn typeset_text_hitems(
         codes.clear();
     };
     let mut sf = 1000;
-    for ch in text.chars() {
+    for ch in composed_text.chars() {
         if ch == ' ' || ch == '\n' {
             flush(&mut codes, out);
             let spec = match eqtb {
@@ -5235,28 +6125,311 @@ fn typeset_text_hitems(
 
 fn unicode_accent_base_ascii(ch: char) -> Option<u8> {
     Some(match ch {
-        '\u{00e0}' | '\u{00e1}' | '\u{00e2}' | '\u{00e3}' | '\u{00e4}' | '\u{00e5}' | '\u{0101}' => b'a',
-        '\u{00c0}' | '\u{00c1}' | '\u{00c4}' | '\u{00c5}' => b'A',
-        '\u{00e7}' | '\u{0107}' | '\u{010d}' => b'c',
-        '\u{00c7}' | '\u{0106}' | '\u{010c}' => b'C',
-        '\u{00e8}' | '\u{00e9}' | '\u{00ea}' | '\u{00eb}' | '\u{0113}' => b'e',
-        '\u{00c9}' => b'E',
-        '\u{00ec}' | '\u{00ed}' | '\u{00ee}' | '\u{00ef}' => b'i',
+        '\u{00e0}'..='\u{00e5}' | '\u{0101}' | '\u{0103}' | '\u{0105}' => b'a',
+        '\u{00c0}'..='\u{00c5}' | '\u{0100}' | '\u{0102}' | '\u{0104}' => b'A',
+        '\u{00e7}' | '\u{0107}' | '\u{0109}' | '\u{010b}' | '\u{010d}' => b'c',
+        '\u{00c7}' | '\u{0106}' | '\u{0108}' | '\u{010a}' | '\u{010c}' => b'C',
+        '\u{010f}' => b'd',
+        '\u{010e}' => b'D',
+        '\u{00e8}'..='\u{00eb}' | '\u{0113}' | '\u{0115}' | '\u{0117}' | '\u{0119}' | '\u{011b}' => b'e',
+        '\u{00c8}'..='\u{00cb}' | '\u{0112}' | '\u{0114}' | '\u{0116}' | '\u{0118}' | '\u{011a}' => b'E',
+        '\u{011d}' | '\u{011f}' | '\u{0121}' => b'g',
+        '\u{011c}' | '\u{011e}' | '\u{0120}' => b'G',
+        '\u{00ec}'..='\u{00ef}' | '\u{0129}' | '\u{012b}' | '\u{012d}' => b'i',
+        '\u{00cc}'..='\u{00cf}' | '\u{0128}' | '\u{012a}' | '\u{012c}' | '\u{0130}' => b'I',
         '\u{0142}' => b'l',
         '\u{0141}' => b'L',
-        '\u{00f1}' => b'n',
-        '\u{00f2}' | '\u{00f3}' | '\u{00f4}' | '\u{00f5}' | '\u{00f6}' | '\u{00f8}'
-        | '\u{014d}' | '\u{0151}' => b'o',
-        '\u{00d6}' | '\u{00d8}' | '\u{0150}' => b'O',
-        '\u{015b}' | '\u{0161}' => b's',
-        '\u{0160}' => b'S',
-        '\u{00f9}' | '\u{00fa}' | '\u{00fb}' | '\u{00fc}' | '\u{0171}' => b'u',
-        '\u{00dc}' | '\u{0170}' => b'U',
-        '\u{00fd}' => b'y',
-        '\u{017e}' => b'z',
-        '\u{017d}' => b'Z',
+        '\u{00f1}' | '\u{0144}' | '\u{0148}' => b'n',
+        '\u{00d1}' | '\u{0143}' | '\u{0147}' => b'N',
+        '\u{00f2}'..='\u{00f6}' | '\u{00f8}' | '\u{014d}' | '\u{014f}' | '\u{0151}' => b'o',
+        '\u{00d2}'..='\u{00d6}' | '\u{00d8}' | '\u{014c}' | '\u{014e}' | '\u{0150}' => b'O',
+        '\u{0155}' | '\u{0159}' => b'r',
+        '\u{0154}' | '\u{0158}' => b'R',
+        '\u{015b}' | '\u{015d}' | '\u{015f}' | '\u{0161}' => b's',
+        '\u{015a}' | '\u{015c}' | '\u{015e}' | '\u{0160}' => b'S',
+        '\u{0163}' | '\u{0165}' => b't',
+        '\u{0162}' | '\u{0164}' => b'T',
+        '\u{00f9}'..='\u{00fc}' | '\u{0169}' | '\u{016b}' | '\u{016d}' | '\u{016f}' | '\u{0171}' => b'u',
+        '\u{00d9}'..='\u{00dc}' | '\u{0168}' | '\u{016a}' | '\u{016c}' | '\u{016e}' | '\u{0170}' => b'U',
+        '\u{00fd}' | '\u{00ff}' => b'y',
+        '\u{00dd}' | '\u{0178}' => b'Y',
+        '\u{017a}' | '\u{017c}' | '\u{017e}' => b'z',
+        '\u{0179}' | '\u{017b}' | '\u{017d}' => b'Z',
         _ => return None,
     })
+}
+
+#[inline]
+fn is_combining_mark(ch: char) -> bool {
+    ('\u{0300}'..='\u{036F}').contains(&ch)
+}
+
+fn compose_combining_accent(base: char, comb: char) -> Option<char> {
+    let b = if base == '\u{0131}' { 'i' } else { base };
+    Some(match (b, comb) {
+        ('a', '\u{0300}') => '\u{00e0}', ('A', '\u{0300}') => '\u{00c0}',
+        ('e', '\u{0300}') => '\u{00e8}', ('E', '\u{0300}') => '\u{00c8}',
+        ('i', '\u{0300}') => '\u{00ec}', ('I', '\u{0300}') => '\u{00cc}',
+        ('o', '\u{0300}') => '\u{00f2}', ('O', '\u{0300}') => '\u{00d2}',
+        ('u', '\u{0300}') => '\u{00f9}', ('U', '\u{0300}') => '\u{00d9}',
+        ('a', '\u{0301}') => '\u{00e1}', ('A', '\u{0301}') => '\u{00c1}',
+        ('c', '\u{0301}') => '\u{0107}', ('C', '\u{0301}') => '\u{0106}',
+        ('e', '\u{0301}') => '\u{00e9}', ('E', '\u{0301}') => '\u{00c9}',
+        ('i', '\u{0301}') => '\u{00ed}', ('I', '\u{0301}') => '\u{00cd}',
+        ('n', '\u{0301}') => '\u{0144}', ('N', '\u{0301}') => '\u{0143}',
+        ('o', '\u{0301}') => '\u{00f3}', ('O', '\u{0301}') => '\u{00d3}',
+        ('r', '\u{0301}') => '\u{0155}', ('R', '\u{0301}') => '\u{0154}',
+        ('s', '\u{0301}') => '\u{015b}', ('S', '\u{0301}') => '\u{015a}',
+        ('u', '\u{0301}') => '\u{00fa}', ('U', '\u{0301}') => '\u{00da}',
+        ('y', '\u{0301}') => '\u{00fd}', ('Y', '\u{0301}') => '\u{00dd}',
+        ('z', '\u{0301}') => '\u{017a}', ('Z', '\u{0301}') => '\u{0179}',
+        ('a', '\u{0302}') => '\u{00e2}', ('A', '\u{0302}') => '\u{00c2}',
+        ('c', '\u{0302}') => '\u{0109}', ('C', '\u{0302}') => '\u{0108}',
+        ('e', '\u{0302}') => '\u{00ea}', ('E', '\u{0302}') => '\u{00ca}',
+        ('g', '\u{0302}') => '\u{011d}', ('G', '\u{0302}') => '\u{011c}',
+        ('i', '\u{0302}') => '\u{00ee}', ('I', '\u{0302}') => '\u{00ce}',
+        ('o', '\u{0302}') => '\u{00f4}', ('O', '\u{0302}') => '\u{00d4}',
+        ('s', '\u{0302}') => '\u{015d}', ('S', '\u{0302}') => '\u{015c}',
+        ('u', '\u{0302}') => '\u{00fb}', ('U', '\u{0302}') => '\u{00db}',
+        ('a', '\u{0303}') => '\u{00e3}', ('A', '\u{0303}') => '\u{00c3}',
+        ('i', '\u{0303}') => '\u{0129}', ('I', '\u{0303}') => '\u{0128}',
+        ('n', '\u{0303}') => '\u{00f1}', ('N', '\u{0303}') => '\u{00d1}',
+        ('o', '\u{0303}') => '\u{00f5}', ('O', '\u{0303}') => '\u{00d5}',
+        ('u', '\u{0303}') => '\u{0169}', ('U', '\u{0303}') => '\u{0168}',
+        ('a', '\u{0304}') => '\u{0101}', ('A', '\u{0304}') => '\u{0100}',
+        ('e', '\u{0304}') => '\u{0113}', ('E', '\u{0304}') => '\u{0112}',
+        ('i', '\u{0304}') => '\u{012b}', ('I', '\u{0304}') => '\u{012a}',
+        ('o', '\u{0304}') => '\u{014d}', ('O', '\u{0304}') => '\u{014c}',
+        ('u', '\u{0304}') => '\u{016b}', ('U', '\u{0304}') => '\u{016a}',
+        ('a', '\u{0306}') => '\u{0103}', ('A', '\u{0306}') => '\u{0102}',
+        ('e', '\u{0306}') => '\u{0115}', ('E', '\u{0306}') => '\u{0114}',
+        ('g', '\u{0306}') => '\u{011f}', ('G', '\u{0306}') => '\u{011e}',
+        ('i', '\u{0306}') => '\u{012d}', ('I', '\u{0306}') => '\u{012c}',
+        ('o', '\u{0306}') => '\u{014f}', ('O', '\u{0306}') => '\u{014e}',
+        ('u', '\u{0306}') => '\u{016d}', ('U', '\u{0306}') => '\u{016c}',
+        ('c', '\u{0307}') => '\u{010b}', ('C', '\u{0307}') => '\u{010a}',
+        ('e', '\u{0307}') => '\u{0117}', ('E', '\u{0307}') => '\u{0116}',
+        ('g', '\u{0307}') => '\u{0121}', ('G', '\u{0307}') => '\u{0120}',
+        ('I', '\u{0307}') => '\u{0130}',
+        ('z', '\u{0307}') => '\u{017c}', ('Z', '\u{0307}') => '\u{017b}',
+        ('a', '\u{0308}') => '\u{00e4}', ('A', '\u{0308}') => '\u{00c4}',
+        ('e', '\u{0308}') => '\u{00eb}', ('E', '\u{0308}') => '\u{00cb}',
+        ('i', '\u{0308}') => '\u{00ef}', ('I', '\u{0308}') => '\u{00cf}',
+        ('o', '\u{0308}') => '\u{00f6}', ('O', '\u{0308}') => '\u{00d6}',
+        ('u', '\u{0308}') => '\u{00fc}', ('U', '\u{0308}') => '\u{00dc}',
+        ('y', '\u{0308}') => '\u{00ff}', ('Y', '\u{0308}') => '\u{0178}',
+        ('a', '\u{030a}') => '\u{00e5}', ('A', '\u{030a}') => '\u{00c5}',
+        ('u', '\u{030a}') => '\u{016f}', ('U', '\u{030a}') => '\u{016e}',
+        ('o', '\u{030b}') => '\u{0151}', ('O', '\u{030b}') => '\u{0150}',
+        ('u', '\u{030b}') => '\u{0171}', ('U', '\u{030b}') => '\u{0170}',
+        ('c', '\u{030c}') => '\u{010d}', ('C', '\u{030c}') => '\u{010c}',
+        ('d', '\u{030c}') => '\u{010f}', ('D', '\u{030c}') => '\u{010e}',
+        ('e', '\u{030c}') => '\u{011b}', ('E', '\u{030c}') => '\u{011a}',
+        ('n', '\u{030c}') => '\u{0148}', ('N', '\u{030c}') => '\u{0147}',
+        ('r', '\u{030c}') => '\u{0159}', ('R', '\u{030c}') => '\u{0158}',
+        ('s', '\u{030c}') => '\u{0161}', ('S', '\u{030c}') => '\u{0160}',
+        ('t', '\u{030c}') => '\u{0165}', ('T', '\u{030c}') => '\u{0164}',
+        ('z', '\u{030c}') => '\u{017e}', ('Z', '\u{030c}') => '\u{017d}',
+        ('c', '\u{0327}') => '\u{00e7}', ('C', '\u{0327}') => '\u{00c7}',
+        ('s', '\u{0327}') => '\u{015f}', ('S', '\u{0327}') => '\u{015e}',
+        ('t', '\u{0327}') => '\u{0163}', ('T', '\u{0327}') => '\u{0162}',
+        ('a', '\u{0328}') => '\u{0105}', ('A', '\u{0328}') => '\u{0104}',
+        ('e', '\u{0328}') => '\u{0119}', ('E', '\u{0328}') => '\u{0118}',
+        _ => return None,
+    })
+}
+
+fn normalize_combining_accents(text: &str) -> String {
+    if !text.chars().any(is_combining_mark) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_combining_mark(ch) {
+            if let Some(prev) = out.pop() {
+                if let Some(comp) = compose_combining_accent(prev, ch) {
+                    out.push(comp);
+                    continue;
+                }
+                out.push(prev);
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn to_upper_roman(mut n: usize) -> String {
+    const PAIRS: &[(usize, &str)] = &[
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(val, sym) in PAIRS {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
+}
+
+/// Float separation skips (`\floatsep`, `\textfloatsep`, `\intextsep`), measured from
+/// pdflatex (`size10/11/12.clo`, `IEEEtran.cls`, `acmart.cls`).
+fn class_float_seps(cls_kind: i32, class_pt: i32) -> (GlueSpec, GlueSpec, GlueSpec) {
+    let g = |w: f64, st: f64, sh: f64| {
+        GlueSpec::new(Scaled::from_pt_f64(w), Scaled::from_pt_f64(st), Scaled::from_pt_f64(sh))
+    };
+    match cls_kind {
+        1 => (g(10.2, 2.4, 2.4), g(18.6, 2.4, 4.8), g(10.2, 2.4, 2.4)),
+        3 => (g(12.0, 6.0, 4.0), g(15.0, 8.0, 5.0), g(12.0, 6.0, 4.0)),
+        _ if class_pt == 12 => (g(12.0, 2.0, 4.0), g(20.0, 2.0, 4.0), g(14.0, 4.0, 4.0)),
+        _ => (g(12.0, 2.0, 2.0), g(20.0, 2.0, 4.0), g(12.0, 2.0, 2.0)),
+    }
+}
+
+/// Apply class-specific two-column geometry (measured from pdflatex for `IEEEtran`,
+/// `revtex4-2`, `acmart`) and `latex.ltx`'s `\begin{document}` `\columnwidth = \textwidth`
+/// synchronization so preamble `\setlength{\textwidth}{...}` takes effect.
+fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
+    let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+    let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+    let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+    let cols = eqtb.count(CountReg::COLUMN_COUNT);
+    let cur_full_tw = eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+
+    if cls_kind >= 1 && cols >= 2 {
+        eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
+        // Only replace generic conference placeholder geometry (`pw - 2 * 48.98pt`), preserving
+        // any explicit preamble `\geometry` or `\setlength{\textwidth}` overrides.
+        let generic_tw = pw - Scaled::from_pt_f64(97.96);
+        if (cur_full_tw - generic_tw).sp().abs() <= Scaled::from_pt_int(1).sp() {
+            match cls_kind {
+                1 => {
+                    // IEEEtran.cls (measured from pdflatex): tw=516pt, cw=252pt, cs=12pt, th=696pt, ts=12pt
+                    let tw = Scaled::from_pt_f64(516.0).min(pw - Scaled::from_pt_int(72));
+                    let cs = Scaled::from_pt_f64(12.0);
+                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
+                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
+                    let voff = Scaled::from_pt_f64(52.68);
+                    let th = Scaled::from_pt_f64(696.0).min(ph - voff - Scaled::from_pt_int(36));
+                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
+                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
+                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
+                    let mut ts = eqtb.skip(SkipReg::TOPSKIP);
+                    ts.width = Scaled::from_pt_f64(12.0);
+                    eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
+                    eqtb.set_skip(
+                        SkipReg::PARSKIP,
+                        GlueSpec::new(
+                            Scaled::ZERO,
+                            Scaled::from_pt_f64(0.9),
+                            Scaled::from_pt_f64(0.45),
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                2 => {
+                    // revtex4-2.cls (measured from pdflatex): tw=510pt, cw=246pt, cs=18pt, th=672pt, bls=11.5pt
+                    let tw = Scaled::from_pt_f64(510.0).min(pw - Scaled::from_pt_int(72));
+                    let cs = Scaled::from_pt_f64(18.0);
+                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
+                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
+                    let voff = Scaled::from_pt_f64(52.27);
+                    let th = Scaled::from_pt_f64(672.0).min(ph - voff - Scaled::from_pt_int(36));
+                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
+                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
+                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
+                    if eqtb.count(CountReg::CLASS_PT) <= 10 {
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(11.5)),
+                            true,
+                        );
+                    }
+                    return;
+                }
+                3 => {
+                    // acmart.cls sigplan (measured from pdflatex): tw=505.89pt, cw=240.945pt, cs=24pt, th=646pt
+                    let tw = Scaled::from_pt_f64(505.89).min(pw - Scaled::from_pt_int(72));
+                    let cs = Scaled::from_pt_f64(24.0);
+                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
+                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
+                    let voff = Scaled::from_pt_f64(72.27);
+                    let th = Scaled::from_pt_f64(646.0).min(ph - voff - Scaled::from_pt_int(36));
+                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
+                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
+                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // latex.ltx `\document`: sync `\columnwidth` and `\hsize` from `\textwidth` if the preamble
+    // changed `\textwidth` (`\setlength{\textwidth}{...}`), and apply preamble `\oddsidemargin` / `\topmargin`.
+    if cur_full_tw.sp() > 0 {
+        let cs = eqtb.dimen(DimenReg::COLUMN_SEP);
+        let target_hsize = if cols >= 2 {
+            Scaled::from_sp(((cur_full_tw - cs).sp()).max(1) / 2)
+        } else {
+            cur_full_tw
+        };
+        let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
+        if (target_hsize - prev_hsize).sp().abs() > 4 {
+            eqtb.set_dimen(DimenReg::HSIZE, target_hsize, true);
+            let odd_m = eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN);
+            if odd_m.sp() != 0 {
+                eqtb.set_dimen(
+                    DimenReg::HOFFSET,
+                    (Scaled::from_pt_f64(72.27) + odd_m).max(Scaled::from_pt_int(18)),
+                    true,
+                );
+            } else if pw > cur_full_tw {
+                eqtb.set_dimen(
+                    DimenReg::HOFFSET,
+                    Scaled::from_sp((pw.sp() - cur_full_tw.sp()) / 2),
+                    true,
+                );
+            }
+        } else {
+            let odd_m = eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN);
+            if odd_m.sp() != 0 {
+                eqtb.set_dimen(
+                    DimenReg::HOFFSET,
+                    (Scaled::from_pt_f64(72.27) + odd_m).max(Scaled::from_pt_int(18)),
+                    true,
+                );
+            }
+        }
+    }
+    let top_m = eqtb.dimen(DimenReg::LATEX_TOPMARGIN);
+    if top_m.sp() != 0 {
+        let hh = eqtb.dimen(DimenReg::LATEX_HEADHEIGHT);
+        let hs = eqtb.dimen(DimenReg::LATEX_HEADSEP);
+        let head = if (hh + hs).sp() > 0 {
+            hh + hs
+        } else {
+            Scaled::from_pt_int(37)
+        };
+        eqtb.set_dimen(
+            DimenReg::VOFFSET,
+            (Scaled::from_pt_f64(72.27) + top_m + head).max(Scaled::from_pt_int(18)),
+            true,
+        );
+    }
 }
 
 fn compute_page_visual_hash(
@@ -5379,7 +6552,12 @@ fn compute_page_visual_hash(
 /// an overfull one); the cheapest breakpoint wins, and the search stops at the first overfull
 /// page or forced break. Box depths count up to `\maxdepth`. Returns the index of the break
 /// item; items before it make the page.
-fn find_best_page_break(items: &[VItem], vsize: Scaled, max_depth: Scaled) -> usize {
+fn find_best_page_break(
+    items: &[VItem],
+    vsize: Scaled,
+    max_depth: Scaled,
+    mut has_fn_already: bool,
+) -> usize {
     const INF_BAD: i64 = 10_000;
     const DEPLORABLE: i64 = 100_000;
     const AWFUL_BAD: i64 = 0x3FFF_FFFF;
@@ -5399,7 +6577,7 @@ fn find_best_page_break(items: &[VItem], vsize: Scaled, max_depth: Scaled) -> us
         };
         if r > 1290 { INF_BAD } else { (r * r * r + 0x20000) / 0x40000 }
     }
-    let goal = vsize.sp() as i64;
+    let mut goal = vsize.sp() as i64;
     let max_depth = max_depth.sp() as i64;
     let mut total: i64 = 0;
     let mut depth: i64 = 0;
@@ -5457,6 +6635,15 @@ fn find_best_page_break(items: &[VItem], vsize: Scaled, max_depth: Scaled) -> us
                 if depth > max_depth {
                     total += depth - max_depth;
                     depth = max_depth;
+                }
+                if !l.footnotes.is_empty() {
+                    if !has_fn_already {
+                        goal -= Scaled::from_pt_f64(12.0).sp() as i64;
+                        has_fn_already = true;
+                    }
+                    for fl in &l.footnotes {
+                        goal -= (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6)).sp() as i64;
+                    }
                 }
                 seen_box = true;
             }
@@ -5903,7 +7090,10 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
             }
         }
         assert!(saw_typewriter, "expected monospaced Typewriter glyphs from \\verb and lstlisting");
-        assert!(all_text.contains("Algorithm 1:"), "missing Algorithm 1 caption in: {all_text}");
+        assert!(
+            all_text.contains("Algorithm 1 Adaptive VQE Loop"),
+            "missing Algorithm 1 caption in: {all_text}"
+        );
         assert!(all_text.contains("Listing 1:"), "missing Listing 1 caption in: {all_text}");
         // siunitx sets the quantity in math, like pdfTeX.
         assert!(glyphs.contains("4.85GHz"), "missing \\SI GHz output in: {glyphs}");

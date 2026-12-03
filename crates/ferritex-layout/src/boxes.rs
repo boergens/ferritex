@@ -118,6 +118,9 @@ pub enum HItem {
         star: bool,
         span: SourceSpan,
     },
+    /// Mid-paragraph `\insert\footins` (tex.web §140, §888): migrates to the broken line's
+    /// footnotes so only footnotes whose anchor line lands on a column/page ship with it.
+    InsertFootnotes(Vec<BrokenLine>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,6 +131,7 @@ pub struct BrokenLine {
     pub left_offset: Scaled,
     pub elements: Vec<LayoutElement>,
     pub vadjusts: Vec<(GlueSpec, bool, SourceSpan)>,
+    pub footnotes: Vec<BrokenLine>,
     pub span: SourceSpan,
 }
 
@@ -197,7 +201,13 @@ pub struct PageCarryover {
     /// Single-column top/bottom float queues and full-width spanning float queue (`\@dblfp`).
     pub pending_top_floats: Vec<DeferredFloat>,
     pub pending_bottom_floats: Vec<DeferredFloat>,
+    pub deferred_bottom_floats: Vec<DeferredFloat>,
     pub pending_spanning_floats: Vec<DeferredFloat>,
+    /// Natural height and item prefix length of `[t]` floats already placed at the top of the active column.
+    pub col_top_float_height: Scaled,
+    pub col_top_float_items_len: usize,
+    /// Whether `\maketitle` has already been emitted (for classes where `abstract` precedes `\maketitle`).
+    pub maketitle_seen: bool,
 }
 
 /// Shipped-out typeset page with exact `Scaled` geometry, PDF links/bookmarks, and SyncTeX spans.

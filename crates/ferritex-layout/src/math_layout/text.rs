@@ -1,10 +1,11 @@
-//! Text inside formulas (`\text`, `\mbox`, `\hbox`): an hbox of characters of a text font with
-//! the font's ligatures and kerns, and interword glue for spaces.
+//! Text inside formulas (`\text`, `\mbox`, `\hbox`) and equation numbers: an hbox of
+//! characters of a text font with TeX's full ligature and kern program (`ligkern::main_loop`),
+//! and interword glue for spaces.
 
-use ferritex_core::math_glyphs::raw_glyph_unicode;
 use ferritex_core::{FontKey, FontStyle, Scaled};
-use ferritex_fonts::ResolvedLigKern;
 use ferritex_vm::math_ast::MathText;
+
+use crate::ligkern::{self, LkNode};
 
 use super::mlist::{size_of, MathCtx};
 use super::nodes::{char_node, hpack, Node, PBox};
@@ -47,51 +48,67 @@ pub(crate) fn text_box(ctx: &MathCtx<'_>, t: &MathText, style: u8) -> PBox {
     });
     let tfm = fonts.tfm_for_key(key);
     let mut list: Vec<Node> = Vec::with_capacity(t.text.len() + 2);
-    // Index in `list` of the previous character of the current word.
-    let mut prev: Option<usize> = None;
+    let mut run_codes: Vec<u8> = Vec::new();
+    let mut run_chars: Vec<char> = Vec::new();
+
+    let flush_run = |run_codes: &mut Vec<u8>, run_chars: &mut Vec<char>, list: &mut Vec<Node>| {
+        if run_codes.is_empty() {
+            return;
+        }
+        let nodes = ligkern::main_loop(
+            tfm,
+            key.size_sp,
+            run_codes,
+            ligkern::hyphen_char(key, fonts),
+            false,
+        );
+        for n in nodes {
+            match n {
+                LkNode::Char { code, src } => {
+                    let mut c = char_node(fonts, key, code, ctx.span);
+                    c.text = run_chars.get(src).copied().unwrap_or(code as char);
+                    list.push(Node::Char(c));
+                }
+                LkNode::Lig { code, chars, .. } => {
+                    let orig: Vec<u8> = chars.iter().map(|&(b, _)| b).collect();
+                    let mut lig = char_node(fonts, key, code, ctx.span);
+                    lig.text = if key.style == FontStyle::Typewriter {
+                        code as char
+                    } else {
+                        ligkern::ligature_unicode(&orig, code)
+                    };
+                    list.push(Node::Char(lig));
+                }
+                LkNode::Kern(k) => list.push(Node::Kern(k)),
+                LkNode::Disc { .. } => {}
+            }
+        }
+        run_codes.clear();
+        run_chars.clear();
+    };
+
     for ch in t.text.chars() {
         if ch == ' ' {
+            flush_run(&mut run_codes, &mut run_chars, &mut list);
             if !matches!(list.last(), Some(Node::Glue(_))) {
                 list.push(Node::Glue(fonts.space_glue(key)));
             }
-            prev = None;
             continue;
         }
         let Some(code) = ot1_code(ch).filter(|&c| tfm.char_exists(c)) else {
+            flush_run(&mut run_codes, &mut run_chars, &mut list);
             // A character the font lacks: drawn by the PDF writer's fallback fonts with the
             // font's question-mark width.
             let mut c = char_node(fonts, key, b'?', ctx.span);
             c.text = ch;
             list.push(Node::Char(c));
-            prev = None;
             continue;
         };
-        if let Some(pi) = prev {
-            let Node::Char(pc) = list[pi] else { unreachable!() };
-            match tfm.lig_kern(pc.code, code, key.size_sp) {
-                Some(ResolvedLigKern::Ligature {
-                    result_char,
-                    keep_left: false,
-                    keep_right: false,
-                }) if tfm.char_exists(result_char) => {
-                    let mut lig = char_node(fonts, key, result_char, ctx.span);
-                    lig.text = if key.style == FontStyle::Typewriter {
-                        ch
-                    } else {
-                        raw_glyph_unicode(FontStyle::Roman, result_char)
-                    };
-                    list[pi] = Node::Char(lig);
-                    continue;
-                }
-                Some(ResolvedLigKern::Kern(k)) => list.push(Node::Kern(k)),
-                _ => {}
-            }
-        }
-        let mut c = char_node(fonts, key, code, ctx.span);
-        c.text = ch;
-        list.push(Node::Char(c));
-        prev = Some(list.len() - 1);
+        run_codes.push(code);
+        run_chars.push(ch);
     }
+    flush_run(&mut run_codes, &mut run_chars, &mut list);
+
     let mut b = hpack(list);
     b.shift = Scaled::ZERO;
     b

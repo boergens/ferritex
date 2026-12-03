@@ -142,3 +142,47 @@ fn hyphenation_splits_ligatures_like_pdftex() {
     // Unbroken, the words keep their ffi ligature.
     assert!(ls[2].contains("di\u{FB03}cult"), "{:?}", ls[2]);
 }
+
+#[test]
+fn table_cells_list_labels_headings_and_tags_use_tfm_ligatures_and_kerns() {
+    let page = compile(
+        "\\documentclass{article}\n\\begin{document}\n\
+         \\section{Fifty office}\n\
+         \\begin{itemize}\\item[affluent] body\\end{itemize}\n\
+         \\begin{tabular}{ll}office & affluent\\end{tabular}\n\
+         $$ x = 1 \\eqno(\\hbox{office affluent}) $$\n\
+         \\end{document}\n",
+    );
+    let ls = lines(&page);
+    // Heading line has fi and ffi ligatures.
+    let heading_txt = line_text(&ls[0]);
+    assert!(
+        heading_txt.contains("Fift") && heading_txt.contains("o\u{FB03}ce"),
+        "heading: {:?}",
+        ls[0]
+    );
+    // List label "affluent" has ffl ligature and uen<kern>t split into two runs totaling pdfTeX's 2_129_925 sp.
+    let item_line = &ls[1];
+    assert!(
+        item_line.iter().any(|r| r.1.contains("a\u{FB04}uen")),
+        "list item: {item_line:?}"
+    );
+    let lbl_start = item_line[0].0;
+    let lbl_t = item_line.iter().find(|r| r.1 == "t").expect("kerned t");
+    assert_eq!(lbl_t.0 + lbl_t.2 - lbl_start, 2_129_925);
+
+    // Table row: "office" = 1_456_358 sp, "affluent" = 2_129_925 sp (pdfTeX \wd of \hbox).
+    let tbl_line = &ls[2];
+    let off_run = tbl_line.iter().find(|r| r.1 == "o\u{FB03}ce").expect("table office");
+    assert_eq!(off_run.2, 1_456_358);
+    let aff_run = tbl_line.iter().find(|r| r.1 == "a\u{FB04}uen").expect("table affluen");
+    let aff_t = tbl_line.iter().rev().find(|r| r.1 == "t").expect("table t");
+    assert_eq!(aff_t.0 + aff_t.2 - aff_run.0, 2_129_925);
+
+    // Equation tag "(office affluent)" has ffi and ffl ligatures and spans pdfTeX's 4_314_462 sp.
+    let eq_line = &ls[3];
+    let tag_open = eq_line.iter().find(|r| r.1.starts_with("(o\u{FB03}ce")).expect("eq tag");
+    let tag_close = eq_line.last().expect("eq tag end");
+    assert_eq!(tag_close.0 + tag_close.2 - tag_open.0, 4_314_462);
+}
+

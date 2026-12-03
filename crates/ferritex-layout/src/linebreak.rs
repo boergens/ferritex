@@ -430,7 +430,8 @@ fn hyphenate_word_after(
             | Some(HItem::Kern { explicit: true, .. })
             | Some(HItem::Glue { .. })
             | Some(HItem::Penalty { .. })
-            | Some(HItem::VAdjust { .. }) => break,
+            | Some(HItem::VAdjust { .. })
+            | Some(HItem::InsertFootnotes(_)) => break,
             Some(HItem::Glyph { .. }) | Some(HItem::Kern { .. }) => s += 1,
             Some(HItem::Box(_)) | Some(HItem::Disc { .. }) => return None,
         }
@@ -670,7 +671,10 @@ fn try_knuth_plass(
                 t.sh += spec.shrink.sp() as i64;
             }
             // A discretionary's no-break text is the items after it (§869).
-            HItem::Penalty { .. } | HItem::VAdjust { .. } | HItem::Disc { .. } => {}
+            HItem::Penalty { .. }
+            | HItem::VAdjust { .. }
+            | HItem::InsertFootnotes(_)
+            | HItem::Disc { .. } => {}
         }
         cum[i + 1] = t;
         last_rp_before[i + 1] = cur_last_rp;
@@ -914,6 +918,8 @@ fn is_legal_breakpoint(work: &[HItem], idx: usize) -> bool {
                         | HItem::Box(_)
                         | HItem::Disc { .. }
                         | HItem::Kern { explicit: false, .. }
+                        | HItem::VAdjust { .. }
+                        | HItem::InsertFootnotes(_)
                 )
         }
         HItem::Kern { explicit: true, .. } => matches!(work.get(idx + 1), Some(HItem::Glue { .. })),
@@ -1046,9 +1052,12 @@ fn materialize_lines(
         };
 
         let mut vadjusts = Vec::new();
+        let mut footnotes = Vec::new();
         for item in &work[start..next_start.min(work.len())] {
-            if let HItem::VAdjust { glue, star, span } = item {
-                vadjusts.push((*glue, *star, *span));
+            match item {
+                HItem::VAdjust { glue, star, span } => vadjusts.push((*glue, *star, *span)),
+                HItem::InsertFootnotes(fns) => footnotes.extend(fns.iter().cloned()),
+                _ => {}
             }
         }
 
@@ -1374,6 +1383,7 @@ fn materialize_lines(
             left_offset,
             elements,
             vadjusts,
+            footnotes,
             span: line_span.unwrap_or_default(),
         });
 

@@ -8618,9 +8618,13 @@ impl<'a> TexVm<'a> {
             PrimId::DocumentClass => {
                 let mut want_twocol = false;
                 let mut explicit_onecol = false;
+                let mut nonacm = false;
                 let mut twoside_opt: Option<bool> = None;
                 if let Some(opts) = self.try_read_bracket_tokens() {
                     let opt_str = self.tokens_to_plain_text(&opts);
+                    if opt_str.contains("nonacm") {
+                        nonacm = true;
+                    }
                     if opt_str.contains("oneside") {
                         twoside_opt = Some(false);
                     } else if opt_str.contains("twoside") {
@@ -8737,6 +8741,14 @@ impl<'a> TexVm<'a> {
                 );
                 let standard = matches!(cls_lower.as_str(), "article" | "report" | "book");
                 self.eqtb.set_count(CountReg::STANDARD_CLASS, i32::from(standard), true);
+                let cls_kind = match cls_lower.as_str() {
+                    "ieeetran" | "ieeeconf" | "ieeecolor" => 1,
+                    "revtex4-2" | "revtex4-1" | "revtex4" => 2,
+                    "acmart" | "sigconf" => 3,
+                    _ if conference => 4,
+                    _ => 0,
+                };
+                self.eqtb.set_count(4238, cls_kind | if nonacm { 512 } else { 0 }, true);
                 if conference && want_twocol {
                     self.apply_conference_twocolumn_geometry();
                     return Some(StomachCommand::SetColumns {
@@ -8873,6 +8885,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::Date => {
                 self.date_text = self.read_braced_or_word_text();
+                self.eqtb.set_count(4238, self.eqtb.count(4238) | 256, true);
                 None
             }
             PrimId::MakeTitle
@@ -13986,8 +13999,8 @@ impl<'a> TexVm<'a> {
         let to_scaled = |v: i64| Scaled::from_sp(v.clamp(0, i32::MAX as i64) as i32);
         self.eqtb
             .set_count(CountReg::COLUMN_COUNT, if twocolumn { 2 } else { 1 }, true);
-        // article.cls: \if@twocolumn ... \flushbottom \else ... \raggedbottom \fi
-        self.eqtb.set_count(CountReg::FLUSH_BOTTOM, i32::from(twocolumn), true);
+        // article.cls: \if@twocolumn ... \flushbottom \else \if@twoside \flushbottom \else \raggedbottom \fi \fi
+        self.eqtb.set_count(CountReg::FLUSH_BOTTOM, i32::from(twocolumn || twoside), true);
         self.eqtb.set_dimen(DimenReg::HOFFSET, to_scaled(INCH + oddsidemargin), true);
         self.eqtb.set_dimen(DimenReg::VOFFSET, to_scaled(INCH + topmargin + headheight + headsep), true);
         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, to_scaled(tw), true);
