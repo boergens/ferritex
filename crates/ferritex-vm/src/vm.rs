@@ -3609,6 +3609,7 @@ pub struct TexVm<'a> {
     /// Emptied token vectors of finished frames, reused for macro arguments (a token list
     /// per call would otherwise be allocated and freed each time).
     token_vec_pool: Vec<Vec<Token>>,
+    args_vec_pool: Vec<Vec<Vec<Token>>>,
     /// pdfTeX's random number generator (`\pdfuniformdeviate` & co.), seeded on first use.
     rng: Option<ferritex_core::MpRandom>,
     /// `\pdfglyphtounicode` pairs (glyph name, Unicode hex).
@@ -3703,6 +3704,7 @@ impl<'a> TexVm<'a> {
             base_font_pt: 10.0,
             native_math_ids: None,
             token_vec_pool: Vec::new(),
+            args_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -3798,6 +3800,7 @@ impl<'a> TexVm<'a> {
             base_font_pt: 10.0,
             native_math_ids: None,
             token_vec_pool: Vec::new(),
+            args_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -3905,6 +3908,7 @@ impl<'a> TexVm<'a> {
             base_font_pt: 10.0,
             native_math_ids: None,
             token_vec_pool: Vec::new(),
+            args_vec_pool: Vec::new(),
             rng: None,
             glyph_to_unicode: HashMap::new(),
             macro_gc_at: usize::MAX,
@@ -4089,7 +4093,7 @@ impl<'a> TexVm<'a> {
             let latex_dimens = [
                 ("textwidth", DimenReg::FULL_TEXTWIDTH),
                 ("linewidth", DimenReg::HSIZE),
-                ("columnwidth", DimenReg::HSIZE),
+                ("columnwidth", DimenReg::COLUMNWIDTH),
                 ("columnsep", DimenReg::COLUMN_SEP),
                 ("columnseprule", DimenReg::COLUMN_SEP_RULE),
                 ("textheight", DimenReg::VSIZE),
@@ -4141,6 +4145,10 @@ impl<'a> TexVm<'a> {
             for (name, reg) in latex_dimens {
                 let id = self.interner.intern(name);
                 self.eqtb.set_cs(id, CsBinding::DimenDef(reg as u16), true);
+            }
+            if self.eqtb.dimen(DimenReg::COLUMNWIDTH).sp() == 0 {
+                self.eqtb
+                    .set_dimen(DimenReg::COLUMNWIDTH, self.eqtb.dimen(DimenReg::HSIZE), true);
             }
 
             let latex_skips = [
@@ -5233,13 +5241,27 @@ impl<'a> TexVm<'a> {
         let mut frame = self.input_stack.pop();
         if let Some(f) = &mut frame {
             self.guard.input_tokens = self.guard.input_tokens.saturating_sub(f.token_len());
-            if let InputFrame::Macro { args, .. } = f {
-                for mut v in args.drain(..) {
-                    if self.token_vec_pool.len() < 256 && v.capacity() <= 4096 {
+            match f {
+                InputFrame::Macro { args, .. } => {
+                    for mut v in args.drain(..) {
+                        if self.token_vec_pool.len() < 512 && v.capacity() > 0 && v.capacity() <= 4096 {
+                            v.clear();
+                            self.token_vec_pool.push(v);
+                        }
+                    }
+                    let outer = std::mem::take(args);
+                    if self.args_vec_pool.len() < 256 && outer.capacity() > 0 && outer.capacity() <= 16 {
+                        self.args_vec_pool.push(outer);
+                    }
+                }
+                InputFrame::Tokens { tokens, .. } => {
+                    let mut v = std::mem::take(tokens);
+                    if self.token_vec_pool.len() < 512 && v.capacity() > 0 && v.capacity() <= 4096 {
                         v.clear();
                         self.token_vec_pool.push(v);
                     }
                 }
+                _ => {}
             }
         }
         frame
@@ -5297,6 +5319,7 @@ impl<'a> TexVm<'a> {
         self.input_stack.push(frame);
     }
 
+    #[inline]
     fn next_raw_token(&mut self) -> Option<Token> {
         if self.guard.stop.is_some() {
             return None;
@@ -6948,12 +6971,25 @@ impl<'a> TexVm<'a> {
         self.scan_status.status = ScannerStatus::Matching;
         self.scan_status.warning_index = Some(called);
         self.scan_status.aborted_call = false;
-        let args = self.read_macro_args_inner(mdef);
+        let mut args = self.read_macro_args_inner(mdef);
         let aborted = self.scan_status.aborted_call;
         self.scan_status.status = saved.status;
         self.scan_status.warning_index = saved.warning_index;
         self.scan_status.aborted_call = saved.aborted_call;
-        (!aborted).then_some(args)
+        if aborted {
+            for mut v in args.drain(..) {
+                if self.token_vec_pool.len() < 512 && v.capacity() > 0 && v.capacity() <= 4096 {
+                    v.clear();
+                    self.token_vec_pool.push(v);
+                }
+            }
+            if self.args_vec_pool.len() < 256 && args.capacity() > 0 && args.capacity() <= 16 {
+                self.args_vec_pool.push(args);
+            }
+            None
+        } else {
+            Some(args)
+        }
     }
 
     fn read_macro_args_inner(&mut self, mdef: &MacroDef) -> Vec<Vec<Token>> {
@@ -6967,38 +7003,44 @@ impl<'a> TexVm<'a> {
         }
 
         // 2. Read macro arguments (`#1..#9`) supporting both undelimited and delimited templates
-        let mut args: Vec<Vec<Token>> = Vec::with_capacity(mdef.param_count as usize);
-        if mdef.param_count > 0 {
-            let mut start_idx = 0usize;
-            if let Some(default_opt) = &mdef.optional_default {
-                if let Some(opt_tokens) = self.try_read_bracket_tokens() {
-                    args.push(opt_tokens);
-                } else {
-                    args.push(default_opt.clone());
-                }
-                start_idx = 1;
+        if mdef.param_count == 0 {
+            return Vec::new();
+        }
+        let mut args: Vec<Vec<Token>> = self
+            .args_vec_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(mdef.param_count as usize));
+        let mut start_idx = 0usize;
+        if let Some(default_opt) = &mdef.optional_default {
+            if let Some(opt_tokens) = self.try_read_bracket_tokens() {
+                args.push(opt_tokens);
+            } else {
+                let mut v = self.pooled_token_vec();
+                v.extend_from_slice(default_opt);
+                args.push(v);
             }
-            for p_idx in start_idx..(mdef.param_count as usize) {
-                let delim = mdef
-                    .param_delimiters
-                    .get(p_idx)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                if delim.is_empty() {
-                    args.push(self.read_macro_arg());
-                } else {
-                    args.push(self.read_delimited_macro_arg(delim));
-                }
-                if self.scan_status.aborted_call {
-                    break;
-                }
+            start_idx = 1;
+        }
+        for p_idx in start_idx..(mdef.param_count as usize) {
+            let delim = mdef
+                .param_delimiters
+                .get(p_idx)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            if delim.is_empty() {
+                args.push(self.read_macro_arg());
+            } else {
+                args.push(self.read_delimited_macro_arg(delim));
+            }
+            if self.scan_status.aborted_call {
+                break;
             }
         }
         args
     }
 
     fn read_delimited_macro_arg(&mut self, delim: &[Token]) -> Vec<Token> {
-        let mut buf: Vec<Token> = Vec::new();
+        let mut buf: Vec<Token> = self.pooled_token_vec();
         let mut brace_depth = 0i32;
         while let Some(tok) = self.next_raw_token() {
             if matches!(
@@ -7041,7 +7083,10 @@ impl<'a> TexVm<'a> {
                             )
                             && balanced_without_outer(&buf[1..buf.len() - 1])
                         {
-                            return buf[1..buf.len() - 1].to_vec();
+                            let n = buf.len();
+                            buf.copy_within(1..n - 1, 0);
+                            buf.truncate(n - 2);
+                            return buf;
                         }
                         return buf;
                     }
@@ -7084,7 +7129,10 @@ impl<'a> TexVm<'a> {
                         )
                         && balanced_without_outer(&buf[1..buf.len() - 1])
                     {
-                        return buf[1..buf.len() - 1].to_vec();
+                        let n = buf.len();
+                        buf.copy_within(1..n - 1, 0);
+                        buf.truncate(n - 2);
+                        return buf;
                     }
                     return buf;
                 }
@@ -7123,6 +7171,7 @@ impl<'a> TexVm<'a> {
         }
     }
 
+    #[inline]
     fn read_macro_arg(&mut self) -> Vec<Token> {
         while let Some(tok) = self.next_raw_token() {
             match tok.kind {
@@ -7136,10 +7185,14 @@ impl<'a> TexVm<'a> {
                 } => {
                     return self.read_balanced_group_already_opened();
                 }
-                _ => return vec![tok],
+                _ => {
+                    let mut v = self.pooled_token_vec();
+                    v.push(tok);
+                    return v;
+                }
             }
         }
-        Vec::new()
+        self.pooled_token_vec()
     }
 
     /// Reads `{ ... }` or `\bgroup ... \egroup` (where `\bgroup` was `\let` to `{`).
@@ -10310,6 +10363,7 @@ impl<'a> TexVm<'a> {
                     self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
                     self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
                     self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
                     self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
                     self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
                     self.eqtb
@@ -10325,6 +10379,7 @@ impl<'a> TexVm<'a> {
                     self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
                     self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
                     self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
                     self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
                     self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
                     self.eqtb
@@ -10383,6 +10438,7 @@ impl<'a> TexVm<'a> {
                         self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
                         self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
                         self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
                         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
                         self.eqtb.set_dimen(DimenReg::VSIZE, ph - v_off - v_off, true);
                     } else if single_pkg.starts_with("icml")
@@ -10424,13 +10480,12 @@ impl<'a> TexVm<'a> {
                                         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
                                         if self.eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
                                             let sep = self.eqtb.dimen(DimenReg::COLUMN_SEP);
-                                            self.eqtb.set_dimen(
-                                                DimenReg::HSIZE,
-                                                Scaled::from_sp((full_tw.sp() - sep.sp()) / 2),
-                                                true,
-                                            );
+                                            let cw = Scaled::from_sp((full_tw.sp() - sep.sp()) / 2);
+                                            self.eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+                                            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, cw, true);
                                         } else {
                                             self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
+                                            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
                                         }
                                         self.eqtb.set_dimen(DimenReg::VSIZE, ph - m - m, true);
                                     }
@@ -10865,6 +10920,7 @@ impl<'a> TexVm<'a> {
                         self.open_group();
                         if sub_w.sp() > 0 {
                             self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                         }
                         self.env_stack.push(env);
                         return Some(StomachCommand::BeginFloat {
@@ -11161,6 +11217,7 @@ impl<'a> TexVm<'a> {
                         self.open_group();
                         if sub_w.sp() > 0 {
                             self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                         }
                         self.env_stack.push(env);
                         return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
@@ -12169,6 +12226,7 @@ impl<'a> TexVm<'a> {
                 let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
                 if full_tw.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
                 }
                 Some(StomachCommand::SetColumns {
                     columns: 1,
@@ -12499,6 +12557,7 @@ impl<'a> TexVm<'a> {
                                 {
                                     let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
                                     self.eqtb.set_dimen(DimenReg::HSIZE, next, false);
+                                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, next, false);
                                     if pw > next {
                                         self.eqtb.set_dimen(
                                             DimenReg::HOFFSET,
@@ -13700,6 +13759,7 @@ impl<'a> TexVm<'a> {
                                     self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
                                     if self.eqtb.count(CountReg::COLUMN_COUNT) <= 1 {
                                         self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
+                                        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
                                     }
                                 }
                                 if kt == "margin" && (ph - m - m).sp() > 0 {
@@ -13714,6 +13774,7 @@ impl<'a> TexVm<'a> {
                                 self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
                                 if self.eqtb.count(CountReg::COLUMN_COUNT) <= 1 {
                                     self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
                                     if pw > tw {
                                         self.eqtb.set_dimen(
                                             DimenReg::HOFFSET,
@@ -18650,6 +18711,7 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                 }
                 self.env_stack.push(String::from("__cmd_minipage"));
                 return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
@@ -21182,11 +21244,9 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_dimen(DimenReg::VOFFSET, to_scaled(INCH + topmargin + headheight + headsep), true);
         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, to_scaled(tw), true);
         self.eqtb.set_dimen(DimenReg::COLUMN_SEP, to_scaled(colsep), true);
-        self.eqtb.set_dimen(
-            DimenReg::HSIZE,
-            to_scaled(if twocolumn { (tw - colsep) / 2 } else { tw }),
-            true,
-        );
+        let col_w = to_scaled(if twocolumn { (tw - colsep) / 2 } else { tw });
+        self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
+        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
         self.eqtb.set_dimen(DimenReg::VSIZE, to_scaled(th), true);
         self.eqtb.set_dimen(
             DimenReg::PARINDENT,
@@ -21213,6 +21273,7 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_dimen(DimenReg::COLUMN_SEP, col_sep, true);
         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
         self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
+        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
         self.eqtb.set_dimen(DimenReg::VSIZE, ph - v_margin - v_margin, true);
         self.eqtb
             .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(10.0), true);
@@ -22254,6 +22315,7 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 if w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, w, false);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, w, false);
                 }
                 let mut seq = body;
                 seq.push(Token::new(

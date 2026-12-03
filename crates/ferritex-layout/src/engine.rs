@@ -400,6 +400,7 @@ impl IncrementalEngine {
             first_page_us = total_clock.elapsed_us();
         }
 
+        let limit_hit = vm.run_stop().is_some();
         let refs_changed = vm.labels != self.labels
             || vm.label_kinds != self.label_kinds
             || vm.citation_labels != self.citation_labels;
@@ -425,7 +426,7 @@ impl IncrementalEngine {
         }
         self.pages = stomach.shipped_pages;
 
-        if refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()) {
+        if !limit_hit && refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()) {
             return self.compile_cold_second_pass(source, vfs, total_clock);
         }
 
@@ -495,7 +496,11 @@ impl IncrementalEngine {
             vfs,
         );
         start_job(&mut vm, &job.0, &job.1, job.2, job.3, true);
-        vm.set_limits(self.limits);
+        let mut pass2_limits = self.limits;
+        if let Some(ms) = pass2_limits.max_millis {
+            pass2_limits.max_millis = Some(ms.saturating_sub(outer_clock.elapsed_us() / 1000));
+        }
+        vm.set_limits(pass2_limits);
         vm.labels = self.labels.clone();
         vm.label_kinds = self.label_kinds.clone();
         vm.label_pages = self.label_pages.clone();
@@ -7270,13 +7275,12 @@ impl PreambleGeometrySpec {
                 eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
                 if cols >= 2 {
                     let cs = eqtb.dimen(DimenReg::COLUMN_SEP);
-                    eqtb.set_dimen(
-                        DimenReg::HSIZE,
-                        Scaled::from_sp(((tw - cs).sp()).max(1) / 2),
-                        true,
-                    );
+                    let cw = Scaled::from_sp(((tw - cs).sp()).max(1) / 2);
+                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+                    eqtb.set_dimen(DimenReg::COLUMNWIDTH, cw, true);
                 } else {
                     eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                    eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
                 }
             }
         }
@@ -7317,13 +7321,12 @@ fn set_layout_box_1col(eqtb: &mut Eqtb, tw: Scaled, th: Scaled, voff_opt: Option
     eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, eff_tw, true);
     if eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
         let cs = eqtb.dimen(DimenReg::COLUMN_SEP);
-        eqtb.set_dimen(
-            DimenReg::HSIZE,
-            Scaled::from_sp(((eff_tw - cs).sp()).max(1) / 2),
-            true,
-        );
+        let cw = Scaled::from_sp(((eff_tw - cs).sp()).max(1) / 2);
+        eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+        eqtb.set_dimen(DimenReg::COLUMNWIDTH, cw, true);
     } else {
         eqtb.set_dimen(DimenReg::HSIZE, eff_tw, true);
+        eqtb.set_dimen(DimenReg::COLUMNWIDTH, eff_tw, true);
     }
     eqtb.set_dimen(DimenReg::VSIZE, eff_th, true);
 }
@@ -7349,6 +7352,7 @@ fn set_layout_box_2col(
     eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, eff_tw, true);
     eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
     eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+    eqtb.set_dimen(DimenReg::COLUMNWIDTH, cw, true);
     eqtb.set_dimen(DimenReg::VSIZE, eff_th, true);
 }
 
@@ -7811,6 +7815,7 @@ fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
     let generic_2col_tw = pw - Scaled::from_pt_f64(97.96);
     let is_untouched_tw = (cur_full_tw - generic_2col_tw).sp().abs() <= Scaled::from_pt_int(1).sp()
         || (cur_full_tw - Scaled::from_pt_int(345)).sp().abs() <= Scaled::from_pt_int(1).sp()
+        || (cur_full_tw - Scaled::from_pt_f64(347.12354)).sp().abs() <= Scaled::from_pt_int(1).sp()
         || (cur_full_tw - Scaled::from_pt_int(360)).sp().abs() <= Scaled::from_pt_int(1).sp()
         || (cur_full_tw - Scaled::from_pt_int(390)).sp().abs() <= Scaled::from_pt_int(1).sp();
 
@@ -7955,6 +7960,7 @@ fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
         let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
         if (target_hsize - prev_hsize).sp().abs() > 4 {
             eqtb.set_dimen(DimenReg::HSIZE, target_hsize, true);
+            eqtb.set_dimen(DimenReg::COLUMNWIDTH, target_hsize, true);
             let odd_m = eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN);
             if odd_m.sp() != 0 {
                 eqtb.set_dimen(
@@ -7970,6 +7976,7 @@ fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
                 );
             }
         } else {
+            eqtb.set_dimen(DimenReg::COLUMNWIDTH, prev_hsize, true);
             let odd_m = eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN);
             if odd_m.sp() != 0 {
                 eqtb.set_dimen(

@@ -552,6 +552,7 @@ impl DimenReg {
     pub const LATEX_FBOXSEP: usize = 4148;
     pub const LATEX_FBOXRULE: usize = 4149;
     pub const LATEX_MISC_DIMEN: usize = 4150;
+    pub const COLUMNWIDTH: usize = 4151;
     pub const LATEX_MAXDIMEN: usize = 4155;
     pub const LATEX_ZERO_DIMEN: usize = 4156;
     pub const LATEX_ONE_PT: usize = 4157;
