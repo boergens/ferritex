@@ -639,11 +639,16 @@ impl StomachBuilder {
                     self.carryover.pending_bottom_floats.push(dbf);
                 }
             }
+            if !self.carryover.pending_top_floats.is_empty()
+                && !self.carryover.pending_vitems.is_empty()
+            {
+                self.carryover.pending_vitems.push(VItem::Penalty(0));
+            }
             for tf in core::mem::take(&mut self.carryover.pending_top_floats) {
                 self.carryover.pending_vitems.extend(tf.vitems);
                 self.carryover.pending_vitems.push(VItem::Glue {
                     spec: floatsep,
-                    discardable: false,
+                    discardable: true,
                     span: SourceSpan::default(),
                 });
             }

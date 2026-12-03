@@ -444,13 +444,29 @@ impl<'a> TexVm<'a> {
         for what in spec_approx {
             self.approximate(body_span, what);
         }
-        let rows = self.parse_alignment_rows(
+        let is_longtable = matches!(
+            target_env.trim(),
+            "longtable" | "longtable*" | "longtabu" | "longtabu*"
+        );
+        let lt_table_num = if is_longtable && !target_env.trim().ends_with('*') {
+            let n = self.eqtb.count(CountReg::TABLE_NO) + 1;
+            self.eqtb.set_count(CountReg::TABLE_NO, n, true);
+            let s = self.format_counter_with_section("table", n);
+            self.last_ref_value = s.clone();
+            self.last_ref_kind = String::from("Table");
+            Some(s)
+        } else {
+            None
+        };
+        let rows = self.parse_alignment_rows_ext(
             &body_tokens,
             if has_template_tokens {
                 Some(&col_templates)
             } else {
                 None
             },
+            is_longtable,
+            lt_table_num.as_deref(),
         );
         (col_aligns, rows)
     }
@@ -460,24 +476,37 @@ impl<'a> TexVm<'a> {
         tokens: &[Token],
         templates: Option<&[(Vec<Token>, Vec<Token>, ColAlign)]>,
     ) -> Vec<TableRow> {
+        self.parse_alignment_rows_ext(tokens, templates, false, None)
+    }
+
+    pub(in crate::vm) fn parse_alignment_rows_ext(
+        &mut self,
+        tokens: &[Token],
+        templates: Option<&[(Vec<Token>, Vec<Token>, ColAlign)]>,
+        is_longtable: bool,
+        lt_table_num: Option<&str>,
+    ) -> Vec<TableRow> {
         let mut rows: Vec<TableRow> = Vec::new();
         let mut cur_cells: Vec<Vec<Token>> = vec![Vec::new()];
         let mut i = 0usize;
+        let mut fallback_table_num: Option<String> = lt_table_num.map(String::from);
 
         let flush_cells =
             |vm: &mut Self,
              cells: &mut Vec<Vec<Token>>,
              rows: &mut Vec<TableRow>,
              templates: Option<&[(Vec<Token>, Vec<Token>, ColAlign)]>| {
+                let single_cell = cells.len() == 1;
                 if cells.iter().all(|c| {
-                    c.iter().all(|t| {
-                        matches!(
-                            t.kind,
-                            TokenKind::Char {
-                                cat: CatCode::Space,
-                                ..
-                            }
-                        )
+                    c.iter().all(|t| match t.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        } => true,
+                        TokenKind::ControlSeq(id) if single_cell => {
+                            vm.interner.resolve(id) == "par"
+                        }
+                        _ => false,
                     })
                 }) {
                     cells.clear();
@@ -822,8 +851,133 @@ impl<'a> TexVm<'a> {
                                 });
                             }
                         }
-                        "morecmidrules" | "endhead" | "endfirsthead" | "endfoot" | "endlastfoot" => {
+                        "morecmidrules" => {
                             flush_cells(self, &mut cur_cells, &mut rows, templates);
+                        }
+                        "kill" => {
+                            cur_cells.clear();
+                            cur_cells.push(Vec::new());
+                        }
+                        "endfirsthead" => {
+                            flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            rows.push(TableRow::SectionMark(LongtableSection::FirstHead));
+                        }
+                        "endhead" => {
+                            flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            rows.push(TableRow::SectionMark(LongtableSection::Head));
+                        }
+                        "endfoot" => {
+                            flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            rows.push(TableRow::SectionMark(LongtableSection::Foot));
+                        }
+                        "endlastfoot" => {
+                            flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            rows.push(TableRow::SectionMark(LongtableSection::LastFoot));
+                        }
+                        "caption" if is_longtable || cur_cells.len() == 1 => {
+                            flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            while i < tokens.len()
+                                && matches!(
+                                    tokens[i].kind,
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    }
+                                )
+                            {
+                                i += 1;
+                            }
+                            let mut starred = false;
+                            if i < tokens.len()
+                                && matches!(tokens[i].kind, TokenKind::Char { ch: '*', .. })
+                            {
+                                starred = true;
+                                i += 1;
+                            }
+                            while i < tokens.len()
+                                && matches!(
+                                    tokens[i].kind,
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    }
+                                )
+                            {
+                                i += 1;
+                            }
+                            if i < tokens.len()
+                                && matches!(tokens[i].kind, TokenKind::Char { ch: '[', .. })
+                            {
+                                i += 1;
+                                let mut bd = 1i32;
+                                while i < tokens.len() && bd > 0 {
+                                    let t2 = tokens[i];
+                                    i += 1;
+                                    if matches!(t2.kind, TokenKind::Char { ch: '[', .. }) {
+                                        bd += 1;
+                                    } else if matches!(t2.kind, TokenKind::Char { ch: ']', .. }) {
+                                        bd -= 1;
+                                    }
+                                }
+                            }
+                            while i < tokens.len()
+                                && matches!(
+                                    tokens[i].kind,
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    }
+                                )
+                            {
+                                i += 1;
+                            }
+                            let mut cap_toks = Vec::new();
+                            if i < tokens.len() && self.is_begin_group_token(&tokens[i]) {
+                                i += 1;
+                                let mut d = 1i32;
+                                while i < tokens.len() && d > 0 {
+                                    let nt = tokens[i];
+                                    i += 1;
+                                    if self.is_begin_group_token(&nt) {
+                                        d += 1;
+                                        cap_toks.push(nt);
+                                    } else if self.is_end_group_token(&nt) {
+                                        d -= 1;
+                                        if d > 0 {
+                                            cap_toks.push(nt);
+                                        }
+                                    } else {
+                                        cap_toks.push(nt);
+                                    }
+                                }
+                            } else if i < tokens.len() {
+                                cap_toks.push(tokens[i]);
+                                i += 1;
+                            }
+                            let prefix = if starred {
+                                None
+                            } else {
+                                let s = if let Some(ref num_s) = fallback_table_num {
+                                    self.last_ref_value = num_s.clone();
+                                    self.last_ref_kind = String::from("Table");
+                                    num_s.clone()
+                                } else {
+                                    let n = self.eqtb.count(CountReg::TABLE_NO) + 1;
+                                    self.eqtb.set_count(CountReg::TABLE_NO, n, true);
+                                    let num_s = self.format_counter_with_section("table", n);
+                                    self.last_ref_value = num_s.clone();
+                                    self.last_ref_kind = String::from("Table");
+                                    fallback_table_num = Some(num_s.clone());
+                                    num_s
+                                };
+                                Some(format!("Table {s}:"))
+                            };
+                            let (content, labels) = self.eval_table_cell_with_labels(cap_toks);
+                            rows.push(TableRow::Caption {
+                                prefix,
+                                content,
+                                labels,
+                            });
                         }
                         "noalign" => {
                             flush_cells(self, &mut cur_cells, &mut rows, templates);
@@ -874,6 +1028,149 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn eval_table_cell(&mut self, raw_tokens: Vec<Token>) -> TableCell {
+        self.eval_table_cell_with_labels(raw_tokens).0
+    }
+
+    fn extract_nested_tabular_specs(
+        &self,
+        tokens: &[Token],
+    ) -> std::collections::VecDeque<(TableVAlign, bool, bool)> {
+        let mut out = std::collections::VecDeque::new();
+        let mut idx = 0usize;
+        let mut nested_depth = 0i32;
+
+        let is_tab_env = |name: &str| {
+            matches!(
+                name.trim(),
+                "tabular"
+                    | "tabular*"
+                    | "tabularx"
+                    | "tabulary"
+                    | "supertabular"
+                    | "mpsupertabular"
+                    | "xtabular"
+                    | "oldtabular"
+                    | "tabu"
+                    | "longtable"
+                    | "longtabu"
+            )
+        };
+        let skip_spaces = |tokens: &[Token], idx: &mut usize| {
+            while *idx < tokens.len()
+                && matches!(
+                    tokens[*idx].kind,
+                    TokenKind::Char {
+                        cat: CatCode::Space,
+                        ..
+                    }
+                )
+            {
+                *idx += 1;
+            }
+        };
+        let read_group = |vm: &Self, tokens: &[Token], idx: &mut usize| -> Option<String> {
+            skip_spaces(tokens, idx);
+            if *idx >= tokens.len() || !vm.is_begin_group_token(&tokens[*idx]) {
+                return None;
+            }
+            *idx += 1;
+            let mut inner = Vec::new();
+            let mut d = 1i32;
+            while *idx < tokens.len() && d > 0 {
+                let nt = tokens[*idx];
+                *idx += 1;
+                if vm.is_begin_group_token(&nt) {
+                    d += 1;
+                    inner.push(nt);
+                } else if vm.is_end_group_token(&nt) {
+                    d -= 1;
+                    if d > 0 {
+                        inner.push(nt);
+                    }
+                } else {
+                    inner.push(nt);
+                }
+            }
+            Some(vm.tokens_to_serialized_tex(&inner))
+        };
+        let read_bracket = |vm: &Self, tokens: &[Token], idx: &mut usize| -> Option<String> {
+            skip_spaces(tokens, idx);
+            if *idx >= tokens.len()
+                || !matches!(tokens[*idx].kind, TokenKind::Char { ch: '[', .. })
+            {
+                return None;
+            }
+            *idx += 1;
+            let mut inner = Vec::new();
+            let mut bd = 1i32;
+            while *idx < tokens.len() && bd > 0 {
+                let nt = tokens[*idx];
+                *idx += 1;
+                if matches!(nt.kind, TokenKind::Char { ch: '[', .. }) {
+                    bd += 1;
+                    inner.push(nt);
+                } else if matches!(nt.kind, TokenKind::Char { ch: ']', .. }) {
+                    bd -= 1;
+                    if bd > 0 {
+                        inner.push(nt);
+                    }
+                } else {
+                    inner.push(nt);
+                }
+            }
+            Some(vm.tokens_to_plain_text(&inner))
+        };
+
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            idx += 1;
+            if let TokenKind::ControlSeq(id) = tok.kind {
+                let cname = self.interner.resolve(id);
+                if cname == "begin" {
+                    if let Some(env_name) = read_group(self, tokens, &mut idx) {
+                        let env_t = env_name.trim();
+                        if is_tab_env(env_t) {
+                            if nested_depth == 0 {
+                                if matches!(env_t, "tabular*" | "tabularx" | "tabulary") {
+                                    let _ = read_group(self, tokens, &mut idx);
+                                }
+                                let valign = match read_bracket(self, tokens, &mut idx) {
+                                    Some(s) if s.contains('t') => TableVAlign::Top,
+                                    Some(s) if s.contains('b') => TableVAlign::Bottom,
+                                    _ => TableVAlign::Center,
+                                };
+                                let col_spec =
+                                    read_group(self, tokens, &mut idx).unwrap_or_default();
+                                let trimmed = col_spec.trim();
+                                let tight_left = trimmed
+                                    .strip_prefix("@{")
+                                    .and_then(|rest| rest.split_once('}'))
+                                    .is_some_and(|(inside, _)| inside.trim().is_empty());
+                                let tight_right = trimmed
+                                    .rsplit_once("@{")
+                                    .and_then(|(_, rest)| rest.strip_suffix('}'))
+                                    .is_some_and(|inside| inside.trim().is_empty());
+                                out.push_back((valign, tight_left, tight_right));
+                            }
+                            nested_depth += 1;
+                        }
+                    }
+                } else if cname == "end" {
+                    if let Some(env_name) = read_group(self, tokens, &mut idx) {
+                        if is_tab_env(env_name.trim()) {
+                            nested_depth = (nested_depth - 1).max(0);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(in crate::vm) fn eval_table_cell_with_labels(
+        &mut self,
+        raw_tokens: Vec<Token>,
+    ) -> (TableCell, Vec<String>) {
         let cell_span = raw_tokens.first().map(|t| t.span).unwrap_or_default();
         // In restricted horizontal mode (table cells), `$$$` is an empty `$ $` plus `$`.
         let mut norm_tokens = Vec::with_capacity(raw_tokens.len());
@@ -909,6 +1206,7 @@ impl<'a> TexVm<'a> {
             norm_tokens.push(raw_tokens[ti]);
             ti += 1;
         }
+        let mut nested_specs = self.extract_nested_tabular_specs(&norm_tokens);
         // Isolate `self.input_stack` so cell evaluation can NEVER read past `raw_tokens`
         // into tokens following `\end{tabular}` / `\halign`!
         let saved_stack = core::mem::take(&mut self.input_stack);
@@ -921,7 +1219,7 @@ impl<'a> TexVm<'a> {
         let mut align_override = None;
 
         // Check for leading `\multicolumn{N}{align}{content}` inside the cell (skipping
-        // leading spaces and `\relax` tokens so `& \multicolumn{2}{c}{...}` and macros work)!
+        // leading spaces, `\par` from blank lines, and `\relax` tokens so `& \multicolumn{2}{c}{...}` and macros work)!
         loop {
             let Some(first_tok) = self.next_expanded_token() else {
                 break;
@@ -931,7 +1229,11 @@ impl<'a> TexVm<'a> {
                     cat: CatCode::Space,
                     ..
                 } => continue,
-                TokenKind::ControlSeq(id) if self.interner.resolve(id) == "relax" => continue,
+                TokenKind::ControlSeq(id)
+                    if matches!(self.interner.resolve(id), "relax" | "par") =>
+                {
+                    continue;
+                }
                 TokenKind::ControlSeq(id) if self.interner.resolve(id) == "multicolumn" => {
                     let n_str = self.read_braced_or_word_text();
                     col_span = n_str.trim().parse::<usize>().unwrap_or(1).clamp(1, 64);
@@ -966,6 +1268,7 @@ impl<'a> TexVm<'a> {
 
         let base_cell_size = self.eqtb.font().size_sp;
         let mut segments: Vec<TableCellSegment> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
         let mut cur_text = String::new();
         let mut cur_font: Option<FontKey> = None;
         let mut seen_content = false;
@@ -1004,7 +1307,7 @@ impl<'a> TexVm<'a> {
             }
         };
 
-        while !self.input_stack.is_empty() && safety < 4_096 {
+        while !self.input_stack.is_empty() && safety < 16_384 {
             safety += 1;
             let Some(cmd) = self.next_stomach_command() else {
                 break;
@@ -1145,8 +1448,37 @@ impl<'a> TexVm<'a> {
                         seen_content = true;
                     }
                 }
-                StomachCommand::IncludeImage { span, .. } => {
-                    self.approximate(span, "table cell: image dropped");
+                StomachCommand::IncludeImage {
+                    asset_path,
+                    width,
+                    height,
+                    page_num,
+                    angle_milli_deg,
+                    memo_key,
+                    span,
+                } => {
+                    if !cur_text.is_empty() {
+                        let flushed = core::mem::take(&mut cur_text);
+                        let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                        push_text_run(
+                            &mut segments,
+                            flushed,
+                            fk,
+                            base_cell_size,
+                            self.math_env(),
+                            cell_span,
+                        );
+                    }
+                    segments.push(TableCellSegment::Image {
+                        asset_path,
+                        width,
+                        height,
+                        page_num,
+                        angle_milli_deg,
+                        memo_key,
+                        span,
+                    });
+                    seen_content = true;
                 }
                 StomachCommand::TikzDiagram { span, .. } => {
                     self.approximate(span, "table cell: TikZ picture dropped");
@@ -1154,8 +1486,35 @@ impl<'a> TexVm<'a> {
                 StomachCommand::ColoredBox { span, .. } => {
                     self.approximate(span, "table cell: coloured box dropped");
                 }
-                StomachCommand::AlignmentTable { span, .. } => {
-                    self.approximate(span, "table cell: nested tabular dropped");
+                StomachCommand::AlignmentTable {
+                    col_aligns, rows, ..
+                } => {
+                    if !cur_text.is_empty() {
+                        let flushed = core::mem::take(&mut cur_text);
+                        let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                        push_text_run(
+                            &mut segments,
+                            flushed,
+                            fk,
+                            base_cell_size,
+                            self.math_env(),
+                            cell_span,
+                        );
+                    }
+                    let (valign, tight_left, tight_right) = nested_specs
+                        .pop_front()
+                        .unwrap_or((TableVAlign::Center, false, false));
+                    segments.push(TableCellSegment::NestedTable(Box::new(NestedTableData {
+                        col_aligns,
+                        rows,
+                        valign,
+                        tight_left,
+                        tight_right,
+                    })));
+                    seen_content = true;
+                }
+                StomachCommand::RecordLabel { key, .. } => {
+                    labels.push(key);
                 }
                 StomachCommand::Footnote { span, .. } => {
                     self.approximate(span, "table cell: footnote dropped");
@@ -1238,11 +1597,14 @@ impl<'a> TexVm<'a> {
         self.close_group();
         self.in_hmode_hint = saved_hmode;
 
-        TableCell {
-            segments,
-            col_span,
-            align_override,
-        }
+        (
+            TableCell {
+                segments,
+                col_span,
+                align_override,
+            },
+            labels,
+        )
     }
 
     pub(in crate::vm) fn peek_is_begin_group(&mut self) -> bool {

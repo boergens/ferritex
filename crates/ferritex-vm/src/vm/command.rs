@@ -9,10 +9,50 @@ pub enum ColAlign {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TableVAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LongtableSection {
+    #[default]
+    Body,
+    FirstHead,
+    Head,
+    Foot,
+    LastFoot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NestedTableData {
+    pub col_aligns: Vec<ColAlign>,
+    pub rows: Vec<TableRow>,
+    pub valign: TableVAlign,
+    pub tight_left: bool,
+    pub tight_right: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TableCellSegment {
-    Text { text: String, bold: bool },
+    Text {
+        text: String,
+        bold: bool,
+    },
     Math(MathFormula),
+    Image {
+        asset_path: String,
+        width: Scaled,
+        height: Scaled,
+        page_num: u32,
+        angle_milli_deg: i32,
+        memo_key: u128,
+        span: SourceSpan,
+    },
+    NestedTable(Box<NestedTableData>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,8 +64,16 @@ pub struct TableCell {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TableRow {
-    Rule { thickness: Scaled },
+    Rule {
+        thickness: Scaled,
+    },
     Cells(Vec<TableCell>),
+    Caption {
+        prefix: Option<String>,
+        content: TableCell,
+        labels: Vec<String>,
+    },
+    SectionMark(LongtableSection),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

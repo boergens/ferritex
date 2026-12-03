@@ -1050,6 +1050,9 @@ impl StomachBuilder {
                         }
                         float_vitems.push(item);
                     }
+                    if !float_vitems.is_empty() {
+                        float_vitems.push(VItem::Penalty(0));
+                    }
                     let float_h = vlist_natural_height(&float_vitems);
                     self.restore_vlist_context(saved);
                     self.enqueue_or_place_float(
@@ -1418,7 +1421,9 @@ impl StomachBuilder {
                         && l.comment.is_none()
                         && l.body.segments.iter().all(|s| match s {
                             TableCellSegment::Text { text, .. } => text.trim().is_empty(),
-                            TableCellSegment::Math(_) => false,
+                            TableCellSegment::Math(_)
+                            | TableCellSegment::Image { .. }
+                            | TableCellSegment::NestedTable(_) => false,
                         })
                 };
                 let mut filtered_lines = Vec::with_capacity(lines.len());
