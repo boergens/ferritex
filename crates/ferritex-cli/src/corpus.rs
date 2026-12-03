@@ -42,6 +42,7 @@ pub fn is_error(d: &VmDiagnostic) -> bool {
 pub struct DiagnosticCounts {
     pub errors: usize,
     pub warnings: usize,
+    pub approximations: usize,
     pub first_error: Option<String>,
     pub first_warning: Option<String>,
 }
@@ -58,6 +59,8 @@ impl DiagnosticCounts {
             if is_error(d) {
                 c.errors += 1;
                 c.first_error.get_or_insert(text);
+            } else if d.severity == Severity::Approximation {
+                c.approximations += 1;
             } else {
                 c.warnings += 1;
                 c.first_warning.get_or_insert(text);

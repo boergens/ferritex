@@ -280,6 +280,7 @@ impl IncrementalEngine {
         self.hyperref_cfg = vm.hyperref_cfg.clone();
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
+        let approximation_count = vm.approximation_count;
         let transcript = vm.transcript.clone();
         let inputs = vm.input_files.clone();
         self.input_deps.clear();
@@ -324,6 +325,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            approximation_count,
             transcript,
         }
     }
@@ -447,6 +449,7 @@ impl IncrementalEngine {
         self.hyperref_cfg = vm.hyperref_cfg.clone();
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
+        let approximation_count = vm.approximation_count;
         let transcript = vm.transcript.clone();
         self.pages = stomach.shipped_pages;
         let total_pages = self.pages.len();
@@ -477,6 +480,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            approximation_count,
             transcript,
         }
     }
@@ -534,6 +538,7 @@ impl IncrementalEngine {
                     },
                 },
                 diagnostics: Vec::new(),
+                approximation_count: 0,
                 transcript: Transcript::new(),
             };
         }
@@ -688,6 +693,7 @@ impl IncrementalEngine {
 
         let pages_recompiled = stomach.shipped_pages.len();
         let diagnostics = vm.diagnostics.clone();
+        let approximation_count = vm.approximation_count;
         let transcript = vm.transcript.clone();
         let new_inputs = vm.input_files.clone();
         // A changed \label value can change \ref text on pages that are not typeset again
@@ -787,6 +793,7 @@ impl IncrementalEngine {
                 },
             },
             diagnostics,
+            approximation_count,
             transcript,
         }
     }

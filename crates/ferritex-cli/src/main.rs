@@ -283,11 +283,18 @@ fn cmd_build(args: &[String]) {
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .count();
-    let warnings = upd.diagnostics.len() - errors;
+    let warnings = upd
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    let approximations = upd.approximation_count;
     for d in &upd.diagnostics {
         let kind = match d.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            // Approximations are listed in the log only, and counted in the summary.
+            Severity::Approximation => continue,
         };
         eprintln!("{}:{}: {kind}: {}", d.file, d.span.line, d.message);
     }
@@ -350,9 +357,10 @@ fn cmd_build(args: &[String]) {
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let warnings = warnings + pdf_warning_count;
     summary.push_str(&format!(
-        "\n{errors} error{}, {warnings} warning{}. Setup {setup_ms:.1} ms, typesetting {compile_ms:.1} ms, PDF {pdf_ms:.1} ms, total {total_ms:.1} ms.",
+        "\n{errors} error{}, {warnings} warning{}, {approximations} approximation{}. Setup {setup_ms:.1} ms, typesetting {compile_ms:.1} ms, PDF {pdf_ms:.1} ms, total {total_ms:.1} ms.",
         if errors == 1 { "" } else { "s" },
         if warnings == 1 { "" } else { "s" },
+        if approximations == 1 { "" } else { "s" },
     ));
     println!("{summary}");
 

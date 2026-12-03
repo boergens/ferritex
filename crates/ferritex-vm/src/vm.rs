@@ -36,6 +36,8 @@ use scan::Level;
 
 /// Arena size below which macro collection never runs.
 const MACRO_GC_MIN: usize = 200_000;
+/// At most this many `Severity::Approximation` diagnostics are stored (all are counted).
+const MAX_RECORDED_APPROXIMATIONS: usize = 1_024;
 
 /// Expansions allowed before an unexpandable token must turn up (an endless-loop guard;
 /// TeX has none). Long `\expandafter` chains legitimately take tens of thousands.
@@ -228,6 +230,9 @@ pub struct TexVm<'a> {
     outer_main_offset: u32,
     outer_main_line: u32,
     pub diagnostics: Vec<VmDiagnostic>,
+    /// Every `Severity::Approximation` reported, including those beyond
+    /// `MAX_RECORDED_APPROXIMATIONS` that were counted but not stored.
+    pub approximation_count: usize,
     /// Terminal and log output (`\message`, `\write16`, `\show`, errors).
     pub transcript: Transcript,
     /// Name of the main input file, for diagnostics.
@@ -319,6 +324,7 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            approximation_count: 0,
             transcript: Transcript::new(),
             main_file_name: String::from("texput.tex"),
             input_files: Vec::new(),
@@ -415,6 +421,7 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            approximation_count: 0,
             transcript: Transcript::new(),
             main_file_name: String::from("texput.tex"),
             input_files: Vec::new(),
@@ -523,6 +530,7 @@ impl<'a> TexVm<'a> {
             outer_main_offset: 0,
             outer_main_line: 1,
             diagnostics: Vec::new(),
+            approximation_count: 0,
             transcript: Transcript::new(),
             main_file_name: String::from("texput.tex"),
             input_files: Vec::new(),
@@ -1026,7 +1034,19 @@ impl<'a> TexVm<'a> {
         String::from("<internal>")
     }
 
-    /// Record an error or warning and print it to the terminal and log like TeX does.
+    /// Record that the native layer approximated LaTeX here (see `Severity::Approximation`).
+    /// `what` names the construct, e.g. "\\phantom: box dropped"; keep it stable so
+    /// benchmarks can rank approximations by frequency.
+    pub fn approximate(&mut self, span: SourceSpan, what: impl Into<String>) {
+        self.report(Severity::Approximation, span, what);
+    }
+
+    fn approximations_recorded(&self) -> usize {
+        self.approximation_count.min(MAX_RECORDED_APPROXIMATIONS)
+    }
+
+    /// Record an error or warning and print it to the terminal and log like TeX does;
+    /// approximations go to the log only.
     pub fn report(&mut self, severity: Severity, span: SourceSpan, message: impl Into<String>) {
         if self.guard.stop.is_some() {
             // After a fatal error TeX says nothing more (tex.web §93 `succumb`); code that
@@ -1034,7 +1054,14 @@ impl<'a> TexVm<'a> {
             return;
         }
         let message = message.into();
-        if self.diagnostics.len() >= 4_096
+        if severity == Severity::Approximation {
+            // Counted separately and capped on their own so that they can never crowd real
+            // errors and warnings out of the diagnostics.
+            self.approximation_count += 1;
+            if self.approximation_count > MAX_RECORDED_APPROXIMATIONS {
+                return;
+            }
+        } else if self.diagnostics.len() - self.approximations_recorded() >= 4_096
             && !message.starts_with("TeX capacity exceeded")
             && !message.starts_with("interrupted:")
         {
@@ -1063,6 +1090,18 @@ impl<'a> TexVm<'a> {
                 }
                 self.transcript.print_char(Selector::TermAndLog, '.');
                 self.transcript.print_ln(Selector::TermAndLog);
+            }
+            Severity::Approximation => {
+                self.transcript.print_nl(Selector::LogOnly, "Ferritex approximation: ");
+                self.transcript.print(Selector::LogOnly, &message);
+                if span.line > 0 {
+                    self.transcript.print(
+                        Selector::LogOnly,
+                        &format!(" on input line {} ({file})", span.line),
+                    );
+                }
+                self.transcript.print_char(Selector::LogOnly, '.');
+                self.transcript.print_ln(Selector::LogOnly);
             }
         }
         self.diagnostics.push(VmDiagnostic {

@@ -108,6 +108,8 @@ pub struct IncrementalUpdate {
     pub dirty_page_indices: Vec<usize>,
     pub stats: CompileStats,
     pub diagnostics: Vec<VmDiagnostic>,
+    /// All `Severity::Approximation`s of the run (only the first 1,024 are in `diagnostics`).
+    pub approximation_count: usize,
     /// Terminal and log output of the (re)typeset part of the document.
     pub transcript: Transcript,
 }

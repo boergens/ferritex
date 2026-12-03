@@ -42,6 +42,10 @@ pub struct AlgorithmicLine {
 pub enum Severity {
     Error,
     Warning,
+    /// The native LaTeX layer knowingly did less than LaTeX would (an argument read and
+    /// ignored, a command approximated). Not shown on the terminal: written to the log and
+    /// counted, so benchmarks can report how much of a "clean" build was approximated.
+    Approximation,
 }
 
 #[derive(Clone, Debug)]

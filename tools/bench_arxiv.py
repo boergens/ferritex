@@ -52,6 +52,8 @@ RE_DOCCLASS = re.compile(r"\\document(?:class|style)\s*(?:\[[^\]]*\])?\s*\{([^}]
 RE_USEPACKAGE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
 RE_INPUT = re.compile(r"\\(?:input|include|subfile)\s*\{([^}]+)\}")
 RE_UNDEF_CS = re.compile(r"Undefined control sequence\s*(\\[A-Za-z@]+|\\.)?")
+RE_APPROX = re.compile(r"^Ferritex approximation: (.*?)(?: on input line \d+.*)?\.$", re.M)
+RE_APPROX_TOTAL = re.compile(r"(\d+) approximations?\.")
 RE_UNSUP_PKG = re.compile(r"Package [`']([^']+)' is not supported")
 RE_UNSUP_CLS = re.compile(r"Document class [`']([^']+)' is not (?:fully )?supported")
 RE_PDFLATEX_PAGES = re.compile(r"Output written on .*?\((\d+)\s+page")
@@ -431,7 +433,22 @@ def bit_parallel_lcs_len(a: list[str], b: list[str]) -> int:
     return m - v.bit_count()
 
 
-def parse_ferritex_diagnostics(stderr_text: str, log_text: str) -> dict:
+def unwrap_tex_log(text: str, width: int = 79) -> str:
+    """Undo TeX's log line wrapping at `max_print_line` (79): a line of exactly `width`
+    characters continues on the next line."""
+    out: list[str] = []
+    buf = ""
+    for line in text.splitlines():
+        buf += line
+        if len(line) != width:
+            out.append(buf)
+            buf = ""
+    if buf:
+        out.append(buf)
+    return "\n".join(out)
+
+
+def parse_ferritex_diagnostics(stderr_text: str, log_text: str, stdout_text: str = "") -> dict:
     errors: list[str] = []
     undef_macros: list[str] = []
     unsup_pkgs: list[str] = []
@@ -460,6 +477,10 @@ def parse_ferritex_diagnostics(stderr_text: str, log_text: str) -> dict:
                 if m.group(1) and m.group(1) not in undef_macros:
                     undef_macros.append(m.group(1))
 
+    approx_kinds = Counter(m.group(1).strip() for m in RE_APPROX.finditer(unwrap_tex_log(log_text)))
+    m_total = RE_APPROX_TOTAL.search(stdout_text)
+    approx_total = int(m_total.group(1)) if m_total else sum(approx_kinds.values())
+
     first_err = errors[0] if errors else None
     if not first_err:
         err_cat = "none"
@@ -485,6 +506,8 @@ def parse_ferritex_diagnostics(stderr_text: str, log_text: str) -> dict:
         "undefined_macros": undef_macros[:15],
         "unsupported_packages": unsup_pkgs,
         "unsupported_classes": unsup_classes,
+        "approximations": approx_total,
+        "approximation_kinds": dict(approx_kinds.most_common(20)),
     }
 
 
@@ -556,7 +579,7 @@ def evaluate_one_paper(task: dict) -> dict:
             if ftx_log_path.is_file()
             else ""
         )
-        diag = parse_ferritex_diagnostics(ftx_run["stderr"], ftx_log)
+        diag = parse_ferritex_diagnostics(ftx_run["stderr"], ftx_log, ftx_run.get("stdout") or "")
 
         ftx_pages = pdf_page_count(ftx_pdf)
         ftx_pdf_sha256 = (
@@ -751,7 +774,42 @@ def build_markdown_report(results: list[dict], wall_s: float, args) -> str:
     )
 
     n_ev = max(1, len(evaluated))
-    lines.append("## 1. Engine Stability, Compile Rate & Speed (All Evaluated Papers)\n")
+    approx_counts = [r["ftx"].get("approximations", 0) for r in evaluated]
+    approx_kind_totals = Counter()
+    approx_kind_papers = Counter()
+    for r in evaluated:
+        for k, v in (r["ftx"].get("approximation_kinds") or {}).items():
+            approx_kind_totals[k] += v
+            approx_kind_papers[k] += 1
+
+    lines.append("## Headline: fidelity against pdflatex\n")
+    if ref_ran:
+        n_ref_ok_h = max(1, len(ref_ok))
+        lines.append(
+            "Measured on the papers where `pdflatex` produced a reference PDF. A paper passes strictly when Ferritex "
+            "reports 0 errors, has exactly pdflatex's page count, and finds >= 98% of pdflatex's words in order "
+            "(recall) with >= 98% precision.\n"
+        )
+        lines.append("| Fidelity (pdflatex-compilable papers) | Result |")
+        lines.append("|---|---|")
+        lines.append(f"| **Strict pass** | **{len(strict_pass)} / {len(ref_ok)}** ({100.0 * len(strict_pass) / n_ref_ok_h:.1f}%) |")
+        lines.append(f"| **Median word recall / precision** | **{pct(recalls, 0.50):.3f}** / **{pct(precs, 0.50):.3f}** |")
+        lines.append(f"| **Exact page count / within ±1 page** | **{len(exact_pages)} / {len(ref_ok)}** ({100.0 * len(exact_pages) / n_ref_ok_h:.1f}%) / **{len(within_1_page)} / {len(ref_ok)}** ({100.0 * len(within_1_page) / n_ref_ok_h:.1f}%) |")
+        lines.append(f"| **Word recall >= 0.95 / >= 0.90** | **{len(high_recall_95)}** ({100.0 * len(high_recall_95) / n_ref_ok_h:.1f}%) / **{len(high_recall_90)}** ({100.0 * len(high_recall_90) / n_ref_ok_h:.1f}%) |")
+        lines.append("")
+    else:
+        lines.append("_No pdflatex reference was run (`--pdflatex-sample 0`): fidelity is unmeasured. Re-run with `--pdflatex-sample N` or `--with-pdflatex`._\n")
+    lines.append(
+        f"Approximations (places where the native LaTeX layer knowingly did less than LaTeX; listed in each `.log`): "
+        f"median **{pct([float(a) for a in approx_counts], 0.50):.0f}** per paper, mean **{sum(approx_counts) / n_ev:.1f}**; "
+        f"**{sum(1 for a in approx_counts if a == 0)} / {len(evaluated)}** papers have none.\n"
+    )
+    lines.append(
+        "_The zero-error build rate below measures robustness (Ferritex finished without reporting an error), "
+        "not correctness: a build can be error-free and still differ from pdflatex._\n"
+    )
+
+    lines.append("## 1. Robustness & Speed (All Evaluated Papers)\n")
     lines.append("| Metric | Result |")
     lines.append("|---|---|")
     lines.append(f"| **Panics / crashes (`exit 101` or signal)** | **{len(crashed)} / {len(evaluated)}** ({100.0 * len(crashed) / n_ev:.2f}%) |")
@@ -788,6 +846,14 @@ def build_markdown_report(results: list[dict], wall_s: float, args) -> str:
         lines.append(f"| **Median word recall / precision (across all {len(ref_ok)} papers)** | **{pct(recalls, 0.50):.3f}** / **{pct(precs, 0.50):.3f}** |")
         lines.append(f"| **Exact page count match / within ±1 page** | **{len(exact_pages)} / {len(ref_ok)}** ({100.0 * len(exact_pages) / n_ref_ok:.1f}%) / **{len(within_1_page)} / {len(ref_ok)}** ({100.0 * len(within_1_page) / n_ref_ok:.1f}%) |")
         lines.append(f"| **Strict corpus pass (0 errors, exact pages, recall & prec ≥ 0.98)** | **{len(strict_pass)} / {len(ref_ok)}** ({100.0 * len(strict_pass) / n_ref_ok:.1f}%) |")
+        lines.append("")
+
+    if approx_kind_totals:
+        lines.append("## 2b. Most Frequent Approximations (native-layer gaps to fix next)\n")
+        lines.append("| Approximation | Papers | Occurrences |")
+        lines.append("|---|---:|---:|")
+        for k, papers in approx_kind_papers.most_common(25):
+            lines.append(f"| {k} | {papers} | {approx_kind_totals[k]} |")
         lines.append("")
 
     lines.append("## 3. Top Document Classes (`\\documentclass`) — Native Inlining Targets\n")

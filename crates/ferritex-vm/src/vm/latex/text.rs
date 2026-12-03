@@ -1121,6 +1121,7 @@ impl<'a> TexVm<'a> {
             }
             "phantom" | "hphantom" | "vphantom" => {
                 let _body = self.read_macro_arg();
+                self.approximate(span, "\\phantom: invisible box dropped (takes no space)");
                 None
             }
             _ => None,
