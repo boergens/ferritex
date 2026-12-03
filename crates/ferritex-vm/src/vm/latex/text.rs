@@ -1,0 +1,1129 @@
+//! Font selection (NFSS), text commands, LaTeX text symbols, colour and boxes.
+
+use crate::vm::*;
+
+impl<'a> TexVm<'a> {
+    /// `dispatch_primitive` for `PrimId::TextSymbol`.
+    pub(in crate::vm) fn prim_text_symbol(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id);
+        let snippet = match name {
+            "textunderscore" => Some("\\kern.06em\\vbox{\\hrule width.3em}"),
+            "dots" | "ldots" | "hdots" | "textellipsis" => {
+                Some(".\\kern\\fontdimen3\\font.\\kern\\fontdimen3\\font.\\kern\\fontdimen3\\font")
+            }
+            "slash" => Some("/\\penalty\\exhyphenpenalty"),
+            "SS" => Some("SS"),
+            "LaTeXe" => Some("\\LaTeX\\kern.15em2$_{\\textstyle\\varepsilon}$"),
+            "textcompwordmark" => Some("\\kern0pt"),
+            _ => None,
+        };
+        self.in_hmode_hint = true;
+        if let Some(snip) = snippet {
+            self.push_scantokens_str(snip, span);
+            return None;
+        }
+        // OT1 text font characters; OMS (cmsy) and OML (cmmi) ones as \ensuremath does.
+        let cur = self.eqtb.font();
+        let in_style = |style: FontStyle| FontKey::styled(style, cur.size_sp);
+        let (ch, font) = match name {
+            "textbackslash" => ('\\', in_style(FontStyle::MathSymbol)),
+            "textbar" => ('|', in_style(FontStyle::MathSymbol)),
+            "textbraceleft" => ('{', in_style(FontStyle::MathSymbol)),
+            "textbraceright" => ('}', in_style(FontStyle::MathSymbol)),
+            "textbullet" => ('\u{2022}', self.ts1_font()),
+            "textperiodcentered" => ('\u{00b7}', self.ts1_font()),
+            "textasteriskcentered" => ('\u{2217}', in_style(FontStyle::MathSymbol)),
+            "textdagger" => ('\u{2020}', self.ts1_font()),
+            "textdaggerdbl" => ('\u{2021}', self.ts1_font()),
+            "textsection" => ('\u{00a7}', self.ts1_font()),
+            "textparagraph" => ('\u{00b6}', self.ts1_font()),
+            "textless" => ('<', in_style(FontStyle::MathItalic)),
+            "textgreater" => ('>', in_style(FontStyle::MathItalic)),
+            "pounds" | "textsterling" => ('\u{00a3}', self.ts1_font()),
+            "textasciicircum" => ('\u{02c6}', cur),
+            "textasciitilde" => ('\u{02dc}', cur),
+            "textdollar" => ('$', self.ts1_font()),
+            "textendash" => ('\u{2013}', cur),
+            "textemdash" => ('\u{2014}', cur),
+            "textquoteleft" => ('\u{2018}', cur),
+            "textquoteright" => ('\u{2019}', cur),
+            "textquotedblleft" => ('\u{201c}', cur),
+            "textquotedblright" => ('\u{201d}', cur),
+            "textexclamdown" => ('\u{00a1}', cur),
+            "textquestiondown" => ('\u{00bf}', cur),
+            "i" => ('\u{0131}', cur),
+            "j" => ('\u{0237}', cur),
+            "copyright" | "textcopyright" => ('\u{00a9}', self.ts1_font()),
+            "textregistered" => ('\u{00ae}', self.ts1_font()),
+            "texttrademark" => ('\u{2122}', self.ts1_font()),
+            "textvisiblespace" => ('\u{2423}', cur),
+            "guillemotleft" => ('\u{00ab}', cur),
+            "guillemotright" => ('\u{00bb}', cur),
+            "guilsinglleft" => ('\u{2039}', cur),
+            "guilsinglright" => ('\u{203a}', cur),
+            "quotedblbase" => ('\u{201e}', cur),
+            "quotesinglbase" => ('\u{201a}', cur),
+            _ => return None,
+        };
+        Some(StomachCommand::Char {
+            ch,
+            font,
+            color_rgba: self.eqtb.color_rgba(),
+            span,
+        })
+    }
+
+    /// `dispatch_primitive` for `PrimId::TextBf`, `PrimId::TextIt`, `PrimId::Emph`, `PrimId::TextTt`, `PrimId::TextRm`.
+    pub(in crate::vm) fn prim_text_bf(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
+        let body = self.read_macro_arg();
+        let target = match prim {
+            PrimId::TextBf => FontStyle::Bold,
+            PrimId::TextIt => FontStyle::Italic,
+            PrimId::Emph => {
+                if matches!(
+                    self.eqtb.font().style,
+                    FontStyle::Italic | FontStyle::BoldItalic
+                ) {
+                    FontStyle::Roman
+                } else {
+                    FontStyle::Italic
+                }
+            }
+            PrimId::TextTt => FontStyle::Typewriter,
+            _ => FontStyle::Roman,
+        };
+        let fk = self.apply_font_style_transform(target);
+        let lbrace = Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        );
+        let rbrace = Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        );
+        let switch_name = match fk.style {
+            FontStyle::Bold | FontStyle::BoldItalic => "bfseries",
+            FontStyle::Italic => "itshape",
+            FontStyle::Typewriter => "ttfamily",
+            _ => "rmfamily",
+        };
+        let sw_id = self.interner.intern(switch_name);
+        // latex.ltx \DeclareTextFontCommand: {\switch \check@icl #1 \check@icr}, where
+        // both checks are \maybe@ic (the right one after the group); \text@command
+        // drops them for an empty or blank argument and \nocorr at either end.
+        let blank = body.iter().all(|t| {
+            matches!(t.kind, TokenKind::Char { cat: CatCode::Space, .. })
+        });
+        let nocorr_id = self.interner.intern("nocorr");
+        let is_nocorr = |t: Option<&Token>| {
+            t.is_some_and(|t| t.kind == TokenKind::ControlSeq(nocorr_id))
+        };
+        let (left_ic, right_ic) = if blank {
+            (false, false)
+        } else {
+            let first = is_nocorr(body.first());
+            let last = body.len() > 1 && is_nocorr(body.last());
+            match (first, last) {
+                (true, false) => (false, true),
+                (true, true) => (false, false),
+                (false, true) => (true, false),
+                (false, false) => (true, true),
+            }
+        };
+        let ic_id = self.interner.intern("__ferritex_maybe_ic");
+        let ic = Token::new(TokenKind::ControlSeq(ic_id), span);
+        let mut seq = Vec::with_capacity(body.len() + 5);
+        seq.push(lbrace);
+        seq.push(Token::new(TokenKind::ControlSeq(sw_id), span));
+        if left_ic {
+            seq.push(ic);
+        }
+        seq.extend(body);
+        seq.push(rbrace);
+        if right_ic && self.in_hmode_hint {
+            seq.push(ic);
+        }
+        self.push_tokens(seq);
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::TextColor`.
+    pub(in crate::vm) fn prim_text_color(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let cname = self.read_braced_or_word_text();
+        let body = self.read_macro_arg();
+        let color_id = self.interner.intern("color");
+        let mut seq = Vec::with_capacity(body.len() + 6);
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        ));
+        seq.push(Token::new(TokenKind::ControlSeq(color_id), span));
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        ));
+        seq.extend(Self::str_to_tokens(&cname, span));
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        seq.extend(body);
+        seq.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        self.push_tokens(seq);
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::LatexSpecialGlyph`.
+    pub(in crate::vm) fn prim_latex_special_glyph(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let gname = self.interner.resolve(cs_id);
+        let s = match gname {
+            "aa" => "\u{00e5}",
+            "AA" => "\u{00c5}",
+            "ae" => "\u{00e6}",
+            "AE" => "\u{00c6}",
+            "oe" => "\u{0153}",
+            "OE" => "\u{0152}",
+            "o" => "\u{00f8}",
+            "O" => "\u{00d8}",
+            "l" => "\u{0142}",
+            "L" => "\u{0141}",
+            "ss" => "\u{00df}",
+            "dag" => "\u{2020}",
+            "ddag" => "\u{2021}",
+            "S" => "\u{00a7}",
+            "P" => "\u{00b6}",
+            _ => "",
+        };
+        if let Some(ch) = s.chars().next() {
+            self.in_hmode_hint = true;
+            // \dag, \ddag, \S, \P are \textdagger & co.: TS1 since LaTeX 2020.
+            let font = if matches!(gname, "dag" | "ddag" | "S" | "P") {
+                self.ts1_font()
+            } else {
+                self.eqtb.font()
+            };
+            return Some(StomachCommand::Char {
+                ch,
+                font,
+                color_rgba: self.eqtb.color_rgba(),
+                span,
+            });
+        }
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::TextWrapPass`.
+    pub(in crate::vm) fn prim_text_wrap_pass(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id);
+        let body = self.read_macro_arg();
+        if name == "MakeLowercase" {
+            let s = self.tokens_to_plain_text(&body).to_lowercase();
+            self.push_tokens(Self::str_to_other_tokens(&s, span));
+        } else if name == "ensuremath" {
+            if self.in_math {
+                self.push_tokens(body);
+            } else {
+                let mut wrapped = Vec::with_capacity(body.len() + 2);
+                wrapped.push(Token::new(
+                    TokenKind::Char {
+                        ch: '$',
+                        cat: CatCode::MathShift,
+                    },
+                    span,
+                ));
+                wrapped.extend(body);
+                wrapped.push(Token::new(
+                    TokenKind::Char {
+                        ch: '$',
+                        cat: CatCode::MathShift,
+                    },
+                    span,
+                ));
+                self.push_tokens(wrapped);
+            }
+        } else {
+            let mut wrapped = Vec::with_capacity(body.len() + 2);
+            wrapped.push(Token::new(
+                TokenKind::Char {
+                    ch: '{',
+                    cat: CatCode::BeginGroup,
+                },
+                span,
+            ));
+            wrapped.extend(body);
+            wrapped.push(Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            ));
+            self.push_tokens(wrapped);
+        }
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::NfssFontCmd`.
+    pub(in crate::vm) fn prim_nfss_font_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "fontsize" => {
+                let sz_s = self.read_braced_or_word_text();
+                let bls_s = self.read_braced_or_word_text();
+                let sz = self.parse_nfss_size(&sz_s);
+                let bls = self.parse_nfss_size(&bls_s);
+                if sz.sp() > 0 {
+                    let mut fk = self.eqtb.font();
+                    fk.size_sp = sz;
+                    self.eqtb.set_font(fk, false);
+                }
+                if bls.sp() > 0 {
+                    self.eqtb
+                        .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(bls), false);
+                }
+            }
+            "selectfont" | "boldmath" | "unboldmath" => {}
+            "linespread" => {
+                let f_s = self.read_braced_or_word_text();
+                if let Ok(factor) = f_s.trim().parse::<f64>() {
+                    if factor > 0.1 && factor < 10.0 {
+                        let cur = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+                        let base = if cur.sp() > 0 {
+                            cur
+                        } else {
+                            Scaled::from_pt_f64(self.base_font_pt * 1.2)
+                        };
+                        let next = Scaled::from_sp(((base.sp() as f64) * factor) as i32);
+                        self.eqtb
+                            .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(next), false);
+                    }
+                }
+            }
+            "ninept" => {
+                let mut fk = self.eqtb.font();
+                fk.size_sp = Scaled::from_pt_f64(9.0);
+                self.eqtb.set_font(fk, false);
+                self.eqtb.set_skip(
+                    SkipReg::BASELINESKIP,
+                    GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                    false,
+                );
+            }
+            "usefont" => {
+                let _enc = self.read_braced_or_word_text();
+                let _fam = self.read_braced_or_word_text();
+                let ser = self.read_braced_or_word_text();
+                let shp = self.read_braced_or_word_text();
+                let style = if ser.contains('b') && shp.contains('i') {
+                    FontStyle::BoldItalic
+                } else if ser.contains('b') {
+                    FontStyle::Bold
+                } else if shp.contains('i') || shp.contains('s') {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Roman
+                };
+                let mut fk = self.eqtb.font();
+                fk.style = style;
+                self.eqtb.set_font(fk, false);
+            }
+            "DeclareMathAlphabet" => {
+                let cmd_toks = self.read_macro_arg();
+                let _enc = self.read_braced_or_word_text();
+                let _fam = self.read_braced_or_word_text();
+                let _ser = self.read_braced_or_word_text();
+                let _shp = self.read_braced_or_word_text();
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
+                            let cname = self.interner.resolve(id).to_string();
+                            self.define_simple_macro(&cname, 1, "\\mathcal{#1}", span);
+                        }
+                        break;
+                    }
+                }
+            }
+            "SetMathAlphabet" | "SetSymbolFont" | "DeclareFontShape" => {
+                for _ in 0..6 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "DeclareSymbolFont" | "DeclareMathDelimiter" => {
+                for _ in 0..5 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "DeclareMathSymbol" | "DeclareMathAccent" => {
+                let cmd_toks = self.read_macro_arg();
+                let _kind = self.read_macro_arg();
+                let _fam = self.read_macro_arg();
+                let _slot = self.read_macro_arg();
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
+                            self.eqtb.set_cs(
+                                id,
+                                CsBinding::Primitive(PrimId::LatexNoopZero as u16),
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            "DeclareMathVersion" => {
+                let _ = self.read_macro_arg();
+            }
+            "DeclareFontFamily" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "DeclareTextFontCommand" => {
+                let cmd_toks = self.read_macro_arg();
+                let _decl = self.read_macro_arg();
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        let cname = self.interner.resolve(id).to_string();
+                        self.define_simple_macro(&cname, 1, "{#1}", span);
+                        break;
+                    }
+                }
+            }
+            "ProvideTextCommandDefault" => {
+                let cmd_toks = self.read_macro_arg();
+                let body = self.read_macro_arg();
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
+                            let mid = self.macros.alloc(MacroDef {
+                                name: id,
+                                param_count: 0,
+                                prefix_tokens: Vec::new(),
+                                param_delimiters: Vec::new(),
+                                optional_default: None,
+                                long: true,
+                                outer: false,
+                                protected: false,
+                                body,
+                            });
+                            self.eqtb.set_cs(id, CsBinding::Macro(mid), false);
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::AcronymCmd`.
+    pub(in crate::vm) fn prim_acronym_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "acrodef" | "acro" => {
+                let key = self.read_braced_or_word_text();
+                let short = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t))
+                    .unwrap_or_else(|| key.trim().to_string());
+                let long = self.read_braced_or_word_text();
+                let k = key.trim().to_string();
+                if name == "acro" {
+                    let msg = format!(
+                        "\\par\\noindent\\textbf{{{}}} --- {}\\par",
+                        short.trim(),
+                        long.trim()
+                    );
+                    let toks = self.tokenize_tex_snippet(&msg, span);
+                    self.push_tokens(toks);
+                }
+                self.define_simple_macro(
+                    &format!("__ftx_acr_s_{k}"),
+                    0,
+                    short.trim(),
+                    span,
+                );
+                self.define_simple_macro(
+                    &format!("__ftx_acr_l_{k}"),
+                    0,
+                    long.trim(),
+                    span,
+                );
+            }
+            "newacronym" => {
+                let _ = self.try_read_bracket_tokens();
+                let key = self.read_braced_or_word_text();
+                let short = self.read_braced_or_word_text();
+                let long = self.read_braced_or_word_text();
+                let k = key.trim();
+                self.define_simple_macro(
+                    &format!("__ftx_acr_s_{k}"),
+                    0,
+                    short.trim(),
+                    span,
+                );
+                self.define_simple_macro(
+                    &format!("__ftx_acr_l_{k}"),
+                    0,
+                    long.trim(),
+                    span,
+                );
+            }
+            _ => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let key = self.read_braced_or_word_text();
+                let k = key.trim();
+                let plural = name.ends_with('p') || name.ends_with("pl");
+                let short_opt = self
+                    .interner
+                    .lookup(&format!("__ftx_acr_s_{k}"))
+                    .and_then(|id| match self.eqtb.cs(id) {
+                        CsBinding::Macro(mid) => {
+                            Some(self.tokens_to_plain_text(&self.macros.get(mid).body))
+                        }
+                        _ => None,
+                    });
+                let long_opt = self
+                    .interner
+                    .lookup(&format!("__ftx_acr_l_{k}"))
+                    .and_then(|id| match self.eqtb.cs(id) {
+                        CsBinding::Macro(mid) => {
+                            Some(self.tokens_to_plain_text(&self.macros.get(mid).body))
+                        }
+                        _ => None,
+                    });
+                let out_str = if let (Some(sh), Some(lg)) = (short_opt, long_opt) {
+                    match name.as_str() {
+                        "acf" | "acrfull" => format!("{lg} ({sh})"),
+                        "acl" | "acrlong" => lg,
+                        _ => format!("{sh}{}", if plural { "s" } else { "" }),
+                    }
+                } else {
+                    format!("{k}{}", if plural { "s" } else { "" })
+                };
+                self.push_tokens(Self::str_to_other_tokens(&out_str, span));
+            }
+        }
+        None
+    }
+
+    pub(in crate::vm) fn apply_font_style_transform(&self, target: FontStyle) -> FontKey {
+        let cur = self.eqtb.font();
+        let next_style = match (cur.style, target) {
+            (FontStyle::Italic, FontStyle::Bold) | (FontStyle::Bold, FontStyle::Italic) => {
+                FontStyle::BoldItalic
+            }
+            _ => target,
+        };
+        FontKey::styled(next_style, cur.size_sp)
+    }
+
+    /// `\normalsize`, `\large`, ...: the size and `\baselineskip` of size10/11/12.clo.
+    pub(in crate::vm) fn set_latex_size(&mut self, size: LatexSize) {
+        let class_pt = self.base_font_pt.round() as i32;
+        let (pt, bls) = latex_size_pt(class_pt, size);
+        let mut fk = self.eqtb.font();
+        fk.size_sp = Scaled::from_pt_f64(pt);
+        self.eqtb.set_font(fk, false);
+        self.eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(bls)), false);
+        if size == LatexSize::Normal {
+            self.set_latex_display_skips(class_pt);
+        }
+    }
+
+    pub(in crate::vm) fn handle_wave3_font_text_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "eightpt" => {
+                let mut fk = self.eqtb.font();
+                fk.size_sp = Scaled::from_pt_f64(8.0);
+                self.eqtb.set_font(fk, false);
+                self.eqtb.set_skip(
+                    SkipReg::BASELINESKIP,
+                    GlueSpec::fixed(Scaled::from_pt_f64(9.5)),
+                    false,
+                );
+            }
+            "tenpt" => {
+                let mut fk = self.eqtb.font();
+                fk.size_sp = Scaled::from_pt_f64(10.0);
+                self.eqtb.set_font(fk, false);
+                self.eqtb.set_skip(
+                    SkipReg::BASELINESKIP,
+                    GlueSpec::fixed(Scaled::from_pt_f64(12.0)),
+                    false,
+                );
+            }
+            "fontencoding" => {
+                let _ = self.read_braced_or_word_text();
+            }
+            "fontfamily" => {
+                let fam = self.read_braced_or_word_text();
+                let ft = fam.trim();
+                let style = if ft.contains("tt") || ft == "pcr" || ft == "zi4" {
+                    FontStyle::Typewriter
+                } else {
+                    FontStyle::Roman
+                };
+                let fk = FontKey::styled(style, self.eqtb.font().size_sp);
+                self.eqtb.set_font(fk, false);
+            }
+            "fontseries" => {
+                let ser = self.read_braced_or_word_text();
+                if ser.trim().starts_with('b') || ser.trim() == "sb" {
+                    let fk = self.apply_font_style_transform(FontStyle::Bold);
+                    self.eqtb.set_font(fk, false);
+                } else if ser.trim() == "m" {
+                    let cur = self.eqtb.font();
+                    let next = if cur.style == FontStyle::BoldItalic {
+                        FontStyle::Italic
+                    } else if cur.style == FontStyle::Bold {
+                        FontStyle::Roman
+                    } else {
+                        cur.style
+                    };
+                    self.eqtb.set_font(FontKey::styled(next, cur.size_sp), false);
+                }
+            }
+            "fontshape" => {
+                let shp = self.read_braced_or_word_text();
+                let st = shp.trim();
+                if st == "it" || st == "sl" {
+                    let fk = self.apply_font_style_transform(FontStyle::Italic);
+                    self.eqtb.set_font(fk, false);
+                } else if st == "n" || st == "up" {
+                    let cur = self.eqtb.font();
+                    let next = if cur.style == FontStyle::BoldItalic {
+                        FontStyle::Bold
+                    } else if cur.style == FontStyle::Italic {
+                        FontStyle::Roman
+                    } else {
+                        cur.style
+                    };
+                    self.eqtb.set_font(FontKey::styled(next, cur.size_sp), false);
+                }
+            }
+            "@setfontsize" => {
+                let _cmd = self.read_macro_arg();
+                let sz_s = self.read_braced_or_word_text();
+                let bls_s = self.read_braced_or_word_text();
+                let sz = self.parse_nfss_size(&sz_s);
+                let bls = self.parse_nfss_size(&bls_s);
+                if sz.sp() > 0 {
+                    let mut fk = self.eqtb.font();
+                    fk.size_sp = sz;
+                    self.eqtb.set_font(fk, false);
+                }
+                if bls.sp() > 0 {
+                    self.eqtb
+                        .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(bls), false);
+                }
+            }
+            "DeclareSymbolFontAlphabet" => {
+                let cmd_opt = self.read_definable_cs_arg();
+                let _fam = self.read_macro_arg();
+                if let Some(cid) = cmd_opt {
+                    if matches!(self.eqtb.cs(cid), CsBinding::Undefined) {
+                        let cname = self.interner.resolve(cid).to_string();
+                        self.define_simple_macro(&cname, 1, "\\mathcal{#1}", span);
+                    }
+                }
+            }
+            "DeclareFontSubstitution" => {
+                for _ in 0..4 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "DeclareTextSymbol" => {
+                let cmd_opt = self.read_definable_cs_arg();
+                let _enc = self.read_macro_arg();
+                let _slot = self.read_macro_arg();
+                if let Some(cid) = cmd_opt {
+                    if matches!(self.eqtb.cs(cid), CsBinding::Undefined) {
+                        self.eqtb.set_cs(
+                            cid,
+                            CsBinding::Primitive(PrimId::LatexNoopZero as u16),
+                            false,
+                        );
+                    }
+                }
+            }
+            "DeclareTextCommand" => {
+                let cmd_opt = self.read_definable_cs_arg();
+                let _enc = self.read_macro_arg();
+                let pcnt = self
+                    .try_read_bracket_tokens()
+                    .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                let opt_def = self.try_read_bracket_tokens();
+                let raw_body = self.read_macro_arg();
+                if let Some(cid) = cmd_opt {
+                    if matches!(self.eqtb.cs(cid), CsBinding::Undefined) {
+                        let mid = self.macros.alloc(MacroDef {
+                            name: cid,
+                            param_count: pcnt,
+                            prefix_tokens: Vec::new(),
+                            param_delimiters: vec![Vec::new(); pcnt as usize],
+                            optional_default: opt_def,
+                            long: true,
+                            outer: false,
+                            protected: false,
+                            body: Self::compile_param_slots(&raw_body),
+                        });
+                        self.eqtb.set_cs(cid, CsBinding::Macro(mid), false);
+                    }
+                }
+            }
+            "textcircled" => {
+                let arg = self.read_braced_or_word_text();
+                let t = arg.trim();
+                self.in_hmode_hint = true;
+                if let Ok(n) = t.parse::<u32>() {
+                    if (1..=20).contains(&n) {
+                        if let Some(ch) = char::from_u32(0x2460 + (n - 1)) {
+                            return Some(StomachCommand::Char {
+                                ch,
+                                font: self.eqtb.font(),
+                                color_rgba: self.eqtb.color_rgba(),
+                                span,
+                            });
+                        }
+                    }
+                }
+                self.push_tokens(Self::str_to_other_tokens(&format!("({t})"), span));
+            }
+            "textquotedbl"
+            | "textquotesingle"
+            | "texttildelow"
+            | "texttimes"
+            | "textpm"
+            | "textdiv"
+            | "texteuro"
+            | "euro"
+            | "textcent"
+            | "textyen"
+            | "textbrokenbar"
+            | "textnumero"
+            | "textordfeminine"
+            | "textordmasculine" => {
+                let ch = match name.as_str() {
+                    "textquotedbl" => '"',
+                    "textquotesingle" => '\'',
+                    "texttildelow" => '~',
+                    "texttimes" => '\u{00d7}',
+                    "textpm" => '\u{00b1}',
+                    "textdiv" => '\u{00f7}',
+                    "texteuro" | "euro" => '\u{20ac}',
+                    "textcent" => '\u{00a2}',
+                    "textyen" => '\u{00a5}',
+                    "textbrokenbar" => '\u{00a6}',
+                    "textnumero" => '\u{2116}',
+                    "textordfeminine" => '\u{00aa}',
+                    _ => '\u{00ba}',
+                };
+                self.in_hmode_hint = true;
+                return Some(StomachCommand::Char {
+                    ch,
+                    font: self.eqtb.font(),
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                });
+            }
+            "nth" => {
+                let _ = self.consume_optional_star();
+                let s = self.read_braced_or_word_text();
+                let n = s.trim().parse::<i64>().unwrap_or(0);
+                let rem100 = n.abs() % 100;
+                let suf = if (11..=13).contains(&rem100) {
+                    "th"
+                } else {
+                    match n.abs() % 10 {
+                        1 => "st",
+                        2 => "nd",
+                        3 => "rd",
+                        _ => "th",
+                    }
+                };
+                self.in_hmode_hint = true;
+                self.push_scantokens_str(
+                    &format!("{}$^{{\\mathrm{{{suf}}}}}$", s.trim()),
+                    span,
+                );
+            }
+            "faGithub" => self.push_tokens(Self::str_to_other_tokens("[GitHub]", span)),
+            "faGlobe" => self.push_tokens(Self::str_to_other_tokens("[Web]", span)),
+            "faEnvelope" => self.push_tokens(Self::str_to_other_tokens("[Email]", span)),
+            "setul" | "soulregister" | "setkeys" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "useunder" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "psfrag" => {
+                let _ = self.consume_optional_star();
+                let _tag = self.read_macro_arg();
+                for _ in 0..4 {
+                    if self.try_read_bracket_tokens().is_none() {
+                        break;
+                    }
+                }
+                let _repl = self.read_macro_arg();
+            }
+            "lstinputlisting" => {
+                let opt_s = self.try_read_raw_lstlisting_brackets().unwrap_or_default();
+                let fname = self.read_braced_or_word_text();
+                let (caption, _, line_numbers) = self.parse_lstlisting_options(&opt_s);
+                let lines = self
+                    .lookup_virtual_or_vfs_bytes(fname.trim())
+                    .map(|b| {
+                        String::from_utf8_lossy(&b)
+                            .lines()
+                            .map(|l| l.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                self.in_hmode_hint = false;
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::CodeBlock {
+                    lines,
+                    caption,
+                    line_numbers,
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "subfile" => {
+                let fname = self.read_braced_or_word_text();
+                let clean = fname.trim();
+                let cand_tex = if clean.ends_with(".tex") {
+                    clean.to_string()
+                } else {
+                    format!("{clean}.tex")
+                };
+                if let Some((shown, bytes)) = self
+                    .lookup_virtual_or_vfs_bytes(clean)
+                    .map(|b| (clean.to_string(), b))
+                    .or_else(|| {
+                        self.lookup_virtual_or_vfs_bytes(&cand_tex)
+                            .map(|b| (cand_tex, b))
+                    })
+                {
+                    let fid = self.register_input_file(&shown);
+                    self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
+                }
+            }
+            "part" | "chapter" | "subparagraph" => {
+                self.in_hmode_hint = false;
+                let star = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let title = self.read_braced_or_word_text();
+                let (level, number) = if name == "subparagraph" {
+                    (3, None)
+                } else if star {
+                    (1, None)
+                } else {
+                    let n = self.eqtb.count(CountReg::SECTION_NO) + 1;
+                    self.eqtb.set_count(CountReg::SECTION_NO, n, true);
+                    self.eqtb.set_count(CountReg::SUBSECTION_NO, 0, true);
+                    self.eqtb.set_count(CountReg::SUBSUBSECTION_NO, 0, true);
+                    let s = n.to_string();
+                    self.last_ref_value = s.clone();
+                    self.last_ref_kind = if name == "chapter" {
+                        String::from("Chapter")
+                    } else {
+                        String::from("Part")
+                    };
+                    (1, Some(s))
+                };
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::SectionHeading {
+                    level,
+                    number,
+                    title,
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "phantomsection" => {}
+            _ => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+        }
+        None
+    }
+
+    pub(in crate::vm) fn parse_nfss_size(&mut self, raw: &str) -> Scaled {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Scaled::ZERO;
+        }
+        if let Ok(pt) = s.parse::<f64>() {
+            return Scaled::from_pt_f64(pt);
+        }
+        self.parse_dimen_from_str(s)
+    }
+
+    pub(in crate::vm) fn handle_latex_box_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id);
+        match name {
+            "mbox" | "fbox" | "text" => {
+                let body = self.read_macro_arg();
+                let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
+                seq.extend(body);
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.in_hmode_hint = true;
+                self.push_tokens(seq);
+                None
+            }
+            "makebox" | "framebox" => {
+                let width_opt = self.try_read_bracket_tokens();
+                let align_opt = self.try_read_bracket_tokens();
+                let body = self.read_macro_arg();
+                self.in_hmode_hint = true;
+                if let Some(wt) = width_opt {
+                    let ws = self.tokens_to_serialized_tex(&wt);
+                    let w = self.parse_dimen_from_str(&ws);
+                    let al = align_opt
+                        .map(|t| self.tokens_to_plain_text(&t))
+                        .unwrap_or_else(|| "c".into());
+                    let mut seq = self.tokenize_tex_snippet(&format!("\\hbox to {}sp{{", w.sp()), span);
+                    if !al.contains('l') {
+                        seq.extend(self.tokenize_tex_snippet("\\hss ", span));
+                    }
+                    seq.extend(body);
+                    if !al.contains('r') {
+                        seq.extend(self.tokenize_tex_snippet("\\hss", span));
+                    }
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(seq);
+                } else {
+                    let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
+                    seq.extend(body);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(seq);
+                }
+                None
+            }
+            "parbox" => {
+                let _pos = self.try_read_bracket_tokens();
+                let _ht = self.try_read_bracket_tokens();
+                let _inner = self.try_read_bracket_tokens();
+                let w_toks = self.read_macro_arg();
+                let w_str = self.tokens_to_serialized_tex(&w_toks);
+                let w = self.parse_dimen_from_str(&w_str);
+                let body = self.read_macro_arg();
+                self.open_group();
+                if w.sp() > 0 {
+                    self.eqtb.set_dimen(DimenReg::HSIZE, w, false);
+                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, w, false);
+                }
+                let mut seq = body;
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.push_tokens(seq);
+                None
+            }
+            "raisebox" => {
+                let lift_toks = self.read_macro_arg();
+                let _ht = self.try_read_bracket_tokens();
+                let _dp = self.try_read_bracket_tokens();
+                let body = self.read_macro_arg();
+                let lift_s = self.tokens_to_serialized_tex(&lift_toks);
+                let lift = self.parse_dimen_from_str(&lift_s);
+                let mut seq = self.tokenize_tex_snippet(&format!("\\raise {}sp\\hbox{{", lift.sp()), span);
+                seq.extend(body);
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.in_hmode_hint = true;
+                self.push_tokens(seq);
+                None
+            }
+            "centerline" | "leftline" | "rightline" => {
+                let body = self.read_macro_arg();
+                let mut seq = self.tokenize_tex_snippet("\\hbox to \\hsize{", span);
+                if name != "leftline" {
+                    seq.extend(self.tokenize_tex_snippet("\\hss ", span));
+                }
+                seq.extend(body);
+                if name != "rightline" {
+                    seq.extend(self.tokenize_tex_snippet("\\hss", span));
+                }
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.push_tokens(seq);
+                None
+            }
+            "llap" | "rlap" => {
+                let body = self.read_macro_arg();
+                let mut seq = self.tokenize_tex_snippet("\\hbox to 0pt{", span);
+                if name == "llap" {
+                    seq.extend(self.tokenize_tex_snippet("\\hss ", span));
+                }
+                seq.extend(body);
+                if name == "rlap" {
+                    seq.extend(self.tokenize_tex_snippet("\\hss", span));
+                }
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.in_hmode_hint = true;
+                self.push_tokens(seq);
+                None
+            }
+            "rule" => {
+                let lift = self
+                    .try_read_bracket_tokens()
+                    .map(|t| {
+                        let s = self.tokens_to_serialized_tex(&t);
+                        self.parse_dimen_from_str(&s)
+                    })
+                    .unwrap_or(Scaled::ZERO);
+                let w_s = self.read_braced_or_word_text();
+                let h_s = self.read_braced_or_word_text();
+                let w = self.parse_dimen_from_str(&w_s);
+                let h = self.parse_dimen_from_str(&h_s);
+                self.in_hmode_hint = true;
+                Some(StomachCommand::InlineRule {
+                    width: w.max(Scaled::ZERO),
+                    height: (h + lift).max(Scaled::ZERO),
+                    depth: (-lift).max(Scaled::ZERO),
+                    color_rgba: self.eqtb.color_rgba(),
+                    span,
+                })
+            }
+            "newsavebox" => {
+                let target_toks = self.read_macro_arg();
+                for t in target_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        let slot = self.alloc_general_user_reg();
+                        self.eqtb.set_cs(id, CsBinding::CharDef(slot as u16), true);
+                        break;
+                    }
+                }
+                None
+            }
+            "sbox" | "savebox" => {
+                let box_toks = self.read_macro_arg();
+                if name == "savebox" {
+                    let _ = self.try_read_bracket_tokens();
+                    let _ = self.try_read_bracket_tokens();
+                }
+                let body = self.read_macro_arg();
+                let mut reg = 250u16;
+                for t in box_toks {
+                    if let TokenKind::ControlSeq(id) = t.kind {
+                        if let CsBinding::CharDef(c) = self.eqtb.cs(id) {
+                            reg = (c.clamp(0, 4095)) as u16;
+                        }
+                    }
+                }
+                let mut seq = self.tokenize_tex_snippet(&format!("\\setbox{reg}=\\hbox{{"), span);
+                seq.extend(body);
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.push_tokens(seq);
+                None
+            }
+            "usebox" => {
+                let box_toks = self.read_macro_arg();
+                let mut reg = 250usize;
+                for t in box_toks {
+                    if let TokenKind::ControlSeq(id) = t.kind {
+                        if let CsBinding::CharDef(c) = self.eqtb.cs(id) {
+                            reg = c.clamp(0, 4095) as usize;
+                        }
+                    }
+                }
+                let data = self.eqtb.box_reg(reg).cloned();
+                self.box_end(data, BoxContext::Append, false, span)
+            }
+            "smash" => {
+                let _ = self.try_read_bracket_tokens();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+                None
+            }
+            "phantom" | "hphantom" | "vphantom" => {
+                let _body = self.read_macro_arg();
+                None
+            }
+            _ => None,
+        }
+    }
+}

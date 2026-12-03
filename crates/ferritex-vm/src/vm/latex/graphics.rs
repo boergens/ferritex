@@ -1,0 +1,1211 @@
+//! `\includegraphics`, `\includepdf`, image lookup and measurement, TikZ glue, `picture`.
+
+use crate::vm::*;
+
+impl<'a> TexVm<'a> {
+    /// `dispatch_primitive` for `PrimId::GraphicsPath`.
+    pub(in crate::vm) fn prim_graphics_path(&mut self) -> Option<StomachCommand> {
+        let raw = self.read_macro_arg();
+        let mut cur_dir = String::new();
+        for t in raw {
+            match t.kind {
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => cur_dir.clear(),
+                TokenKind::Char {
+                    cat: CatCode::EndGroup,
+                    ..
+                } => {
+                    let clean = cur_dir.trim().to_string();
+                    if !clean.is_empty() {
+                        if !self.graphics_paths.contains(&clean) {
+                            self.graphics_paths.push(clean.clone());
+                        }
+                        let stripped = clean.trim_start_matches("./").to_string();
+                        if !stripped.is_empty() && !self.graphics_paths.contains(&stripped) {
+                            self.graphics_paths.push(stripped);
+                        }
+                    }
+                    cur_dir.clear();
+                }
+                TokenKind::Char { ch, .. } => cur_dir.push(ch),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::ResizeBox`.
+    pub(in crate::vm) fn prim_resize_box(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let is_adjustbox = self.bound_prim_name(cs_id) == "adjustbox";
+        let _ = self.consume_optional_star();
+        if is_adjustbox {
+            let _ = self.try_read_bracket_tokens();
+            let kv_toks = self.read_macro_arg();
+            let kv_s = self.tokens_to_serialized_tex(&kv_toks);
+            let body = self.read_macro_arg();
+            let mut w_dim = Scaled::ZERO;
+            let mut is_max_w = false;
+            for item in kv_s.split(',') {
+                if let Some((k, v)) = item.split_once('=') {
+                    let kt = k.trim();
+                    if kt == "width" {
+                        w_dim = self.parse_dimen_from_str(v.trim());
+                        is_max_w = false;
+                    } else if kt == "max width" {
+                        w_dim = self.parse_dimen_from_str(v.trim());
+                        is_max_w = true;
+                    }
+                }
+            }
+            self.open_group();
+            if w_dim.sp() > 0 {
+                let cur_hsize = self.eqtb.dimen(DimenReg::HSIZE);
+                let target = if is_max_w && cur_hsize.sp() > 0 {
+                    cur_hsize.min(w_dim)
+                } else {
+                    w_dim
+                };
+                self.eqtb.set_dimen(DimenReg::HSIZE, target, false);
+            }
+            let mut wrapped = body;
+            wrapped.push(Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            ));
+            self.push_tokens(wrapped);
+            return None;
+        }
+        let w_toks = self.read_macro_arg();
+        let w_s = self.tokens_to_serialized_tex(&w_toks);
+        let _h_s = self.read_braced_or_word_text();
+        let body = self.read_macro_arg();
+        let w_dim = if w_s.trim() == "!" {
+            Scaled::ZERO
+        } else {
+            self.parse_dimen_from_str(&w_s)
+        };
+        self.open_group();
+        if w_dim.sp() > 0 {
+            self.eqtb.set_dimen(DimenReg::HSIZE, w_dim, false);
+        }
+        let mut wrapped = body;
+        wrapped.push(Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        ));
+        self.push_tokens(wrapped);
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::TikzInline`.
+    pub(in crate::vm) fn prim_tikz_inline(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let pic_opts = self
+            .try_read_bracket_tokens()
+            .map(|t| self.tokens_to_serialized_tex(&t));
+        let mut stmt_toks = Vec::new();
+        let mut skipped = Vec::new();
+        let mut opened_brace = false;
+        while let Some(t) = self.next_raw_token() {
+            match t.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => skipped.push(t),
+                TokenKind::Char {
+                    cat: CatCode::BeginGroup,
+                    ..
+                } => {
+                    opened_brace = true;
+                    stmt_toks = self.read_balanced_group_already_opened();
+                    break;
+                }
+                _ => {
+                    skipped.push(t);
+                    self.push_tokens(skipped);
+                    break;
+                }
+            }
+        }
+        if !opened_brace {
+            let mut depth = 0i32;
+            while let Some(t) = self.next_raw_token() {
+                match t.kind {
+                    TokenKind::Char {
+                        cat: CatCode::BeginGroup,
+                        ..
+                    } => depth += 1,
+                    TokenKind::Char {
+                        cat: CatCode::EndGroup,
+                        ..
+                    } => depth = (depth - 1).max(0),
+                    TokenKind::Char { ch: ';', .. } if depth == 0 => {
+                        stmt_toks.push(t);
+                        break;
+                    }
+                    _ => {}
+                }
+                stmt_toks.push(t);
+            }
+        }
+        let body_str = self.tokens_to_serialized_tex(&stmt_toks);
+        self.in_hmode_hint = true;
+        Some(self.build_tikz_stomach_command(pic_opts.as_deref(), &body_str, span))
+    }
+
+    /// `dispatch_primitive` for `PrimId::IncludePdf`.
+    pub(in crate::vm) fn prim_include_pdf(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let local_opt = self
+            .try_read_bracket_tokens()
+            .map(|t| self.tokens_to_serialized_tex(&t))
+            .unwrap_or_default();
+        let global_opt = self
+            .interner
+            .lookup("__ftx_incpdf_opts")
+            .and_then(|id| match self.eqtb.cs(id) {
+                CsBinding::Macro(mid) => {
+                    Some(self.tokens_to_serialized_tex(&self.macros.get(mid).body))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let opt_s = if global_opt.is_empty() {
+            local_opt
+        } else if local_opt.is_empty() {
+            global_opt
+        } else {
+            format!("{global_opt},{local_opt}")
+        };
+        let raw_file = self.read_braced_or_word_text();
+        if let Some((resolved_path, _, _, raw_total)) = self.try_resolve_graphic(&raw_file)
+        {
+            let total_pages = if raw_total <= 1
+                && resolved_path.to_ascii_lowercase().ends_with(".pdf")
+            {
+                self.estimate_pdf_total_pages(&resolved_path, raw_total)
+            } else {
+                raw_total
+            };
+            let pages = Self::parse_includepdf_pages(&opt_s, total_pages);
+            if pages.len() <= 1 {
+                self.in_hmode_hint = true;
+                let p = pages.first().copied().unwrap_or(1);
+                let spec = format!("width=\\textwidth,page={p}");
+                return Some(self.build_includegraphics_cmd(&spec, &raw_file, span));
+            }
+            let clean_file = raw_file.trim();
+            let mut snippet = String::new();
+            for p in pages {
+                snippet.push_str(&format!(
+                    "\\clearpage\\noindent\\includegraphics[width=\\textwidth,page={p}]{{{clean_file}}}\\clearpage"
+                ));
+            }
+            self.push_tex_snippet(&snippet, span);
+            return None;
+        }
+        self.report(
+            Severity::Warning,
+            span,
+            format!(
+                "PDF file `{}' for \\includepdf not found; skipped",
+                raw_file.trim()
+            ),
+        );
+        None
+    }
+
+    /// `dispatch_primitive` for `PrimId::PictureCmd`.
+    pub(in crate::vm) fn prim_picture_cmd(&mut self, cs_id: CsId) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "put" => {
+                let _ = self.try_read_paren_text();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "multiput" => {
+                let _ = self.try_read_paren_text();
+                let _ = self.try_read_paren_text();
+                let _n = self.read_braced_or_word_text();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "linethickness" => {
+                let _ = self.read_macro_arg();
+            }
+            "thinlines" | "thicklines" => {}
+            "oval" => {
+                let _ = self.try_read_paren_text();
+                let _ = self.try_read_bracket_tokens();
+            }
+            "circle" => {
+                let _ = self.consume_optional_star();
+                let _ = self.read_macro_arg();
+            }
+            "line" | "vector" => {
+                let _ = self.try_read_paren_text();
+                let _ = self.read_macro_arg();
+            }
+            "qbezier" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_paren_text();
+                let _ = self.try_read_paren_text();
+                let _ = self.try_read_paren_text();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(in crate::vm) fn parse_includepdf_pages(opt_s: &str, total_pages: u32) -> Vec<u32> {
+        let total = total_pages.max(1);
+        let mut items: Vec<&str> = Vec::new();
+        let mut d = 0i32;
+        let mut start = 0usize;
+        for (idx, ch) in opt_s.char_indices() {
+            match ch {
+                '{' => d += 1,
+                '}' => d = (d - 1).max(0),
+                ',' if d == 0 => {
+                    items.push(&opt_s[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        items.push(&opt_s[start..]);
+
+        let mut pages_spec: Option<&str> = None;
+        for kv in items {
+            if let Some((k, v)) = kv.split_once('=') {
+                if matches!(k.trim(), "pages" | "page") {
+                    pages_spec = Some(v.trim());
+                }
+            }
+        }
+        let Some(raw_spec) = pages_spec else {
+            return vec![1];
+        };
+        let clean = raw_spec
+            .trim()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim();
+        if clean.is_empty() {
+            return vec![1];
+        }
+        let mut pages = Vec::new();
+        for part in clean.split(',') {
+            let p = part.trim().trim_matches(|c| c == '{' || c == '}').trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p == "-" {
+                for n in 1..=total.min(500) {
+                    pages.push(n);
+                }
+            } else if let Some((a_raw, b_raw)) = p.split_once('-') {
+                let a_s = a_raw.trim();
+                let b_s = b_raw.trim();
+                let p_start = if a_s.is_empty() {
+                    1
+                } else if a_s.eq_ignore_ascii_case("last") {
+                    total
+                } else {
+                    a_s.parse::<u32>().unwrap_or(1).max(1)
+                };
+                let p_end = if b_s.is_empty() || b_s.eq_ignore_ascii_case("last") {
+                    total
+                } else {
+                    b_s.parse::<u32>().unwrap_or(p_start).max(1)
+                };
+                let lo = p_start.min(total);
+                let hi = p_end.min(total);
+                if lo <= hi {
+                    for n in lo..=hi {
+                        if pages.len() >= 500 {
+                            break;
+                        }
+                        pages.push(n);
+                    }
+                } else {
+                    let mut n = lo;
+                    while n >= hi && pages.len() < 500 {
+                        pages.push(n);
+                        if n == 1 {
+                            break;
+                        }
+                        n -= 1;
+                    }
+                }
+            } else if p.eq_ignore_ascii_case("last") {
+                pages.push(total);
+            } else if let Ok(n) = p.parse::<u32>() {
+                pages.push(n.clamp(1, total));
+            }
+        }
+        if pages.is_empty() {
+            vec![1]
+        } else {
+            pages
+        }
+    }
+
+    pub(in crate::vm) fn handle_tikz_standalone_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "draw" | "filldraw" | "node" | "coordinate" | "clip" | "shade" | "shadedraw" => {
+                let mut stmt_toks = Vec::new();
+                let mut depth = 0i32;
+                while let Some(t) = self.next_raw_token() {
+                    match t.kind {
+                        TokenKind::Char {
+                            cat: CatCode::BeginGroup,
+                            ..
+                        } => depth += 1,
+                        TokenKind::Char {
+                            cat: CatCode::EndGroup,
+                            ..
+                        } => depth = (depth - 1).max(0),
+                        TokenKind::Char { ch: ';', .. } if depth == 0 => {
+                            stmt_toks.push(t);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    stmt_toks.push(t);
+                }
+                let body_str = format!("\\{name} {}", self.tokens_to_serialized_tex(&stmt_toks));
+                self.in_hmode_hint = true;
+                return Some(self.build_tikz_stomach_command(None, &body_str, span));
+            }
+            "CompileMatrices" | "UseAllTwocells" | "LaTeXdiagrams" => {}
+            "pgfdeclarelayer" | "pgfsetlayers" | "xyoption" => {
+                let _ = self.read_macro_arg();
+            }
+            "SelectTips" | "pgfplotscreateplotcyclelist" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "pgfdeclareimage" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "pgfplotstableread" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+                let mut skipped = Vec::new();
+                while let Some(t) = self.next_raw_token() {
+                    match t.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        } => skipped.push(t),
+                        TokenKind::ControlSeq(cid) => {
+                            let cname = self.interner.resolve(cid).to_string();
+                            self.define_simple_macro(&cname, 0, "", span);
+                            break;
+                        }
+                        _ => {
+                            skipped.push(t);
+                            self.push_tokens(skipped);
+                            break;
+                        }
+                    }
+                }
+            }
+            "pgfmathparse" => {
+                let _ = self.read_macro_arg();
+                self.define_simple_macro("pgfmathresult", 0, "0", span);
+            }
+            "pgfmathsetmacro" | "pgfmathtruncatemacro" => {
+                let target_opt = self.read_definable_cs_arg();
+                let expr_toks = self.read_macro_arg();
+                let exp = self.expand_token_vec(expr_toks);
+                let val_s = self.tokens_to_plain_text(&exp);
+                let out = val_s
+                    .trim()
+                    .parse::<f64>()
+                    .map(|v| {
+                        if name == "pgfmathtruncatemacro" {
+                            (v as i64).to_string()
+                        } else {
+                            v.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|_| String::from("0"));
+                if let Some(tid) = target_opt {
+                    let cname = self.interner.resolve(tid).to_string();
+                    self.define_simple_macro(&cname, 0, &out, span);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(in crate::vm) fn estimate_pdf_total_pages(&self, resolved_path: &str, initial: u32) -> u32 {
+        let Some(bytes) = self.vfs.read_file(resolved_path) else {
+            return initial;
+        };
+        fn scan_text_for_pages(text: &str) -> (u32, u32) {
+            let mut page_objs = 0u32;
+            let mut max_count = 0u32;
+            let mut pos = 0usize;
+            while let Some(rel) = text[pos..].find("/Type") {
+                let type_pos = pos + rel;
+                let after = type_pos + 5;
+                let rest = text[after..].trim_start();
+                if rest.starts_with("/Pages") {
+                    let d_start = text[..type_pos].rfind("<<").unwrap_or(type_pos.saturating_sub(256));
+                    let d_end = text[after..]
+                        .find(">>")
+                        .map_or((after + 256).min(text.len()), |i| after + i);
+                    let dict = &text[d_start..d_end];
+                    if let Some(c_idx) = dict.find("/Count") {
+                        let num_s = dict[c_idx + 6..].trim_start();
+                        let digits: String =
+                            num_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(n) = digits.parse::<u32>() {
+                            max_count = max_count.max(n);
+                        }
+                    }
+                } else if rest.starts_with("/Page") {
+                    let next_ch = rest.as_bytes().get(5).copied().unwrap_or(b' ');
+                    if !next_ch.is_ascii_alphabetic() {
+                        page_objs += 1;
+                    }
+                }
+                pos = after;
+            }
+            (page_objs, max_count)
+        }
+
+        let raw_text = String::from_utf8_lossy(&bytes);
+        let (mut total_page_objs, mut max_pages_count) = scan_text_for_pages(&raw_text);
+        // Check PDF `/Linearized` header `/N <pages>` if present in the first 1 KiB
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+        if head.contains("/Linearized") {
+            if let Some(n_idx) = head.find("/N") {
+                let after_n = &head[n_idx + 2..];
+                if after_n.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let digits: String = after_n
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(n) = digits.parse::<u32>() {
+                        max_pages_count = max_pages_count.max(n);
+                    }
+                }
+            }
+        }
+        if max_pages_count > 1 {
+            return max_pages_count;
+        }
+        if total_page_objs > 1 {
+            return total_page_objs;
+        }
+
+        // PDF 1.5+ compressed `/ObjStm` streams: inflate small streams via `zlib_decompress_limited`
+        let mut cursor = 0usize;
+        while cursor + 16 < bytes.len() {
+            let Some(s_rel) = bytes[cursor..]
+                .windows(6)
+                .position(|w| w == b"stream")
+            else {
+                break;
+            };
+            let s_pos = cursor + s_rel;
+            // Ensure `stream` is not the tail of `endstream`
+            if s_pos >= 3 && &bytes[s_pos - 3..s_pos] == b"end" {
+                cursor = s_pos + 6;
+                continue;
+            }
+            let hdr_start = s_pos.saturating_sub(256);
+            let hdr = String::from_utf8_lossy(&bytes[hdr_start..s_pos]);
+            let mut data_start = s_pos + 6;
+            if bytes.get(data_start) == Some(&b'\r') {
+                data_start += 1;
+            }
+            if bytes.get(data_start) == Some(&b'\n') {
+                data_start += 1;
+            }
+            let Some(e_rel) = bytes[data_start..]
+                .windows(9)
+                .position(|w| w == b"endstream")
+            else {
+                break;
+            };
+            let data_end = data_start + e_rel;
+            cursor = data_end + 9;
+            if hdr.contains("/ObjStm") && (data_end - data_start) <= (512 << 10) {
+                let mut slice = &bytes[data_start..data_end];
+                while slice.last().is_some_and(|&b| b == b'\n' || b == b'\r' || b == b' ') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                if let Ok(inflated) =
+                    ferritex_core::zlib::zlib_decompress_limited(slice, 4 << 20)
+                {
+                    let inf_txt = String::from_utf8_lossy(&inflated);
+                    let (po, mc) = scan_text_for_pages(&inf_txt);
+                    total_page_objs += po;
+                    max_pages_count = max_pages_count.max(mc);
+                }
+            }
+        }
+        if max_pages_count > 0 {
+            max_pages_count
+        } else {
+            total_page_objs.max(initial)
+        }
+    }
+
+    pub(in crate::vm) fn handle_wave4_astro_class_plot_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "plotone" => {
+                let f = self.read_braced_or_word_text();
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd("width=0.9\\linewidth", &f, span));
+            }
+            "plottwo" => {
+                let f1 = self.read_braced_or_word_text();
+                let f2 = self.read_braced_or_word_text();
+                let snip = format!(
+                    "\\includegraphics[width=0.47\\linewidth]{{{}}}\\hfill\\includegraphics[width=0.47\\linewidth]{{{}}}",
+                    f1.trim(),
+                    f2.trim()
+                );
+                self.push_tex_snippet(&snip, span);
+            }
+            "plotfiddle" => {
+                let f = self.read_braced_or_word_text();
+                let vsz = self.read_braced_or_word_text();
+                for _ in 0..5 {
+                    let _ = self.read_macro_arg();
+                }
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd(
+                    &format!("height={}", vsz.trim()),
+                    &f,
+                    span,
+                ));
+            }
+            "epsscale" => {
+                let _ = self.read_macro_arg();
+            }
+            "epsfbox" | "epsffile" => {
+                let _ = self.try_read_bracket_tokens();
+                let f = self.read_braced_or_word_text();
+                let xsz = self.eqtb.dimen(3876);
+                let ysz = self.eqtb.dimen(3877);
+                let mut opts = Vec::new();
+                if xsz.sp() > 0 {
+                    opts.push(format!("width={}sp", xsz.sp()));
+                    self.eqtb.set_dimen(3876, Scaled::ZERO, false);
+                }
+                if ysz.sp() > 0 {
+                    opts.push(format!("height={}sp", ysz.sp()));
+                    self.eqtb.set_dimen(3877, Scaled::ZERO, false);
+                }
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd(&opts.join(","), &f, span));
+            }
+            "apss" => self.push_tokens(Self::str_to_other_tokens("Astrophys. Space Sci.", span)),
+            "say" => {
+                let body = self.read_macro_arg();
+                let mut out = Self::str_to_other_tokens("\u{201C}", span);
+                out.extend(body);
+                out.extend(Self::str_to_other_tokens("\u{201D}", span));
+                self.push_tokens(out);
+            }
+            "tbl" => {
+                let cap = self.read_macro_arg();
+                let opt_tab = if self.peek_is_begin_group() {
+                    Some(self.read_macro_arg())
+                } else {
+                    None
+                };
+                let mut out = self.tokenize_tex_snippet("\\caption{", span);
+                out.extend(cap);
+                out.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                if let Some(tab) = opt_tab {
+                    out.extend(tab);
+                }
+                self.push_tokens(out);
+            }
+            "JournalTitle" => {
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "Title" | "AtlasTitle" => {
+                let _ = self.try_read_bracket_tokens();
+                self.title_text = self.read_braced_or_word_text();
+            }
+            "maketitleabstract" => {
+                return Some(StomachCommand::MakeTitle {
+                    title: self.title_text.clone(),
+                    author: self.author_text.clone(),
+                    date: self.date_text.clone(),
+                    span,
+                });
+            }
+            "authorcr" => {
+                self.push_tex_snippet("\\\\", span);
+            }
+            "coltauthor" | "editors" => {
+                let txt = self.read_braced_or_word_text();
+                if !txt.trim().is_empty() {
+                    self.author_text = txt;
+                }
+            }
+            "oneauthor" => {
+                let a = self.read_braced_or_word_text();
+                let b = self.read_braced_or_word_text();
+                self.author_text = format!("{}\n\u{1E}{}", a.trim(), b.trim());
+            }
+            "jmlrproceedings" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "IEEEyesnumber" | "IEEEnonumber" | "Online" => {}
+            "AtlasAbstract" => {
+                let body = self.read_macro_arg();
+                let mut out = self.tokenize_tex_snippet("\\begin{abstract}", span);
+                out.extend(body);
+                out.extend(self.tokenize_tex_snippet("\\end{abstract}", span));
+                self.push_tokens(out);
+            }
+            "software" | "facilities" | "facility" | "zap" | "offprints" | "history"
+            | "lineheight" | "extraAuth" | "IEEEaftertitletext" | "pretitle" | "posttitle"
+            | "preauthor" | "postauthor" | "predate" | "postdate" | "reftitle" | "keyword"
+            | "abbreviations" | "authorcontributions" | "conflictsofinterest"
+            | "PreprintIdNumber" | "AtlasRefCode" | "AtlasJournal" | "EventShortTitle"
+            | "EventLongTitle" | "EventDate" | "EventLocation" | "EventYear" | "EventLogo"
+            | "EventAcronym" | "supplement" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(in crate::vm) fn build_includegraphics_cmd(
+        &mut self,
+        opt_s: &str,
+        raw_file: &str,
+        span: SourceSpan,
+    ) -> StomachCommand {
+        let mut req_w: Option<Scaled> = None;
+        let mut req_h: Option<Scaled> = None;
+        let mut scale = 1.0f64;
+        let mut angle_deg = 0.0f64;
+        let mut page_num = 1u32;
+        let mut keep_aspect = false;
+
+        for item in opt_s.split(',') {
+            let trimmed = item.trim();
+            if trimmed == "keepaspectratio" {
+                keep_aspect = true;
+                continue;
+            }
+            if let Some((k_raw, v_raw)) = trimmed.split_once('=') {
+                let k = k_raw.trim();
+                let v = v_raw.trim();
+                match k {
+                    "width" => req_w = Some(self.parse_dimen_from_str(v)),
+                    "height" | "totalheight" => req_h = Some(self.parse_dimen_from_str(v)),
+                    "scale" => scale = v.parse::<f64>().unwrap_or(1.0),
+                    "angle" => angle_deg = v.parse::<f64>().unwrap_or(0.0),
+                    "page" => page_num = v.parse::<u32>().unwrap_or(1).max(1),
+                    "keepaspectratio" => keep_aspect = v != "false",
+                    _ => {}
+                }
+            }
+        }
+
+        let (resolved_path, nat_w, nat_h, _, is_eps) =
+            self.resolve_and_measure_graphic_ext(raw_file, span);
+        let rot_quarter = {
+            let m = angle_deg.rem_euclid(360.0);
+            (60.0..=120.0).contains(&m) || (240.0..=300.0).contains(&m)
+        };
+        let (eff_nat_w, eff_nat_h) = if is_eps && rot_quarter {
+            (nat_h, nat_w)
+        } else {
+            (nat_w, nat_h)
+        };
+        let (width, height) = Self::compute_scaled_dimensions(
+            eff_nat_w,
+            eff_nat_h,
+            req_w,
+            req_h,
+            scale,
+            keep_aspect,
+        );
+        let angle_milli_deg = (angle_deg * 1000.0).round() as i32;
+        let memo_key = det_hash128(&(
+            "includegraphics",
+            &resolved_path,
+            width.sp(),
+            height.sp(),
+            page_num,
+            angle_milli_deg,
+        ));
+
+        if is_eps {
+            return StomachCommand::TikzDiagram {
+                diagram: CompiledTikzDiagram {
+                    width,
+                    height,
+                    ops: Vec::new(),
+                    labels: Vec::new(),
+                },
+                evaluated_labels: Vec::new(),
+                memo_key,
+                span,
+            };
+        }
+
+        StomachCommand::IncludeImage {
+            asset_path: resolved_path,
+            width,
+            height,
+            page_num,
+            angle_milli_deg,
+            memo_key,
+            span,
+        }
+    }
+
+    pub(in crate::vm) fn resolve_and_measure_graphic(
+        &mut self,
+        raw_file: &str,
+        span: SourceSpan,
+    ) -> (String, Scaled, Scaled, u32) {
+        let (path, w, h, pages, is_eps) = self.resolve_and_measure_graphic_ext(raw_file, span);
+        let tagged = if is_eps {
+            format!("__eps__:{path}")
+        } else {
+            path
+        };
+        (tagged, w, h, pages)
+    }
+
+    pub(in crate::vm) fn resolve_and_measure_graphic_ext(
+        &mut self,
+        raw_file: &str,
+        span: SourceSpan,
+    ) -> (String, Scaled, Scaled, u32, bool) {
+        if let Some((path, w, h, pages)) = self.try_resolve_graphic(raw_file) {
+            return (path, w, h, pages, false);
+        }
+        if let Some((eps_path, w, h)) = self.try_resolve_eps_graphic(raw_file) {
+            self.report(
+                Severity::Warning,
+                span,
+                format!(
+                    "EPS graphic `{eps_path}' has no PDF/PNG conversion; using BoundingBox dimensions"
+                ),
+            );
+            return (eps_path, w, h, 1, true);
+        }
+        let clean = raw_file.trim().trim_matches('"');
+        self.report(
+            Severity::Error,
+            span,
+            format!("File `{clean}' not found (or not a supported PDF, PNG or JPEG image)"),
+        );
+        (
+            clean.to_string(),
+            Scaled::from_pt_int(160),
+            Scaled::from_pt_int(100),
+            1,
+            false,
+        )
+    }
+
+    pub(in crate::vm) fn graphic_search_prefixes(&self) -> Vec<String> {
+        let mut prefixes = Vec::with_capacity(self.graphics_paths.len() + 4);
+        prefixes.push(String::new());
+        for gp in &self.graphics_paths {
+            if !prefixes.contains(gp) {
+                prefixes.push(gp.clone());
+            }
+            let stripped = gp.trim_start_matches("./").to_string();
+            if !stripped.is_empty() && !prefixes.contains(&stripped) {
+                prefixes.push(stripped);
+            }
+        }
+        for frame in self.input_stack.iter().rev() {
+            if let InputFrame::Source { file_id, .. } = frame {
+                if let Some(fname) = self.input_files.get(file_id.0 as usize) {
+                    if let Some((dir, _)) = fname.rsplit_once('/') {
+                        let d = dir.trim_start_matches("./");
+                        if !d.is_empty() && d != "." {
+                            let pref = format!("{d}/");
+                            if !prefixes.contains(&pref) {
+                                prefixes.push(pref);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prefixes
+    }
+
+    pub(in crate::vm) fn graphic_case_stems(path: &str) -> Vec<String> {
+        let mut out = vec![path.to_string()];
+        if let Some(stripped) = path.strip_prefix("./") {
+            if !stripped.is_empty() && !out.contains(&stripped.to_string()) {
+                out.push(stripped.to_string());
+            }
+        }
+        let (dir_prefix, base) = match path.trim_start_matches("./").rsplit_once('/') {
+            Some((d, b)) => (format!("{d}/"), b),
+            None => (String::new(), path.trim_start_matches("./")),
+        };
+        if !base.is_empty() {
+            let mut chars = base.chars();
+            if let Some(first) = chars.next() {
+                let rest = chars.as_str();
+                for alt_first in [first.to_ascii_uppercase(), first.to_ascii_lowercase()] {
+                    let cand = format!("{dir_prefix}{alt_first}{rest}");
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+            }
+            let up = format!("{dir_prefix}{}", base.to_ascii_uppercase());
+            if !out.contains(&up) {
+                out.push(up);
+            }
+            let lo = format!("{dir_prefix}{}", base.to_ascii_lowercase());
+            if !out.contains(&lo) {
+                out.push(lo);
+            }
+        }
+        out
+    }
+
+    pub(in crate::vm) fn try_resolve_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled, u32)> {
+        let unquoted = raw_file.trim().replace('"', "");
+        let clean = unquoted.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let base_part = clean.rsplit('/').next().unwrap_or(clean);
+        let has_ext = base_part.contains('.');
+        let lower_base = base_part.to_ascii_lowercase();
+        let is_ps_ext = lower_base.ends_with(".eps")
+            || lower_base.ends_with(".ps")
+            || lower_base.ends_with(".epsi")
+            || lower_base.ends_with(".epsf");
+
+        let prefixes = self.graphic_search_prefixes();
+        let stems = Self::graphic_case_stems(clean);
+
+        for pref in &prefixes {
+            if !has_ext {
+                for s in &stems {
+                    for ext in [
+                        ".pdf", ".PDF", ".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG", "",
+                    ] {
+                        let cand = format!("{pref}{s}{ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    cand,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if !is_ps_ext {
+                for s in &stems {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem_part = &s[..dot];
+                    let ext_part = &s[dot..];
+                    for alt_ext in [
+                        ext_part.to_string(),
+                        ext_part.to_ascii_lowercase(),
+                        ext_part.to_ascii_uppercase(),
+                    ] {
+                        let cand = format!("{pref}{stem_part}{alt_ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    cand,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // `epstopdf` fallback: when `foo.eps` or `foo.ps` is requested, check pre-converted PDFs/PNGs/JPGs first.
+                for s in &stems {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem = &s[..dot];
+                    for alt in [
+                        format!("{pref}{stem}-eps-converted-to.pdf"),
+                        format!("{pref}{stem}-eps-converted-to.PDF"),
+                        format!("{pref}{stem}.pdf"),
+                        format!("{pref}{stem}.PDF"),
+                        format!("{pref}{stem}.png"),
+                        format!("{pref}{stem}.PNG"),
+                        format!("{pref}{stem}.jpg"),
+                        format!("{pref}{stem}.JPG"),
+                    ] {
+                        if let Some(bytes) = self.vfs.read_file(&alt) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    alt,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::vm) fn try_resolve_eps_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled)> {
+        let unquoted = raw_file.trim().replace('"', "");
+        let clean = unquoted.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let base_part = clean.rsplit('/').next().unwrap_or(clean);
+        let has_ext = base_part.contains('.');
+        let lower_base = base_part.to_ascii_lowercase();
+        let is_ps_ext = lower_base.ends_with(".eps")
+            || lower_base.ends_with(".ps")
+            || lower_base.ends_with(".epsi")
+            || lower_base.ends_with(".epsf");
+        if has_ext && !is_ps_ext {
+            return None;
+        }
+
+        let prefixes = self.graphic_search_prefixes();
+        let stems = Self::graphic_case_stems(clean);
+        for pref in &prefixes {
+            for s in &stems {
+                if has_ext {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem_part = &s[..dot];
+                    let ext_part = &s[dot..];
+                    for alt_ext in [
+                        ext_part.to_string(),
+                        ext_part.to_ascii_lowercase(),
+                        ext_part.to_ascii_uppercase(),
+                    ] {
+                        let cand = format!("{pref}{stem_part}{alt_ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            let (w, h) = Self::parse_eps_bounding_box(&bytes);
+                            return Some((cand, w, h));
+                        }
+                    }
+                } else {
+                    for ext in [".eps", ".EPS", ".ps", ".PS", ".epsi", ".epsf"] {
+                        let cand = format!("{pref}{s}{ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            let (w, h) = Self::parse_eps_bounding_box(&bytes);
+                            return Some((cand, w, h));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::vm) fn parse_eps_bounding_box(bytes: &[u8]) -> (Scaled, Scaled) {
+        fn scan_chunk(chunk: &[u8]) -> Option<(f64, f64)> {
+            let text = String::from_utf8_lossy(chunk);
+            let mut fallback_bb: Option<(f64, f64)> = None;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                let (is_hires, rest) = if let Some(r) = trimmed.strip_prefix("%%HiResBoundingBox:") {
+                    (true, r.trim())
+                } else if let Some(r) = trimmed.strip_prefix("%%BoundingBox:") {
+                    (false, r.trim())
+                } else {
+                    continue;
+                };
+                if rest.starts_with("(atend)") {
+                    continue;
+                }
+                let mut nums = rest
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<f64>().ok());
+                if let (Some(llx), Some(lly), Some(urx), Some(ury)) =
+                    (nums.next(), nums.next(), nums.next(), nums.next())
+                {
+                    let w_bp = (urx - llx).abs();
+                    let h_bp = (ury - lly).abs();
+                    if w_bp > 0.1 && h_bp > 0.1 && w_bp.is_finite() && h_bp.is_finite() {
+                        if is_hires {
+                            return Some((w_bp, h_bp));
+                        }
+                        if fallback_bb.is_none() {
+                            fallback_bb = Some((w_bp, h_bp));
+                        }
+                    }
+                }
+            }
+            fallback_bb
+        }
+
+        let head_len = bytes.len().min(32768);
+        let found = scan_chunk(&bytes[..head_len]).or_else(|| {
+            if bytes.len() > 8192 {
+                scan_chunk(&bytes[bytes.len() - 8192..])
+            } else {
+                None
+            }
+        });
+        if let Some((w_bp, h_bp)) = found {
+            // 1 PostScript big point (bp) = 72.27 / 72.0 TeX pt.
+            let w_pt = (w_bp * 72.27 / 72.0).clamp(1.0, 2000.0);
+            let h_pt = (h_bp * 72.27 / 72.0).clamp(1.0, 2000.0);
+            (Scaled::from_pt_f64(w_pt), Scaled::from_pt_f64(h_pt))
+        } else {
+            (Scaled::from_pt_int(180), Scaled::from_pt_int(120))
+        }
+    }
+
+    pub(in crate::vm) fn compute_scaled_dimensions(
+        nat_w: Scaled,
+        nat_h: Scaled,
+        req_w: Option<Scaled>,
+        req_h: Option<Scaled>,
+        scale: f64,
+        keep_aspect: bool,
+    ) -> (Scaled, Scaled) {
+        let nw = nat_w.to_pt_f64().max(1.0);
+        let nh = nat_h.to_pt_f64().max(1.0);
+        let (mut w_pt, mut h_pt) = match (req_w, req_h) {
+            (Some(w), Some(h)) => {
+                let rw = w.to_pt_f64().max(1.0);
+                let rh = h.to_pt_f64().max(1.0);
+                if keep_aspect {
+                    let s = (rw / nw).min(rh / nh);
+                    (nw * s, nh * s)
+                } else {
+                    (rw, rh)
+                }
+            }
+            (Some(w), None) => {
+                let rw = w.to_pt_f64().max(1.0);
+                (rw, nh * (rw / nw))
+            }
+            (None, Some(h)) => {
+                let rh = h.to_pt_f64().max(1.0);
+                (nw * (rh / nh), rh)
+            }
+            (None, None) => (nw, nh),
+        };
+        if (scale - 1.0).abs() > 1e-6 {
+            w_pt *= scale;
+            h_pt *= scale;
+        }
+        (
+            Scaled::from_pt_f64(w_pt.max(2.0)),
+            Scaled::from_pt_f64(h_pt.max(2.0)),
+        )
+    }
+
+    pub(in crate::vm) fn read_raw_tikz_env_body(&mut self) -> String {
+        let mut body_toks = Vec::new();
+        let mut depth = 1i32;
+        while let Some(tok) = self.next_raw_token() {
+            if let TokenKind::ControlSeq(id) = tok.kind {
+                let name = self.interner.resolve(id).to_string();
+                if name == "begin" {
+                    let sub = self.read_braced_or_word_text();
+                    if sub.trim() == "tikzpicture" {
+                        depth += 1;
+                    }
+                    continue;
+                } else if name == "end" {
+                    let sub = self.read_braced_or_word_text();
+                    if sub.trim() == "tikzpicture" {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            body_toks.push(tok);
+        }
+        self.tokens_to_serialized_tex(&body_toks)
+    }
+
+    pub(in crate::vm) fn build_tikz_stomach_command(
+        &mut self,
+        pic_opts: Option<&str>,
+        body_str: &str,
+        span: SourceSpan,
+    ) -> StomachCommand {
+        let base_color = self.eqtb.color_rgba();
+        let diagram = compile_tikzpicture(pic_opts, body_str, &self.color_palette, base_color);
+        let mut evaluated_labels = Vec::with_capacity(diagram.labels.len());
+
+        for lb in &diagram.labels {
+            let cell = self.eval_tex_snippet_to_cell(&lb.raw_tex);
+            evaluated_labels.push((lb.clone(), cell));
+        }
+
+        let memo_key = det_hash128(&(
+            "tikzpicture",
+            pic_opts.unwrap_or(""),
+            body_str,
+            base_color,
+            self.eqtb.font().size_sp.sp(),
+        ));
+
+        StomachCommand::TikzDiagram {
+            diagram,
+            evaluated_labels,
+            memo_key,
+            span,
+        }
+    }
+}

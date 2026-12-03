@@ -1,0 +1,531 @@
+//! `\hbox`/`\vbox` packing (tex.web §644–§679) and blitting lines into pages.
+
+use super::*;
+
+impl GlueSet {
+    /// Set the glue so the natural size `natural` becomes `target` (§658-§667, §676-§678).
+    pub(in crate::engine) fn new(natural: Scaled, target: Scaled, stretch: &[Scaled; 4], shrink: &[Scaled; 4]) -> Self {
+        let x = target.sp() as i64 - natural.sp() as i64;
+        let pick = |totals: &[Scaled; 4]| -> GlueOrder {
+            if totals[3].sp() != 0 {
+                GlueOrder::Filll
+            } else if totals[2].sp() != 0 {
+                GlueOrder::Fill
+            } else if totals[1].sp() != 0 {
+                GlueOrder::Fil
+            } else {
+                GlueOrder::Normal
+            }
+        };
+        if x > 0 {
+            let order = pick(stretch);
+            let total = stretch[order as usize].sp();
+            let ratio = if total != 0 { x as f64 / total as f64 } else { 0.0 };
+            Self { stretching: true, order, ratio }
+        } else if x < 0 {
+            let order = pick(shrink);
+            let total = shrink[order as usize].sp();
+            let mut ratio = if total != 0 { -x as f64 / total as f64 } else { 0.0 };
+            // §664: finite shrinkability is never exceeded (the box is overfull instead).
+            if order == GlueOrder::Normal && ratio > 1.0 {
+                ratio = 1.0;
+            }
+            Self { stretching: false, order, ratio }
+        } else {
+            Self { stretching: true, order: GlueOrder::Normal, ratio: 0.0 }
+        }
+    }
+
+    /// Width of one glue item in the set list (§625 `hlist_out` rounding).
+    pub(in crate::engine) fn glue_width(&self, spec: &GlueSpec) -> Scaled {
+        let extra = if self.stretching && spec.stretch_order == self.order {
+            (spec.stretch.sp() as f64 * self.ratio).round()
+        } else if !self.stretching && spec.shrink_order == self.order {
+            -(spec.shrink.sp() as f64 * self.ratio).round()
+        } else {
+            0.0
+        };
+        spec.width + Scaled::from_sp(extra as i32)
+    }
+}
+
+/// tex.web §649 `hpack`: natural size of an hlist, glue set to the spec, and the list placed
+/// into positioned elements (baseline at `y = 0`).
+pub(in crate::engine) fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpan) -> BuiltBox {
+    let (mut w, mut h, mut d) = (Scaled::ZERO, Scaled::ZERO, Scaled::ZERO);
+    let mut stretch = [Scaled::ZERO; 4];
+    let mut shrink = [Scaled::ZERO; 4];
+    let mut text = String::new();
+    for item in &items {
+        match item {
+            HItem::Glyph {
+                ch,
+                width,
+                height,
+                depth,
+                lig,
+                ..
+            } => {
+                w += *width;
+                h = h.max(*height);
+                d = d.max(*depth);
+                match lig {
+                    // The text of a box keeps a ligature's letters.
+                    Some(l) if l.chars.iter().all(|c| c.is_ascii_alphabetic()) => {
+                        text.extend(l.chars.iter().map(|&c| c as char));
+                    }
+                    _ => text.push(*ch),
+                }
+            }
+            HItem::Box(b) => {
+                w += b.width;
+                h = h.max(b.height);
+                d = d.max(b.depth);
+            }
+            HItem::Kern { width, .. } => w += *width,
+            HItem::Glue { spec, .. } => {
+                w += spec.width;
+                stretch[spec.stretch_order as usize] += spec.stretch;
+                shrink[spec.shrink_order as usize] += spec.shrink;
+                text.push(' ');
+            }
+            // A discretionary in a box shows its no-break text, the items after it.
+            HItem::Penalty { .. }
+            | HItem::VAdjust { .. }
+            | HItem::InsertFootnotes(_)
+            | HItem::Disc { .. } => {}
+        }
+    }
+    let target = match spec {
+        BoxSpec::Natural => w,
+        BoxSpec::To(t) => t,
+        BoxSpec::Spread(s) => w + s,
+    };
+    let set = GlueSet::new(w, target, &stretch, &shrink);
+
+    let mut elements: Vec<LayoutElement> = Vec::new();
+    let mut run: Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)> = None;
+    let flush = |run: &mut Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)>,
+                 elements: &mut Vec<LayoutElement>| {
+        if let Some((x, text, font, width, color_rgba, span)) = run.take() {
+            elements.push(LayoutElement::GlyphRun {
+                x,
+                baseline_y: Scaled::ZERO,
+                text,
+                font,
+                width,
+                color_rgba,
+                span,
+            });
+        }
+    };
+    let mut x = Scaled::ZERO;
+    for item in items {
+        match item {
+            HItem::Glyph {
+                ch,
+                font,
+                width,
+                color_rgba,
+                span: gspan,
+                ..
+            } => {
+                if let Some((_, rtext, rfont, rwidth, rcolor, _)) = run.as_mut() {
+                    if *rfont == font && *rcolor == color_rgba {
+                        rtext.push(ch);
+                        *rwidth += width;
+                        x += width;
+                        continue;
+                    }
+                }
+                flush(&mut run, &mut elements);
+                run = Some((x, ch.to_string(), font, width, color_rgba, gspan));
+                x += width;
+            }
+            HItem::Box(b) => {
+                flush(&mut run, &mut elements);
+                blit_box(&mut elements, &b, x, Scaled::ZERO);
+                x += b.width;
+            }
+            HItem::Kern { width, .. } => {
+                flush(&mut run, &mut elements);
+                x += width;
+            }
+            HItem::Glue { spec, .. } => {
+                flush(&mut run, &mut elements);
+                x += set.glue_width(&spec);
+            }
+            HItem::Penalty { .. }
+            | HItem::VAdjust { .. }
+            | HItem::InsertFootnotes(_)
+            | HItem::Disc { .. } => {}
+        }
+    }
+    flush(&mut run, &mut elements);
+    BuiltBox {
+        layout: LayoutBox {
+            width: target,
+            height: h,
+            depth: d,
+            elements,
+            span,
+        },
+        is_vbox: false,
+        text,
+    }
+}
+
+/// tex.web §668 `vpack` (and §1087 for `\vtop`): size of a vlist, glue set to the spec, and the
+/// list placed into positioned elements (baseline at `y = 0`).
+pub(in crate::engine) fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool, span: SourceSpan) -> BuiltBox {
+    // A finished vertical list keeps no trailing penalties (they only matter to page breaking).
+    while matches!(vitems.last(), Some(VItem::Penalty(_))) {
+        vitems.pop();
+    }
+    let (mut w, mut x, mut d) = (Scaled::ZERO, Scaled::ZERO, Scaled::ZERO);
+    let mut first_height: Option<Scaled> = None;
+    let mut text = String::new();
+    for item in &vitems {
+        match item {
+            VItem::Line(l) => {
+                // §669: `x := x + d + height(p); d := depth(p)`.
+                x += d + l.height;
+                d = l.depth;
+                w = w.max(l.width + l.left_offset);
+                first_height.get_or_insert(l.height);
+                for el in &l.elements {
+                    if let LayoutElement::GlyphRun { text: t, .. } = el {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(t);
+                    }
+                }
+            }
+            VItem::Rule {
+                width,
+                height,
+                left_offset,
+                ..
+            } => {
+                x += d + *height;
+                d = Scaled::ZERO;
+                w = w.max(*width + *left_offset);
+                first_height.get_or_insert(*height);
+            }
+            VItem::Glue { spec, .. } => {
+                x += d + spec.width;
+                d = Scaled::ZERO;
+                first_height.get_or_insert(Scaled::ZERO);
+            }
+            VItem::Penalty(_) => {}
+        }
+    }
+    let natural = x;
+    let height = match spec {
+        BoxSpec::Natural => natural,
+        BoxSpec::To(t) => t,
+        BoxSpec::Spread(s) => natural + s,
+    };
+    let mut elements = Vec::new();
+    // Lay the list out from its top edge, with the glue set to the box height (§676: finite
+    // glue stretches too, hence `flush_bottom`).
+    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -height, height + d, true);
+    let (height, depth) = if vtop {
+        // §1087: a `\vtop` has the height of its first item (if a box or rule) and the rest
+        // as depth.
+        let h = first_height.unwrap_or(Scaled::ZERO);
+        let shift = height - h;
+        for el in &mut elements {
+            shift_element_y(el, shift);
+        }
+        (h, height + d - h)
+    } else {
+        (height, d)
+    };
+    BuiltBox {
+        layout: LayoutBox {
+            width: w,
+            height,
+            depth,
+            elements,
+            span,
+        },
+        is_vbox: true,
+        text,
+    }
+}
+
+/// Move a positioned element down by `dy`.
+pub(in crate::engine) fn shift_element_y(el: &mut LayoutElement, dy: Scaled) {
+    match el {
+        LayoutElement::GlyphRun { baseline_y, .. } => *baseline_y += dy,
+        LayoutElement::Rule { top_y, .. }
+        | LayoutElement::Image { top_y, .. }
+        | LayoutElement::VectorGraphic { top_y, .. }
+        | LayoutElement::LinkAnnotation { top_y, .. }
+        | LayoutElement::Destination { top_y, .. } => *top_y += dy,
+    }
+}
+
+pub(in crate::engine) fn pack_vitems_into_hbox(vitems: Vec<VItem>, width: Scaled, span: SourceSpan) -> LayoutBox {
+    let total_h = vlist_natural_height(&vitems);
+    let mut elements = Vec::new();
+    // Place top of subfigure at `-total_h` so its bottom rests cleanly on the outer line baseline `0`!
+    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -total_h, total_h, false);
+    LayoutBox {
+        width,
+        height: total_h,
+        depth: Scaled::ZERO,
+        elements,
+        span,
+    }
+}
+
+pub(in crate::engine) fn push_breakable_link_hitems(
+    out_hlist: &mut Vec<HItem>,
+    items: Vec<HItem>,
+    target: LinkTarget,
+    border_rgba: Option<u32>,
+    span: SourceSpan,
+) {
+    let is_url = matches!(target, LinkTarget::ExternalUrl(_));
+    let mut cur_chunk: Vec<HItem> = Vec::new();
+
+    for item in items {
+        match item {
+            g @ HItem::Glue { .. } => {
+                if !cur_chunk.is_empty() {
+                    out_hlist.push(HItem::Box(pack_hitems_into_link_box(
+                        core::mem::take(&mut cur_chunk),
+                        target.clone(),
+                        border_rgba,
+                        span,
+                    )));
+                }
+                out_hlist.push(g);
+            }
+            HItem::Glyph { ch, .. } if is_url && (ch == '/' || ch == '-') => {
+                cur_chunk.push(item);
+                out_hlist.push(HItem::Box(pack_hitems_into_link_box(
+                    core::mem::take(&mut cur_chunk),
+                    target.clone(),
+                    border_rgba,
+                    span,
+                )));
+                out_hlist.push(HItem::Penalty { penalty: 40 });
+            }
+            other => cur_chunk.push(other),
+        }
+    }
+    if !cur_chunk.is_empty() {
+        out_hlist.push(HItem::Box(pack_hitems_into_link_box(
+            cur_chunk,
+            target,
+            border_rgba,
+            span,
+        )));
+    }
+}
+
+pub(in crate::engine) fn pack_hitems_into_link_box(
+    items: Vec<HItem>,
+    target: LinkTarget,
+    border_rgba: Option<u32>,
+    span: SourceSpan,
+) -> LayoutBox {
+    let mut b = pack_hitems_natural(items, span);
+    b.height = b.height.max(Scaled::from_pt_f64(7.0));
+    b.depth = b.depth.max(Scaled::from_pt_f64(2.0));
+    if b.width.sp() > 0 {
+        b.elements.push(LayoutElement::LinkAnnotation {
+            x: Scaled::ZERO,
+            top_y: -b.height,
+            width: b.width,
+            height: b.height + b.depth,
+            target,
+            border_rgba,
+            span,
+        });
+    }
+    b
+}
+
+/// An `\hbox` of `items` at natural width (glue at its natural size).
+pub(in crate::engine) fn pack_hitems_natural(items: Vec<HItem>, span: SourceSpan) -> LayoutBox {
+    let mut elements: Vec<LayoutElement> = Vec::new();
+    let mut cur_x = Scaled::ZERO;
+    let mut max_h = Scaled::ZERO;
+    let mut max_d = Scaled::ZERO;
+    let mut run_opt: Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)> = None;
+
+    let flush_run =
+        |run_opt: &mut Option<(Scaled, String, FontKey, Scaled, u32, SourceSpan)>,
+         elements: &mut Vec<LayoutElement>| {
+            if let Some((rx, rtxt, rfk, rw, rc, rspan)) = run_opt.take() {
+                elements.push(LayoutElement::GlyphRun {
+                    x: rx,
+                    baseline_y: Scaled::ZERO,
+                    text: rtxt,
+                    font: rfk,
+                    width: rw,
+                    color_rgba: rc,
+                    span: rspan,
+                });
+            }
+        };
+
+    for item in items {
+        match item {
+            HItem::Glyph {
+                ch,
+                font,
+                width,
+                height,
+                depth,
+                color_rgba,
+                span: gspan,
+                ..
+            } => {
+                max_h = max_h.max(height);
+                max_d = max_d.max(depth);
+                if let Some((_, ref mut rtxt, rfk, ref mut rw, rc, _)) = run_opt {
+                    if rfk == font && rc == color_rgba {
+                        rtxt.push(ch);
+                        *rw += width;
+                        cur_x += width;
+                        continue;
+                    }
+                }
+                flush_run(&mut run_opt, &mut elements);
+                run_opt = Some((cur_x, ch.to_string(), font, width, color_rgba, gspan));
+                cur_x += width;
+            }
+            HItem::Glue { spec, .. } => {
+                flush_run(&mut run_opt, &mut elements);
+                cur_x += spec.width;
+            }
+            HItem::Kern { width, .. } => {
+                flush_run(&mut run_opt, &mut elements);
+                cur_x += width;
+            }
+            HItem::Box(b) => {
+                flush_run(&mut run_opt, &mut elements);
+                max_h = max_h.max(b.height);
+                max_d = max_d.max(b.depth);
+                blit_box(&mut elements, &b, cur_x, Scaled::ZERO);
+                cur_x += b.width;
+            }
+            _ => {}
+        }
+    }
+    flush_run(&mut run_opt, &mut elements);
+
+    LayoutBox {
+        width: cur_x,
+        height: max_h,
+        depth: max_d,
+        elements,
+        span,
+    }
+}
+
+pub(in crate::engine) fn blit_line_elements(
+    target: &mut Vec<LayoutElement>,
+    elems: Vec<LayoutElement>,
+    base_x: Scaled,
+    baseline_y: Scaled,
+) {
+    for el in elems {
+        match el {
+            LayoutElement::GlyphRun {
+                x,
+                baseline_y: rel_by,
+                text,
+                font,
+                width,
+                color_rgba,
+                span,
+            } => target.push(LayoutElement::GlyphRun {
+                x: base_x + x,
+                baseline_y: baseline_y + rel_by,
+                text,
+                font,
+                width,
+                color_rgba,
+                span,
+            }),
+            LayoutElement::Rule {
+                x,
+                top_y,
+                width,
+                height,
+                color_rgba,
+                span,
+            } => target.push(LayoutElement::Rule {
+                x: base_x + x,
+                top_y: baseline_y + top_y,
+                width,
+                height,
+                color_rgba,
+                span,
+            }),
+            LayoutElement::Image {
+                x,
+                top_y,
+                width,
+                height,
+                asset_path,
+                page_num,
+                angle_milli_deg,
+                span,
+            } => target.push(LayoutElement::Image {
+                x: base_x + x,
+                top_y: baseline_y + top_y,
+                width,
+                height,
+                asset_path,
+                page_num,
+                angle_milli_deg,
+                span,
+            }),
+            LayoutElement::VectorGraphic {
+                x,
+                top_y,
+                width,
+                height,
+                ops,
+                span,
+            } => target.push(LayoutElement::VectorGraphic {
+                x: base_x + x,
+                top_y: baseline_y + top_y,
+                width,
+                height,
+                ops,
+                span,
+            }),
+            LayoutElement::LinkAnnotation {
+                x,
+                top_y,
+                width,
+                height,
+                target: link_target,
+                border_rgba,
+                span,
+            } => target.push(LayoutElement::LinkAnnotation {
+                x: base_x + x,
+                top_y: baseline_y + top_y,
+                width,
+                height,
+                target: link_target,
+                border_rgba,
+                span,
+            }),
+            LayoutElement::Destination { name, x, top_y } => target.push(LayoutElement::Destination {
+                name,
+                x: base_x + x,
+                top_y: baseline_y + top_y,
+            }),
+        }
+    }
+}
