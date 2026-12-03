@@ -600,12 +600,15 @@ fn encode_samples(pixels: &[u8], width: u32, height: u32, colors: u8, bpc: u8) -
     }
 }
 
-/// Stream-decode a large non-interlaced alpha PNG (`color_type` 4 or 6) row by row in L1 cache:
-/// unfilter each row, split color and alpha, and Sub-filter both directly into their output
-/// buffers without allocating intermediate whole-image `pixels`, `color` or `alpha` buffers.
-fn decode_large_alpha_png_streaming(p: &ParsedPng) -> Result<(PdfImageData, PdfImageData), String> {
+/// Split a non-interlaced alpha PNG (`color_type` 4 or 6) directly from its raw PNG-filtered
+/// rows into separate `/Predictor 15` color and `/SMask` streams:
+/// every PNG predictor (`0..=4`) predicts each byte exclusively from the same channel at `-bpp`
+/// (left), `prev` (above), and `prev - bpp` (upper-left), never mixing channels. Preserving each
+/// row's filter tag while compacting color in-place inside `raw` avoids unfiltering, re-filtering,
+/// and allocating a second full-image color buffer.
+fn decode_alpha_png_direct(p: &ParsedPng) -> Result<(PdfImageData, PdfImageData), String> {
     let passes = [(0u64, 0u64, 1u64, 1u64, p.width as u64, p.height as u64)];
-    let raw = png_inflate_idat(p, &passes)?;
+    let mut raw = png_inflate_idat(p, &passes)?;
     let (w, h, bd, ct) = (p.width as usize, p.height as usize, p.bit_depth, p.color_type);
     let colors = if ct == 6 { 3usize } else { 1 };
     let sample = bd as usize / 8;
@@ -615,51 +618,77 @@ fn decode_large_alpha_png_streaming(p: &ParsedPng) -> Result<(PdfImageData, PdfI
     let color_rb = w * color_bpp;
     let alpha_rb = w * sample;
 
-    let mut filtered_color = Vec::with_capacity(h * (1 + color_rb));
-    let mut filtered_alpha = Vec::with_capacity(h * (1 + alpha_rb));
-    let mut prev = vec![0u8; rb];
-    let mut cur = vec![0u8; rb];
-    let mut src = 0usize;
+    let mut filtered_alpha = vec![0u8; h * (1 + alpha_rb)];
+    let mut src_row = 0usize;
+    let mut color_dst = 0usize;
+    let mut alpha_dst = 0usize;
 
-    for _ in 0..h {
-        let filter = raw[src];
-        let raw_row = &raw[src + 1..src + 1 + rb];
-        src += 1 + rb;
-        unfilter_row_into(filter, raw_row, &mut cur, &prev, bpp)?;
-
-        filtered_color.push(1u8);
-        filtered_alpha.push(1u8);
-        if ct == 6 && sample == 1 {
-            let (mut pr, mut pg, mut pb, mut pa) = (0u8, 0u8, 0u8, 0u8);
-            for px in cur.chunks_exact(4) {
-                let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-                filtered_color.extend_from_slice(&[
-                    r.wrapping_sub(pr),
-                    g.wrapping_sub(pg),
-                    b.wrapping_sub(pb),
+    if ct == 6 && sample == 1 {
+        for _ in 0..h {
+            let filter = raw[src_row];
+            if filter > 4 {
+                return Err(format!("invalid PNG filter type {filter}"));
+            }
+            raw[color_dst] = filter;
+            filtered_alpha[alpha_dst] = filter;
+            let mut s = src_row + 1;
+            let mut cd = color_dst + 1;
+            let ad_slice = &mut filtered_alpha[alpha_dst + 1..alpha_dst + 1 + w];
+            let mut x = 0usize;
+            while x + 4 <= w {
+                let p0 = [raw[s], raw[s + 1], raw[s + 2], raw[s + 3]];
+                let p1 = [raw[s + 4], raw[s + 5], raw[s + 6], raw[s + 7]];
+                let p2 = [raw[s + 8], raw[s + 9], raw[s + 10], raw[s + 11]];
+                let p3 = [raw[s + 12], raw[s + 13], raw[s + 14], raw[s + 15]];
+                raw[cd..cd + 12].copy_from_slice(&[
+                    p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1],
+                    p3[2],
                 ]);
-                filtered_alpha.push(a.wrapping_sub(pa));
-                (pr, pg, pb, pa) = (r, g, b, a);
+                ad_slice[x..x + 4].copy_from_slice(&[p0[3], p1[3], p2[3], p3[3]]);
+                s += 16;
+                cd += 12;
+                x += 4;
             }
-        } else {
-            let mut prev_c = [0u8; 6];
-            let mut prev_a = [0u8; 2];
-            for px in cur.chunks_exact(bpp) {
-                let c_part = &px[..color_bpp];
-                let a_part = &px[color_bpp..];
-                for k in 0..color_bpp {
-                    filtered_color.push(c_part[k].wrapping_sub(prev_c[k]));
-                    prev_c[k] = c_part[k];
-                }
-                for k in 0..sample {
-                    filtered_alpha.push(a_part[k].wrapping_sub(prev_a[k]));
-                    prev_a[k] = a_part[k];
-                }
+            while x < w {
+                let r = raw[s];
+                let g = raw[s + 1];
+                let b = raw[s + 2];
+                ad_slice[x] = raw[s + 3];
+                raw[cd] = r;
+                raw[cd + 1] = g;
+                raw[cd + 2] = b;
+                s += 4;
+                cd += 3;
+                x += 1;
             }
+            src_row += 1 + rb;
+            color_dst += 1 + color_rb;
+            alpha_dst += 1 + alpha_rb;
         }
-        core::mem::swap(&mut prev, &mut cur);
+    } else {
+        for _ in 0..h {
+            let filter = raw[src_row];
+            if filter > 4 {
+                return Err(format!("invalid PNG filter type {filter}"));
+            }
+            raw[color_dst] = filter;
+            filtered_alpha[alpha_dst] = filter;
+            let mut s = src_row + 1;
+            let mut cd = color_dst + 1;
+            let mut ad = alpha_dst + 1;
+            for _ in 0..w {
+                raw.copy_within(s..s + color_bpp, cd);
+                filtered_alpha[ad..ad + sample].copy_from_slice(&raw[s + color_bpp..s + bpp]);
+                s += bpp;
+                cd += color_bpp;
+                ad += sample;
+            }
+            src_row += 1 + rb;
+            color_dst += 1 + color_rb;
+            alpha_dst += 1 + alpha_rb;
+        }
     }
-    drop(raw);
+    raw.truncate(color_dst);
 
     let smask = PdfImageData {
         bits_per_component: bd,
@@ -671,7 +700,7 @@ fn decode_large_alpha_png_streaming(p: &ParsedPng) -> Result<(PdfImageData, PdfI
     let color = PdfImageData {
         bits_per_component: bd,
         colors: colors as u8,
-        zlib: crate::zlib::zlib_compress(&filtered_color),
+        zlib: crate::zlib::zlib_compress(&raw),
         png_predictor: true,
     };
     Ok((color, smask))
@@ -719,12 +748,9 @@ pub fn decode_png_for_pdf(bytes: &[u8]) -> Result<DecodedPngData, String> {
         });
     }
 
-    // Fast path 2: large non-interlaced RGBA / Gray+Alpha PNG streamed row-by-row in L1 cache.
-    if !png.interlaced
-        && matches!(ct, 4 | 6)
-        && (w as u64) * (h as u64) * png.channels() * (bd as u64 / 8) > 256_000
-    {
-        let (color, smask) = decode_large_alpha_png_streaming(&png)?;
+    // Fast path 2: non-interlaced RGBA / Gray+Alpha PNG split directly from raw filter rows.
+    if !png.interlaced && matches!(ct, 4 | 6) {
+        let (color, smask) = decode_alpha_png_direct(&png)?;
         return Ok(DecodedPngData {
             width: w,
             height: h,

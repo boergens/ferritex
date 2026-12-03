@@ -389,6 +389,9 @@ pub mod native {
         tfm_cache: LookupCache<Arc<[u8]>>,
         vf_cache: LookupCache<Arc<[u8]>>,
         pfb_cache: LookupCache<(String, Arc<[u8]>)>,
+        /// Cached `(generation, local .tfm/.vf/.pfb basenames)` in `root_dir` so loading ~75
+        /// standard TFMs does one `readdir` instead of 75 failing `stat` syscalls.
+        root_font_files: RwLock<Option<(u64, std::collections::HashSet<Box<str>>)>>,
     }
 
     impl NativeVfs {
@@ -402,6 +405,7 @@ pub mod native {
                 tfm_cache: RwLock::new(HashMap::new()),
                 vf_cache: RwLock::new(HashMap::new()),
                 pfb_cache: RwLock::new(HashMap::new()),
+                root_font_files: RwLock::new(None),
             }
         }
 
@@ -582,10 +586,46 @@ pub mod native {
         /// Where `<stem>.<ext>` is read from right now: the root directory first,
         /// then the TeX Live index.
         fn resolve_by_ext(&self, stem: &str, ext: &str) -> Option<Source> {
-            let clean = stem.trim().trim_end_matches(&format!(".{ext}"));
+            let clean = stem.trim();
+            let clean = clean
+                .strip_suffix(ext)
+                .and_then(|p| p.strip_suffix('.'))
+                .unwrap_or(clean);
             let filename = format!("{clean}.{ext}");
-            self.admit_local(&self.root_dir.join(&filename))
-                .or_else(|| Self::index_source(&filename))
+            let check_local = if !clean.contains('/') && !clean.contains('\\') {
+                self.root_may_have_font_file(&filename)
+            } else {
+                true
+            };
+            if check_local {
+                if let Some(local) = self.admit_local(&self.root_dir.join(&filename)) {
+                    return Some(local);
+                }
+            }
+            Self::index_source(&filename)
+        }
+
+        fn root_may_have_font_file(&self, filename: &str) -> bool {
+            let gen = self.generation.load(Ordering::Acquire);
+            if let Some((g, ref set)) = *self.root_font_files.read().unwrap() {
+                if g == gen {
+                    return set.contains(filename);
+                }
+            }
+            let Ok(rd) = std::fs::read_dir(&self.root_dir) else {
+                return true;
+            };
+            let mut set = std::collections::HashSet::new();
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".tfm") || name.ends_with(".vf") || name.ends_with(".pfb") {
+                        set.insert(Box::<str>::from(name));
+                    }
+                }
+            }
+            let present = set.contains(filename);
+            *self.root_font_files.write().unwrap() = Some((gen, set));
+            present
         }
 
         /// The Type 1 font file for `tfm_name`: via `pdftex.map` when it lists the

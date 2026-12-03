@@ -895,6 +895,7 @@ pub struct Eqtb {
     pub save_size: usize,
     save_overflow: bool,
     group_level: u32,
+    global_defs: i32,
     current_font: FontKey,
     current_color_rgba: u32,
 }
@@ -1098,9 +1099,15 @@ impl Eqtb {
             save_size: DEFAULT_SAVE_SIZE,
             save_overflow: false,
             group_level: 0,
+            global_defs: 0,
             current_font: FontKey::default(),
             current_color_rgba: 0x0000_00ff,
         }
+    }
+
+    #[inline]
+    pub(crate) fn sync_cached_params(&mut self) {
+        self.global_defs = *self.counts.get(CountReg::GLOBAL_DEFS);
     }
 
     #[inline]
@@ -1162,21 +1169,20 @@ impl Eqtb {
         self.group_level as Level
     }
 
-    #[inline]
+    #[inline(always)]
     fn effective_global(&self, global: bool) -> bool {
-        let gd = self.count(CountReg::GLOBAL_DEFS);
-        if gd > 0 {
-            true
-        } else if gd < 0 {
-            false
-        } else {
+        let gd = self.global_defs;
+        if gd == 0 {
             global
+        } else {
+            gd > 0
         }
     }
 
     /// tex.web §274 `new_save_level`. Returns `false` (and opens nothing) when `MAX_GROUP_LEVEL`
     /// groups are already open; the caller reports "TeX capacity exceeded, sorry [grouping
     /// levels=255]".
+    #[inline]
     pub fn begin_group(&mut self) -> bool {
         if self.group_level >= MAX_GROUP_LEVEL {
             return false;
@@ -1227,7 +1233,10 @@ impl Eqtb {
                     restore_slot(&mut self.microtype_codes, &mut lv.microtype, idx, old, l)
                 }
                 SaveEntry::Count(idx, old, l) => {
-                    restore_slot(&mut self.counts, &mut lv.count, idx, old, l)
+                    restore_slot(&mut self.counts, &mut lv.count, idx, old, l);
+                    if idx == CountReg::GLOBAL_DEFS {
+                        self.global_defs = *self.counts.get(CountReg::GLOBAL_DEFS);
+                    }
                 }
                 SaveEntry::Dimen(idx, old, l) => {
                     restore_slot(&mut self.dimens, &mut lv.dimen, idx, old, l)
@@ -1280,6 +1289,7 @@ impl Eqtb {
         *self.cs_bindings.get(id.0 as usize)
     }
 
+    #[inline]
     pub fn set_cs(&mut self, id: CsId, binding: CsBinding, global: bool) {
         let g = self.effective_global(global);
         let lvl = self.cur_level();
@@ -1485,9 +1495,13 @@ impl Eqtb {
         *self.counts.get(idx)
     }
 
+    #[inline]
     pub fn set_count(&mut self, idx: usize, val: i32, global: bool) {
         let g = self.effective_global(global);
         let lvl = self.cur_level();
+        if idx == CountReg::GLOBAL_DEFS {
+            self.global_defs = val;
+        }
         if let Some((old, l)) = define_slot(&mut self.counts, &mut self.levels.count, idx, val, g, lvl)
         {
             self.push_save(SaveEntry::Count(idx, old, l));
@@ -1499,6 +1513,7 @@ impl Eqtb {
         *self.dimens.get(idx)
     }
 
+    #[inline]
     pub fn set_dimen(&mut self, idx: usize, val: Scaled, global: bool) {
         let g = self.effective_global(global);
         let lvl = self.cur_level();

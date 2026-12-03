@@ -2,22 +2,214 @@ pub mod synctex;
 
 use std::fmt::Write;
 
+use ferritex_core::math_glyphs::{raw_glyph_code, raw_glyph_unicode};
 use ferritex_core::{
     base64_encode, inspect_graphic_bytes, ArrowKind, DashStyle, FontStyle, GraphicFormat,
     LinkTarget, VectorOp,
 };
-use ferritex_core::math_glyphs::{raw_glyph_code, raw_glyph_unicode};
 use ferritex_layout::{IncrementalUpdate, LayoutElement, ShippedPage};
 use ferritex_vfs::VirtualFileSystem;
 
 pub use synctex::{
     synctex_forward, synctex_forward_json, synctex_inverse, synctex_inverse_json, write_synctex,
-    write_synctex_files,
-    SyncTexLocation, SyncTexRect,
+    write_synctex_files, SyncTexLocation, SyncTexRect,
 };
 
+const FAM_ROMAN_DEFAULT: &str =
+    "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_5: &str =
+    "'LMR5','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_6: &str =
+    "'LMR6','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_7: &str =
+    "'LMR7','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_8: &str =
+    "'LMR8','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_9: &str =
+    "'LMR9','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_10: &str =
+    "'LMR10','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_12: &str =
+    "'LMR12','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+const FAM_ROMAN_17: &str =
+    "'LMR17','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif";
+
+const FAM_MONO_DEFAULT: &str =
+    "'Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace";
+const FAM_MONO_8: &str =
+    "'LMM8','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace";
+const FAM_MONO_9: &str =
+    "'LMM9','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace";
+const FAM_MONO_10: &str =
+    "'LMM10','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace";
+const FAM_MONO_12: &str =
+    "'LMM12','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace";
+
+const FAM_MATH: &str = "'STIX Two Math','Latin Modern Math','Cambria Math',serif";
+
+#[inline]
+fn roman_family_for_tfm(tfm: Option<&str>) -> &'static str {
+    let Some(t) = tfm else {
+        return FAM_ROMAN_DEFAULT;
+    };
+    let digits = t.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    match digits {
+        "5" => FAM_ROMAN_5,
+        "6" => FAM_ROMAN_6,
+        "7" => FAM_ROMAN_7,
+        "8" => FAM_ROMAN_8,
+        "9" => FAM_ROMAN_9,
+        "10" => FAM_ROMAN_10,
+        "12" => FAM_ROMAN_12,
+        "17" => FAM_ROMAN_17,
+        _ => FAM_ROMAN_DEFAULT,
+    }
+}
+
+#[inline]
+fn mono_family_for_tfm(tfm: Option<&str>) -> &'static str {
+    let Some(t) = tfm else {
+        return FAM_MONO_DEFAULT;
+    };
+    let digits = t.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    match digits {
+        "8" => FAM_MONO_8,
+        "9" => FAM_MONO_9,
+        "10" => FAM_MONO_10,
+        "12" => FAM_MONO_12,
+        _ => FAM_MONO_DEFAULT,
+    }
+}
+
+#[inline]
+fn svg_font_attrs(style: FontStyle, size_sp: ferritex_core::Scaled) -> (&'static str, &'static str, &'static str) {
+    match style {
+        FontStyle::MathSymbol | FontStyle::MathExtension => (FAM_MATH, "400", "normal"),
+        FontStyle::BoldItalic => (FAM_ROMAN_DEFAULT, "700", "italic"),
+        FontStyle::Typewriter => {
+            let tfm = ferritex_fonts::latex_design_tfm(style, size_sp);
+            (mono_family_for_tfm(tfm), "400", "normal")
+        }
+        FontStyle::Roman => {
+            let tfm = ferritex_fonts::latex_design_tfm(style, size_sp);
+            (roman_family_for_tfm(tfm), "400", "normal")
+        }
+        FontStyle::Bold => {
+            let tfm = ferritex_fonts::latex_design_tfm(style, size_sp);
+            (roman_family_for_tfm(tfm), "700", "normal")
+        }
+        FontStyle::Italic | FontStyle::MathItalic => {
+            let tfm = ferritex_fonts::latex_design_tfm(style, size_sp);
+            (roman_family_for_tfm(tfm), "400", "italic")
+        }
+    }
+}
+
+#[inline]
+fn push_u32(out: &mut String, mut v: u32) {
+    if v < 10 {
+        out.push((b'0' + v as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut v: u64) {
+    if v < 10 {
+        out.push((b'0' + v as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
+}
+
+#[inline]
+fn push_usize(out: &mut String, v: usize) {
+    push_u64(out, v as u64);
+}
+
+#[inline]
+fn push_f64_2(out: &mut String, v: f64) {
+    if !v.is_finite() || v.abs() >= 1.0e12 {
+        let _ = write!(out, "{v:.2}");
+        return;
+    }
+    let cents = (v * 100.0).round() as i64;
+    if cents == 0 {
+        out.push_str("0.00");
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut i = 24usize;
+    let abs = cents.unsigned_abs();
+    let frac = (abs % 100) as u8;
+    let mut int_part = abs / 100;
+    i -= 1;
+    buf[i] = b'0' + (frac % 10);
+    i -= 1;
+    buf[i] = b'0' + (frac / 10);
+    i -= 1;
+    buf[i] = b'.';
+    if int_part == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while int_part > 0 {
+            i -= 1;
+            buf[i] = b'0' + (int_part % 10) as u8;
+            int_part /= 10;
+        }
+    }
+    if cents < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
+}
+
+#[inline]
+fn push_rgba_hex(out: &mut String, rgba: u32) {
+    let rgb = rgba >> 8;
+    if rgb == 0 {
+        out.push_str("#000000");
+        return;
+    }
+    if rgb == 0x00ff_ffff {
+        out.push_str("#ffffff");
+        return;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let r = ((rgba >> 24) & 0xff) as usize;
+    let g = ((rgba >> 16) & 0xff) as usize;
+    let b = ((rgba >> 8) & 0xff) as usize;
+    let buf = [
+        b'#',
+        HEX[r >> 4],
+        HEX[r & 0x0f],
+        HEX[g >> 4],
+        HEX[g & 0x0f],
+        HEX[b >> 4],
+        HEX[b & 0x0f],
+    ];
+    out.push_str(core::str::from_utf8(&buf).unwrap());
+}
+
 /// Render a single `ShippedPage` to a high-precision SVG viewport with SyncTeX `data-line`
-/// attributes for instant live preview updates (`~0.3-1.0 ms` per dirty page).
+/// attributes for instant live preview updates.
 pub fn render_page_svg(page: &ShippedPage) -> String {
     render_page_svg_with_vfs(page, None)
 }
@@ -26,23 +218,35 @@ pub fn render_page_svg_with_vfs(
     page: &ShippedPage,
     vfs: Option<&dyn VirtualFileSystem>,
 ) -> String {
+    let mut svg = String::with_capacity(page.elements.len() * 120 + 384);
+    render_page_svg_into(&mut svg, page, vfs);
+    svg
+}
+
+fn render_page_svg_into(
+    svg: &mut String,
+    page: &ShippedPage,
+    vfs: Option<&dyn VirtualFileSystem>,
+) {
     let w_bp = page.page_width.to_bp_f64();
     let h_bp = page.page_height.to_bp_f64();
-    let mut svg = String::with_capacity(page.elements.len() * 120 + 384);
 
-    let _ = write!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_bp:.2} {h_bp:.2}" data-page="{}" class="ftx-page-svg">"#,
-        page.page_number
-    );
-    let bg_hex = page
-        .page_bg_rgba
-        .map(rgba_hex)
-        .unwrap_or_else(|| String::from("#ffffff"));
-    let _ = write!(
-        svg,
-        r#"<rect width="{w_bp:.2}" height="{h_bp:.2}" fill="{bg_hex}"/>"#
-    );
+    svg.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 "#);
+    push_f64_2(svg, w_bp);
+    svg.push(' ');
+    push_f64_2(svg, h_bp);
+    svg.push_str(r#"" data-page=""#);
+    push_usize(svg, page.page_number);
+    svg.push_str(r#"" class="ftx-page-svg"><rect width=""#);
+    push_f64_2(svg, w_bp);
+    svg.push_str(r#"" height=""#);
+    push_f64_2(svg, h_bp);
+    svg.push_str(r#"" fill=""#);
+    match page.page_bg_rgba {
+        Some(c) => push_rgba_hex(svg, c),
+        None => svg.push_str("#ffffff"),
+    }
+    svg.push_str(r#""/>"#);
 
     for el in &page.elements {
         match el {
@@ -58,86 +262,76 @@ pub fn render_page_svg_with_vfs(
                 let x_bp = x.to_bp_f64();
                 let y_bp = baseline_y.to_bp_f64();
                 let size_bp = font.size_sp.to_bp_f64();
+                let w_run_bp = width.to_bp_f64();
                 // Latin Modern's optical size for the TFM LaTeX uses at this size (cmr17 ->
                 // 'LMR17'); pages that define these families get glyphs of the right widths, others
                 // fall back to the 10pt faces.
-                let optical = ferritex_fonts::latex_design_tfm(font.style, font.size_sp)
-                    .and_then(|t| t.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>().ok());
-                let roman = |n: Option<u32>| match n {
-                    Some(n) => format!("'LMR{n}','Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif"),
-                    None => "'Latin Modern Roman','CMU Serif','Times New Roman',Georgia,serif".to_string(),
-                };
-                let (family, weight, style) = match font.style {
-                    FontStyle::Roman => (roman(optical), "400", "normal"),
-                    FontStyle::Bold => (roman(optical), "700", "normal"),
-                    FontStyle::Italic | FontStyle::MathItalic => (roman(optical), "400", "italic"),
-                    FontStyle::BoldItalic => (roman(optical), "700", "italic"),
-                    FontStyle::Typewriter => (
-                        match optical {
-                            Some(n) => format!("'LMM{n}','Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace"),
-                            None => "'Latin Modern Mono','CMU Typewriter Text','JetBrains Mono',monospace".to_string(),
-                        },
-                        "400",
-                        "normal",
-                    ),
-                    FontStyle::MathSymbol | FontStyle::MathExtension => (
-                        "'STIX Two Math','Latin Modern Math','Cambria Math',serif".to_string(),
-                        "400",
-                        "normal",
-                    ),
+                let (family, weight, style) = svg_font_attrs(font.style, font.size_sp);
+
+                svg.push_str(r#"<text x=""#);
+                push_f64_2(svg, x_bp);
+                svg.push_str(r#"" y=""#);
+                push_f64_2(svg, y_bp);
+                svg.push_str(r#"" font-family=""#);
+                svg.push_str(family);
+                svg.push_str(r#"" font-size=""#);
+                push_f64_2(svg, size_bp);
+                svg.push_str(r#"" font-weight=""#);
+                svg.push_str(weight);
+                svg.push_str(r#"" font-style=""#);
+                svg.push_str(style);
+                svg.push_str(r#"" fill=""#);
+                push_rgba_hex(svg, *color_rgba);
+                svg.push('"');
+
+                let multi_char = if text.is_ascii() {
+                    text.len() > 1
+                } else {
+                    let mut it = text.chars();
+                    it.next().is_some() && it.next().is_some()
                 };
 
-                let fill = rgba_hex(*color_rgba);
-                let _ = write!(
-                    svg,
-                    r#"<text x="{x_bp:.2}" y="{y_bp:.2}" font-family="{family}" font-size="{size_bp:.2}" font-weight="{weight}" font-style="{style}" fill="{fill}""#
-                );
-                if font.expand_permille != 0 && width.to_bp_f64() > 0.5 {
-                    let _ = write!(
-                        svg,
-                        r#" textLength="{:.2}" lengthAdjust="spacingAndGlyphs""#,
-                        width.to_bp_f64()
-                    );
-                } else if width.to_bp_f64() > 0.5 && text.chars().count() > 1 {
+                if font.expand_permille != 0 && w_run_bp > 0.5 {
+                    svg.push_str(r#" textLength=""#);
+                    push_f64_2(svg, w_run_bp);
+                    svg.push_str(r#"" lengthAdjust="spacingAndGlyphs""#);
+                } else if w_run_bp > 0.5 && multi_char {
                     // The run's width from the TFM: a web font with other metrics adjusts its
                     // letter spacing to it instead of running into the next word.
-                    let _ = write!(
-                        svg,
-                        r#" textLength="{:.2}" lengthAdjust="spacing""#,
-                        width.to_bp_f64()
-                    );
+                    svg.push_str(r#" textLength=""#);
+                    push_f64_2(svg, w_run_bp);
+                    svg.push_str(r#"" lengthAdjust="spacing""#);
                 }
                 if span.line > 0 {
-                    let _ = write!(svg, r#" data-line="{}""#, span.line);
+                    svg.push_str(r#" data-line=""#);
+                    push_u32(svg, span.line);
+                    svg.push('"');
                 }
                 svg.push('>');
-                if text.chars().any(|c| raw_glyph_code(c).is_some()) {
+                if text.is_ascii() {
+                    push_xml_escaped(svg, text);
+                } else if text.chars().any(|c| raw_glyph_code(c).is_some()) {
                     // Math glyphs addressed by TFM code: show a readable character.
-                    let shown: String = text
-                        .chars()
-                        .map(|c| raw_glyph_code(c).map_or(c, |code| raw_glyph_unicode(font.style, code)))
-                        .collect();
-                    push_xml_escaped(&mut svg, &shown);
+                    for c in text.chars() {
+                        let mapped = raw_glyph_code(c)
+                            .map_or(c, |code| raw_glyph_unicode(font.style, code));
+                        push_xml_escaped_char(svg, mapped);
+                    }
                 } else if text.chars().any(|c| ('\u{FB00}'..='\u{FB04}').contains(&c)) {
                     // TeX's f-ligatures as letters: the browser's font makes the ligature
                     // (or not, if it has none), and copied text has the letters.
-                    let letters: String = text
-                        .chars()
-                        .flat_map(|c| {
-                            let s: &str = match c {
-                                '\u{FB00}' => "ff",
-                                '\u{FB01}' => "fi",
-                                '\u{FB02}' => "fl",
-                                '\u{FB03}' => "ffi",
-                                '\u{FB04}' => "ffl",
-                                _ => "",
-                            };
-                            if s.is_empty() { vec![c] } else { s.chars().collect() }
-                        })
-                        .collect();
-                    push_xml_escaped(&mut svg, &letters);
+                    for c in text.chars() {
+                        match c {
+                            '\u{FB00}' => svg.push_str("ff"),
+                            '\u{FB01}' => svg.push_str("fi"),
+                            '\u{FB02}' => svg.push_str("fl"),
+                            '\u{FB03}' => svg.push_str("ffi"),
+                            '\u{FB04}' => svg.push_str("ffl"),
+                            other => push_xml_escaped_char(svg, other),
+                        }
+                    }
                 } else {
-                    push_xml_escaped(&mut svg, text);
+                    push_xml_escaped(svg, text);
                 }
                 svg.push_str("</text>");
             }
@@ -153,13 +347,21 @@ pub fn render_page_svg_with_vfs(
                 let y_bp = top_y.to_bp_f64();
                 let w = width.to_bp_f64().max(0.25);
                 let h = height.to_bp_f64().max(0.35);
-                let fill = rgba_hex(*color_rgba);
-                let _ = write!(
-                    svg,
-                    r#"<rect x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" fill="{fill}""#
-                );
+                svg.push_str(r#"<rect x=""#);
+                push_f64_2(svg, x_bp);
+                svg.push_str(r#"" y=""#);
+                push_f64_2(svg, y_bp);
+                svg.push_str(r#"" width=""#);
+                push_f64_2(svg, w);
+                svg.push_str(r#"" height=""#);
+                push_f64_2(svg, h);
+                svg.push_str(r#"" fill=""#);
+                push_rgba_hex(svg, *color_rgba);
+                svg.push('"');
                 if span.line > 0 {
-                    let _ = write!(svg, r#" data-line="{}""#, span.line);
+                    svg.push_str(r#" data-line=""#);
+                    push_u32(svg, span.line);
+                    svg.push('"');
                 }
                 svg.push_str("/>");
             }
@@ -202,7 +404,9 @@ pub fn render_page_svg_with_vfs(
                                     r#"<image x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" preserveAspectRatio="none" href="data:{m};base64,{b64}"{rot_attr}"#
                                 );
                                 if span.line > 0 {
-                                    let _ = write!(svg, r#" data-line="{}""#, span.line);
+                                    svg.push_str(r#" data-line=""#);
+                                    push_u32(svg, span.line);
+                                    svg.push('"');
                                 }
                                 svg.push_str("/>");
                                 embedded = true;
@@ -217,7 +421,7 @@ pub fn render_page_svg_with_vfs(
                         x_bp + w * 0.5,
                         y_bp + h * 0.5 + 3.0
                     );
-                    push_xml_escaped(&mut svg, asset_path);
+                    push_xml_escaped(svg, asset_path);
                     svg.push_str("</text></g>");
                 }
             }
@@ -231,11 +435,13 @@ pub fn render_page_svg_with_vfs(
                 let ox = x.to_bp_f64();
                 let oy = top_y.to_bp_f64();
                 if span.line > 0 {
-                    let _ = write!(svg, r#"<g data-line="{}">"#, span.line);
-                    render_svg_vector_ops(&mut svg, ox, oy, ops);
+                    svg.push_str(r#"<g data-line=""#);
+                    push_u32(svg, span.line);
+                    svg.push_str(r#"">"#);
+                    render_svg_vector_ops(svg, ox, oy, ops);
                     svg.push_str("</g>");
                 } else {
-                    render_svg_vector_ops(&mut svg, ox, oy, ops);
+                    render_svg_vector_ops(svg, ox, oy, ops);
                 }
             }
             LayoutElement::LinkAnnotation {
@@ -251,28 +457,32 @@ pub fn render_page_svg_with_vfs(
                 let y_bp = top_y.to_bp_f64();
                 let w = width.to_bp_f64().max(1.0);
                 let h = height.to_bp_f64().max(1.0);
-                let href = match target {
-                    LinkTarget::ExternalUrl(u) => u.clone(),
-                    LinkTarget::InternalDest(d) => format!("#{d}"),
-                };
                 svg.push_str(r#"<a href=""#);
-                push_xml_escaped(&mut svg, &href);
-                if matches!(target, LinkTarget::ExternalUrl(_)) {
-                    svg.push_str(r#"" target="_blank" rel="noopener">"#);
-                } else {
-                    svg.push_str(r#"">"#);
+                match target {
+                    LinkTarget::ExternalUrl(u) => {
+                        push_xml_escaped(svg, u);
+                        svg.push_str(r#"" target="_blank" rel="noopener">"#);
+                    }
+                    LinkTarget::InternalDest(d) => {
+                        svg.push('#');
+                        push_xml_escaped(svg, d);
+                        svg.push_str(r#"">"#);
+                    }
                 }
+                svg.push_str(r#"<rect x=""#);
+                push_f64_2(svg, x_bp);
+                svg.push_str(r#"" y=""#);
+                push_f64_2(svg, y_bp);
+                svg.push_str(r#"" width=""#);
+                push_f64_2(svg, w);
+                svg.push_str(r#"" height=""#);
+                push_f64_2(svg, h);
                 if let Some(bc) = border_rgba {
-                    let bhex = rgba_hex(*bc);
-                    let _ = write!(
-                        svg,
-                        r#"<rect x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" fill="transparent" stroke="{bhex}" stroke-width="0.5"/>"#
-                    );
+                    svg.push_str(r#"" fill="transparent" stroke=""#);
+                    push_rgba_hex(svg, *bc);
+                    svg.push_str(r#"" stroke-width="0.5"/>"#);
                 } else {
-                    let _ = write!(
-                        svg,
-                        r#"<rect x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" fill="transparent"/>"#
-                    );
+                    svg.push_str(r#"" fill="transparent"/>"#);
                 }
                 svg.push_str("</a>");
             }
@@ -280,14 +490,17 @@ pub fn render_page_svg_with_vfs(
                 let x_bp = x.to_bp_f64();
                 let y_bp = top_y.to_bp_f64();
                 svg.push_str(r#"<g id=""#);
-                push_xml_escaped(&mut svg, name);
-                let _ = write!(svg, r#"" transform="translate({x_bp:.2},{y_bp:.2})"/>"#);
+                push_xml_escaped(svg, name);
+                svg.push_str(r#"" transform="translate("#);
+                push_f64_2(svg, x_bp);
+                svg.push(',');
+                push_f64_2(svg, y_bp);
+                svg.push_str(r#")"/>"#);
             }
         }
     }
 
     svg.push_str("</svg>");
-    svg
 }
 
 fn render_svg_vector_ops(svg: &mut String, ox: f64, oy: f64, ops: &[VectorOp]) {
@@ -305,27 +518,35 @@ fn render_svg_vector_ops(svg: &mut String, ox: f64, oy: f64, ops: &[VectorOp]) {
                 if points.is_empty() {
                     continue;
                 }
-                let mut d = String::with_capacity(points.len() * 18);
+                svg.push_str(r#"<path d=""#);
                 for (idx, &(px, py)) in points.iter().enumerate() {
-                    let cmd = if idx == 0 { 'M' } else { 'L' };
-                    let _ = write!(d, "{cmd}{:.2} {:.2} ", ox + px.to_bp_f64(), oy + py.to_bp_f64());
+                    if idx > 0 {
+                        svg.push(' ');
+                    }
+                    svg.push(if idx == 0 { 'M' } else { 'L' });
+                    push_f64_2(svg, ox + px.to_bp_f64());
+                    svg.push(' ');
+                    push_f64_2(svg, oy + py.to_bp_f64());
                 }
                 if *closed {
-                    d.push('Z');
+                    svg.push_str(" Z");
                 }
-                let stroke = stroke_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
-                let fill = fill_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
+                svg.push_str(r#"" stroke=""#);
+                match stroke_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" fill=""#);
+                match fill_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
                 let lw = line_width.to_bp_f64().max(0.2);
-                let dash_attr = svg_dash_attr(*dash);
-                let _ = write!(
-                    svg,
-                    r#"<path d="{}" stroke="{stroke}" fill="{fill}" stroke-width="{lw:.2}"{dash_attr}/>"#,
-                    d.trim_end()
-                );
+                svg.push_str(r#"" stroke-width=""#);
+                push_f64_2(svg, lw);
+                svg.push('"');
+                svg.push_str(svg_dash_attr(*dash));
+                svg.push_str("/>");
                 if let Some(sc) = stroke_rgba {
                     if points.len() >= 2 && *arrow != ArrowKind::None {
                         let p0 = (
@@ -362,16 +583,33 @@ fn render_svg_vector_ops(svg: &mut String, ox: f64, oy: f64, ops: &[VectorOp]) {
                 let p1 = (ox + c1.0.to_bp_f64(), oy + c1.1.to_bp_f64());
                 let p2 = (ox + c2.0.to_bp_f64(), oy + c2.1.to_bp_f64());
                 let s3 = (ox + end.0.to_bp_f64(), oy + end.1.to_bp_f64());
-                let stroke = stroke_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
                 let lw = line_width.to_bp_f64().max(0.2);
-                let dash_attr = svg_dash_attr(*dash);
-                let _ = write!(
-                    svg,
-                    r#"<path d="M{:.2} {:.2} C{:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}" stroke="{stroke}" fill="none" stroke-width="{lw:.2}"{dash_attr}/>"#,
-                    s0.0, s0.1, p1.0, p1.1, p2.0, p2.1, s3.0, s3.1
-                );
+                svg.push_str(r#"<path d="M"#);
+                push_f64_2(svg, s0.0);
+                svg.push(' ');
+                push_f64_2(svg, s0.1);
+                svg.push_str(" C");
+                push_f64_2(svg, p1.0);
+                svg.push(' ');
+                push_f64_2(svg, p1.1);
+                svg.push_str(", ");
+                push_f64_2(svg, p2.0);
+                svg.push(' ');
+                push_f64_2(svg, p2.1);
+                svg.push_str(", ");
+                push_f64_2(svg, s3.0);
+                svg.push(' ');
+                push_f64_2(svg, s3.1);
+                svg.push_str(r#"" stroke=""#);
+                match stroke_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" fill="none" stroke-width=""#);
+                push_f64_2(svg, lw);
+                svg.push('"');
+                svg.push_str(svg_dash_attr(*dash));
+                svg.push_str("/>");
                 if let Some(sc) = stroke_rgba {
                     if *arrow != ArrowKind::None {
                         emit_svg_arrows(svg, *arrow, s0, p1, p2, s3, lw, *sc);
@@ -390,22 +628,32 @@ fn render_svg_vector_ops(svg: &mut String, ox: f64, oy: f64, ops: &[VectorOp]) {
                 dash,
             } => {
                 let rx = corner_radius.to_bp_f64().max(0.0);
-                let stroke = stroke_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
-                let fill = fill_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
                 let lw = line_width.to_bp_f64().max(0.2);
-                let dash_attr = svg_dash_attr(*dash);
-                let _ = write!(
-                    svg,
-                    r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{rx:.2}" stroke="{stroke}" fill="{fill}" stroke-width="{lw:.2}"{dash_attr}/>"#,
-                    ox + x.to_bp_f64(),
-                    oy + y.to_bp_f64(),
-                    width.to_bp_f64(),
-                    height.to_bp_f64()
-                );
+                svg.push_str(r#"<rect x=""#);
+                push_f64_2(svg, ox + x.to_bp_f64());
+                svg.push_str(r#"" y=""#);
+                push_f64_2(svg, oy + y.to_bp_f64());
+                svg.push_str(r#"" width=""#);
+                push_f64_2(svg, width.to_bp_f64());
+                svg.push_str(r#"" height=""#);
+                push_f64_2(svg, height.to_bp_f64());
+                svg.push_str(r#"" rx=""#);
+                push_f64_2(svg, rx);
+                svg.push_str(r#"" stroke=""#);
+                match stroke_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" fill=""#);
+                match fill_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" stroke-width=""#);
+                push_f64_2(svg, lw);
+                svg.push('"');
+                svg.push_str(svg_dash_attr(*dash));
+                svg.push_str("/>");
             }
             VectorOp::Ellipse {
                 cx,
@@ -417,22 +665,30 @@ fn render_svg_vector_ops(svg: &mut String, ox: f64, oy: f64, ops: &[VectorOp]) {
                 line_width,
                 dash,
             } => {
-                let stroke = stroke_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
-                let fill = fill_rgba
-                    .map(rgba_hex)
-                    .unwrap_or_else(|| String::from("none"));
                 let lw = line_width.to_bp_f64().max(0.2);
-                let dash_attr = svg_dash_attr(*dash);
-                let _ = write!(
-                    svg,
-                    r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}" stroke="{stroke}" fill="{fill}" stroke-width="{lw:.2}"{dash_attr}/>"#,
-                    ox + cx.to_bp_f64(),
-                    oy + cy.to_bp_f64(),
-                    rx.to_bp_f64(),
-                    ry.to_bp_f64()
-                );
+                svg.push_str(r#"<ellipse cx=""#);
+                push_f64_2(svg, ox + cx.to_bp_f64());
+                svg.push_str(r#"" cy=""#);
+                push_f64_2(svg, oy + cy.to_bp_f64());
+                svg.push_str(r#"" rx=""#);
+                push_f64_2(svg, rx.to_bp_f64());
+                svg.push_str(r#"" ry=""#);
+                push_f64_2(svg, ry.to_bp_f64());
+                svg.push_str(r#"" stroke=""#);
+                match stroke_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" fill=""#);
+                match fill_rgba {
+                    Some(c) => push_rgba_hex(svg, *c),
+                    None => svg.push_str("none"),
+                }
+                svg.push_str(r#"" stroke-width=""#);
+                push_f64_2(svg, lw);
+                svg.push('"');
+                svg.push_str(svg_dash_attr(*dash));
+                svg.push_str("/>");
             }
             VectorOp::RawPdfLiteral(_) => {}
         }
@@ -450,7 +706,6 @@ fn emit_svg_arrows(
     lw: f64,
     rgba: u32,
 ) {
-    let hex = rgba_hex(rgba);
     let head_len = (4.2 + lw * 1.6).min(8.5);
     let head_half_w = head_len * 0.44;
 
@@ -467,16 +722,21 @@ fn emit_svg_arrows(
         let by = tip.1 - uy * head_len;
         let nx = -uy * head_half_w;
         let ny = ux * head_half_w;
-        let _ = write!(
-            svg,
-            r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{hex}"/>"#,
-            tip.0,
-            tip.1,
-            bx + nx,
-            by + ny,
-            bx - nx,
-            by - ny
-        );
+        svg.push_str(r#"<polygon points=""#);
+        push_f64_2(svg, tip.0);
+        svg.push(',');
+        push_f64_2(svg, tip.1);
+        svg.push(' ');
+        push_f64_2(svg, bx + nx);
+        svg.push(',');
+        push_f64_2(svg, by + ny);
+        svg.push(' ');
+        push_f64_2(svg, bx - nx);
+        svg.push(',');
+        push_f64_2(svg, by - ny);
+        svg.push_str(r#"" fill=""#);
+        push_rgba_hex(svg, rgba);
+        svg.push_str(r#""/>"#);
     };
 
     match arrow {
@@ -494,14 +754,19 @@ fn emit_svg_arrows(
             if len > 1e-3 {
                 let nx = (-dy / len) * head_half_w;
                 let ny = (dx / len) * head_half_w;
-                let _ = write!(
-                    svg,
-                    r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{hex}" stroke-width="{lw:.2}"/>"#,
-                    p_start.0 + nx,
-                    p_start.1 + ny,
-                    p_start.0 - nx,
-                    p_start.1 - ny
-                );
+                svg.push_str(r#"<line x1=""#);
+                push_f64_2(svg, p_start.0 + nx);
+                svg.push_str(r#"" y1=""#);
+                push_f64_2(svg, p_start.1 + ny);
+                svg.push_str(r#"" x2=""#);
+                push_f64_2(svg, p_start.0 - nx);
+                svg.push_str(r#"" y2=""#);
+                push_f64_2(svg, p_start.1 - ny);
+                svg.push_str(r#"" stroke=""#);
+                push_rgba_hex(svg, rgba);
+                svg.push_str(r#"" stroke-width=""#);
+                push_f64_2(svg, lw);
+                svg.push_str(r#""/>"#);
             }
         }
         ArrowKind::None => {}
@@ -537,27 +802,36 @@ pub fn serialize_live_delta_json_with_vfs(
     let t0 = std::time::Instant::now();
 
     let st = &update.stats;
-    let mut out = String::with_capacity(update.dirty_page_indices.len() * 4096 + 512);
-    out.push_str(r#"{"type":"delta","stats":{"#);
-    let _ = write!(
-        out,
-        r#""was_incremental":{},"resumed_from_page":{},"pages_recompiled":{},"pages_reused":{},"total_pages":{},"cutoff_triggered":{},"cow_shared":{},"cow_total":{},"memo_reused":{},"diff_lookup_us":{},"restore_us":{},"first_page_us":{},"compile_us":{}"#,
-        st.was_incremental,
-        st.resumed_from_page,
-        st.pages_recompiled,
-        st.pages_reused_via_cutoff,
-        st.total_pages,
-        st.cutoff_triggered,
-        st.shared_cow_blocks.0,
-        st.shared_cow_blocks.1,
-        st.memoized_boxes_reused,
-        st.timings.diff_and_lookup_us,
-        st.timings.checkpoint_restore_us,
-        st.timings.first_page_ready_us,
-        st.timings.total_compile_us,
-    );
+    let mut out = String::with_capacity(update.dirty_page_indices.len() * 24_576 + 512);
+    out.push_str(r#"{"type":"delta","stats":{"was_incremental":"#);
+    out.push_str(if st.was_incremental { "true" } else { "false" });
+    out.push_str(r#","resumed_from_page":"#);
+    push_usize(&mut out, st.resumed_from_page);
+    out.push_str(r#","pages_recompiled":"#);
+    push_usize(&mut out, st.pages_recompiled);
+    out.push_str(r#","pages_reused":"#);
+    push_usize(&mut out, st.pages_reused_via_cutoff);
+    out.push_str(r#","total_pages":"#);
+    push_usize(&mut out, st.total_pages);
+    out.push_str(r#","cutoff_triggered":"#);
+    out.push_str(if st.cutoff_triggered { "true" } else { "false" });
+    out.push_str(r#","cow_shared":"#);
+    push_usize(&mut out, st.shared_cow_blocks.0);
+    out.push_str(r#","cow_total":"#);
+    push_usize(&mut out, st.shared_cow_blocks.1);
+    out.push_str(r#","memo_reused":"#);
+    push_usize(&mut out, st.memoized_boxes_reused);
+    out.push_str(r#","diff_lookup_us":"#);
+    push_u64(&mut out, st.timings.diff_and_lookup_us);
+    out.push_str(r#","restore_us":"#);
+    push_u64(&mut out, st.timings.checkpoint_restore_us);
+    out.push_str(r#","first_page_us":"#);
+    push_u64(&mut out, st.timings.first_page_ready_us);
+    out.push_str(r#","compile_us":"#);
+    push_u64(&mut out, st.timings.total_compile_us);
     out.push_str(r#"},"dirty_pages":["#);
 
+    let mut svg_buf = String::new();
     let mut first = true;
     for &idx in &update.dirty_page_indices {
         if let Some(page) = all_pages.get(idx) {
@@ -565,13 +839,18 @@ pub fn serialize_live_delta_json_with_vfs(
                 out.push(',');
             }
             first = false;
-            let svg = render_page_svg_with_vfs(page, vfs);
-            let _ = write!(
-                out,
-                r#"{{"index":{idx},"page_number":{},"svg":""#,
-                page.page_number
-            );
-            push_json_escaped(&mut out, &svg);
+            svg_buf.clear();
+            let est = page.elements.len() * 120 + 384;
+            if svg_buf.capacity() < est {
+                svg_buf.reserve(est - svg_buf.capacity());
+            }
+            render_page_svg_into(&mut svg_buf, page, vfs);
+            out.push_str(r#"{"index":"#);
+            push_usize(&mut out, idx);
+            out.push_str(r#","page_number":"#);
+            push_usize(&mut out, page.page_number);
+            out.push_str(r#","svg":""#);
+            push_json_escaped(&mut out, &svg_buf);
             out.push_str(r#""}"#);
         }
     }
@@ -580,7 +859,9 @@ pub fn serialize_live_delta_json_with_vfs(
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, r#"{{"line":{},"msg":""#, d.span.line);
+        out.push_str(r#"{"line":"#);
+        push_u32(&mut out, d.span.line);
+        out.push_str(r#","msg":""#);
         push_json_escaped(&mut out, &d.message);
         out.push_str(r#""}"#);
     }
@@ -598,37 +879,77 @@ pub fn serialize_live_delta_json_with_vfs(
     out
 }
 
-fn rgba_hex(rgba: u32) -> String {
-    let r = (rgba >> 24) & 0xff;
-    let g = (rgba >> 16) & 0xff;
-    let b = (rgba >> 8) & 0xff;
-    format!("#{r:02x}{g:02x}{b:02x}")
+#[inline]
+fn push_xml_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        _ => out.push(ch),
+    }
 }
 
+#[inline]
 fn push_xml_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
         }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last == 0 {
+        out.push_str(s);
+    } else if last < bytes.len() {
+        out.push_str(&s[last..]);
     }
 }
 
 pub fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len() + bytes.len() / 16);
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'"' && b != b'\\' && b >= 0x20 {
+            continue;
         }
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => {
+                let seq = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0x0f) as usize],
+                ];
+                out.push_str(core::str::from_utf8(&seq).unwrap());
+            }
+        }
+        last = i + 1;
+    }
+    if last == 0 {
+        out.push_str(s);
+    } else if last < bytes.len() {
+        out.push_str(&s[last..]);
     }
 }

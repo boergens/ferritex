@@ -51,8 +51,89 @@ impl From<InflateError> for String {
 }
 
 pub fn adler32(data: &[u8]) -> u32 {
-    let mut a = 1u32;
-    let mut b = 0u32;
+    adler32_update(1, data)
+}
+
+#[inline]
+fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        adler32_update_sse2(adler, data)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        adler32_update_scalar(adler, data)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn adler32_update_sse2(adler: u32, data: &[u8]) -> u32 {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_madd_epi16, _mm_sad_epu8, _mm_setr_epi16,
+        _mm_setr_epi32, _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+
+    let mut a = adler & 0xffff;
+    let mut b = adler >> 16;
+    // SAFETY: SSE2 is guaranteed by the baseline x86_64 target ABI; all vector loads/stores are
+    // unaligned (`_mm_loadu_si128` / `_mm_storeu_si128`) over bounds-checked `[u8; 16]` / `[u32; 4]`.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let weights_lo = _mm_setr_epi16(16, 15, 14, 13, 12, 11, 10, 9);
+        let weights_hi = _mm_setr_epi16(8, 7, 6, 5, 4, 3, 2, 1);
+
+        for chunk in data.chunks(5552) {
+            let (wide, rem) = chunk.as_chunks::<16>();
+            if !wide.is_empty() {
+                let mut v_s: __m128i = _mm_setr_epi32(a as i32, 0, 0, 0);
+                let mut v_ps: __m128i = zero;
+                let mut v_ws: __m128i = zero;
+                for w in wide {
+                    let v = _mm_loadu_si128(w.as_ptr().cast::<__m128i>());
+                    v_ps = _mm_add_epi32(v_ps, v_s);
+                    v_s = _mm_add_epi32(v_s, _mm_sad_epu8(v, zero));
+                    let lo = _mm_unpacklo_epi8(v, zero);
+                    let hi = _mm_unpackhi_epi8(v, zero);
+                    let w_sum = _mm_add_epi32(
+                        _mm_madd_epi16(lo, weights_lo),
+                        _mm_madd_epi16(hi, weights_hi),
+                    );
+                    v_ws = _mm_add_epi32(v_ws, w_sum);
+                }
+                let mut s_arr = [0u32; 4];
+                let mut ps_arr = [0u32; 4];
+                let mut ws_arr = [0u32; 4];
+                _mm_storeu_si128(s_arr.as_mut_ptr().cast::<__m128i>(), v_s);
+                _mm_storeu_si128(ps_arr.as_mut_ptr().cast::<__m128i>(), v_ps);
+                _mm_storeu_si128(ws_arr.as_mut_ptr().cast::<__m128i>(), v_ws);
+
+                a = s_arr[0].wrapping_add(s_arr[2]);
+                let ps_sum = ps_arr[0].wrapping_add(ps_arr[2]);
+                let ws_sum = ws_arr[0]
+                    .wrapping_add(ws_arr[1])
+                    .wrapping_add(ws_arr[2])
+                    .wrapping_add(ws_arr[3]);
+                b = b
+                    .wrapping_add(16u32.wrapping_mul(ps_sum))
+                    .wrapping_add(ws_sum);
+            }
+            for &x in rem {
+                a += x as u32;
+                b += a;
+            }
+            a %= 65521;
+            b %= 65521;
+        }
+    }
+    (b << 16) | a
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline]
+fn adler32_update_scalar(adler: u32, data: &[u8]) -> u32 {
+    let mut a = adler & 0xffff;
+    let mut b = adler >> 16;
     // 5552 is the largest n with 255 n (n + 1) / 2 + (n + 1) (65520) < 2^32.
     for chunk in data.chunks(5552) {
         let (wide, rem) = chunk.as_chunks::<16>();
@@ -253,7 +334,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-const FAST_BITS: u32 = 9;
+const FAST_BITS: u32 = 11;
 const FAST_MASK: u64 = (1 << FAST_BITS) - 1;
 
 /// Canonical Huffman decoding table. `fast` packs `(code_len << 12) | symbol` for codes up to
@@ -485,7 +566,7 @@ fn inflate_block(
 ) -> Result<(), InflateError> {
     // Fast loop when plenty of input bytes and output headroom remain.
     while br.pos + 8 <= br.data.len() && out.len().saturating_add(258) <= max_out {
-        while br.cnt <= 32 {
+        if br.cnt <= 32 {
             let word = u32::from_le_bytes([
                 br.data[br.pos],
                 br.data[br.pos + 1],
@@ -495,6 +576,17 @@ fn inflate_block(
             br.buf |= word << br.cnt;
             br.pos += 4;
             br.cnt += 32;
+            if br.cnt <= 32 {
+                let word2 = u32::from_le_bytes([
+                    br.data[br.pos],
+                    br.data[br.pos + 1],
+                    br.data[br.pos + 2],
+                    br.data[br.pos + 3],
+                ]) as u64;
+                br.buf |= word2 << br.cnt;
+                br.pos += 4;
+                br.cnt += 32;
+            }
         }
         let f = lit.fast[(br.buf & FAST_MASK) as usize];
         if f != 0 {
@@ -696,20 +788,12 @@ pub fn zlib_compress_parts(parts: &[(&[u8], bool)]) -> Vec<u8> {
     out.push(0x78);
     out.push(0x9c);
     let mut w = BitWriter::new(out);
-    let mut a = 1u32;
-    let mut b = 0u32;
+    let mut adler = 1u32;
     for &(data, compress) in parts {
         if data.is_empty() {
             continue;
         }
-        for chunk in data.chunks(5552) {
-            for &x in chunk {
-                a += x as u32;
-                b += a;
-            }
-            a %= 65521;
-            b %= 65521;
-        }
+        adler = adler32_update(adler, data);
         if compress {
             let mut enc = Encoder::new(data, w);
             enc.run(false);
@@ -720,7 +804,7 @@ pub fn zlib_compress_parts(parts: &[(&[u8], bool)]) -> Vec<u8> {
     }
     write_stored(&mut w, &[], true);
     let mut out = w.finish();
-    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out.extend_from_slice(&adler.to_be_bytes());
     out
 }
 
@@ -1105,17 +1189,53 @@ impl<'a> Encoder<'a> {
     fn run(&mut self, last: bool) {
         let n = self.data.len();
         if n > 256_000 {
+            let d = self.data;
             let mut i = 0;
             while i < n {
+                if i > 0 && i + MIN_MATCH <= n && d[i] == d[i - 1] {
+                    let b = d[i - 1];
+                    if d[i + 1] == b && d[i + 2] == b {
+                        let max_len = MAX_MATCH.min(n - i);
+                        let pat = (b as u64) * 0x0101_0101_0101_0101;
+                        let mut l = 3usize;
+                        while l + 8 <= max_len {
+                            let w = u64::from_le_bytes([
+                                d[i + l],
+                                d[i + l + 1],
+                                d[i + l + 2],
+                                d[i + l + 3],
+                                d[i + l + 4],
+                                d[i + l + 5],
+                                d[i + l + 6],
+                                d[i + l + 7],
+                            ]);
+                            let diff = w ^ pat;
+                            if diff != 0 {
+                                l += (diff.trailing_zeros() / 8) as usize;
+                                break;
+                            }
+                            l += 8;
+                        }
+                        if l + 8 > max_len {
+                            while l < max_len && d[i + l] == b {
+                                l += 1;
+                            }
+                        }
+                        self.matched(l, 1);
+                        self.insert(i + l - 1);
+                        i += l;
+                        continue;
+                    }
+                }
                 let cand = self.insert(i);
                 let (len, dist) = if cand != NIL {
-                    self.longest_match(i, cand, 0, 8, 32)
+                    self.longest_match(i, cand, 0, 6, MAX_MATCH)
                 } else {
                     (0, 0)
                 };
                 if len >= MIN_MATCH {
                     self.matched(len, dist);
-                    if len <= 6 {
+                    if len <= 4 {
                         for p in i + 1..i + len {
                             self.insert(p);
                         }
@@ -1124,7 +1244,7 @@ impl<'a> Encoder<'a> {
                     }
                     i += len;
                 } else {
-                    self.literal(self.data[i]);
+                    self.literal(d[i]);
                     i += 1;
                 }
             }
@@ -1525,5 +1645,11 @@ mod tests {
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
         assert_eq!(crc32_update(crc32(b"1234"), b"56789"), 0xcbf4_3926);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        let max_bytes = vec![0xffu8; 20_000];
+        let seed = (65520u32 << 16) | 65520u32;
+        assert_eq!(adler32_update(seed, &max_bytes), adler32_update_scalar(seed, &max_bytes));
+        for len in [0usize, 1, 15, 16, 17, 5551, 5552, 5553, 11104, 19999] {
+            assert_eq!(adler32(&max_bytes[..len]), adler32_update_scalar(1, &max_bytes[..len]));
+        }
     }
 }

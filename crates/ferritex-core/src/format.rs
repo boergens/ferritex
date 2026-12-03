@@ -122,7 +122,8 @@ impl FormatSnapshot {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(65536);
+        let est = 65536 + self.interner.len() * 24 + self.macros.len() * 128;
+        let mut out = Vec::with_capacity(est);
         out.extend_from_slice(FORMAT_MAGIC);
         // Payload length and checksum, filled in once the payload is written.
         out.extend_from_slice(&[0u8; FORMAT_HEADER_LEN - 8]);
@@ -499,6 +500,8 @@ impl FormatSnapshot {
         }
 
         let mut eqtb = Eqtb::new();
+        eqtb.cs_bindings =
+            crate::cow_table::CowPageTable::new(CsBinding::Undefined, name_count.max(1024));
         eqtb.counts = crate::cow_table::CowPageTable::new(0i32, CountReg::TOTAL_SLOTS);
         eqtb.dimens = crate::cow_table::CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
         eqtb.skips = crate::cow_table::CowPageTable::new(GlueSpec::ZERO, SkipReg::TOTAL_SLOTS);
@@ -533,6 +536,7 @@ impl FormatSnapshot {
             let idx = decode_reg_index(r, CountReg::TOTAL_SLOTS, "count")?;
             eqtb.counts.set(idx, r.i32_le()?);
         }
+        eqtb.sync_cached_params();
         let raw = r.u32_le()?;
         let dim_len = r.count(raw as u64, 6, DimenReg::TOTAL_SLOTS, "dimen register")?;
         for _ in 0..dim_len {
@@ -611,6 +615,7 @@ impl FormatSnapshot {
 }
 
 fn encode_tokens(out: &mut Vec<u8>, tokens: &[Token]) {
+    out.reserve(4 + tokens.len() * 6);
     write_u32(out, tokens.len() as u32);
     for t in tokens {
         match t.kind {

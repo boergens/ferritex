@@ -211,7 +211,7 @@ impl InputFrame {
 
     /// A token list (or macro text) that has been read to the end; files never are (they
     /// end in `next_raw_token` returning `None`).
-    #[inline]
+    #[inline(always)]
     pub fn is_finished(&self) -> bool {
         match self {
             InputFrame::Tokens { tokens, cursor } => *cursor >= tokens.len(),
@@ -231,13 +231,17 @@ impl InputFrame {
     }
 
     /// Tokens this frame holds, for the main-memory guard.
-    #[inline]
+    #[inline(always)]
     pub fn token_len(&self) -> usize {
         match self {
             InputFrame::Tokens { tokens, .. } => tokens.len(),
             InputFrame::Backed { .. } => 1,
             InputFrame::Macro { def, args, .. } => {
-                def.body.len() + args.iter().map(Vec::len).sum::<usize>()
+                let mut total = def.body.len();
+                for a in args {
+                    total += a.len();
+                }
+                total
             }
             InputFrame::Source { .. } => 0,
         }
@@ -246,9 +250,9 @@ impl InputFrame {
     /// Read next raw token dynamically consulting `eqtb`'s live `\catcode` table and
     /// `\endlinechar`, following tex.web §343-§357.
     ///
-    /// Marked `#[inline]` with the line-scanner in `next_source_token` so the `Tokens`,
+    /// Marked `#[inline(always)]` with `#[inline(never)]` on `next_source_token` so the `Tokens`,
     /// `Backed` and `Macro` fast paths inline directly into `TexVm::next_raw_token`.
-    #[inline]
+    #[inline(always)]
     pub fn next_raw_token(
         &mut self,
         eqtb: &Eqtb,
@@ -275,25 +279,39 @@ impl InputFrame {
                 pos,
                 in_arg,
                 span,
-            } => loop {
-                if let Some((a, i)) = in_arg {
-                    let arg = &args[*a as usize];
-                    if *i < arg.len() {
-                        let t = arg[*i];
-                        *i += 1;
+            } => {
+                if let Some((a, i)) = *in_arg {
+                    let arg = &args[a as usize];
+                    if let Some(&t) = arg.get(i) {
+                        let next_i = i + 1;
+                        *in_arg = if next_i < arg.len() {
+                            Some((a, next_i))
+                        } else {
+                            None
+                        };
                         return Some(Token::new(t.kind, *span));
                     }
                     *in_arg = None;
                 }
-                let t = *def.body.get(*pos)?;
-                *pos += 1;
-                match t.kind {
-                    TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
-                        *in_arg = Some((slot - 1, 0));
+                let body = def.body.as_slice();
+                while let Some(&t) = body.get(*pos) {
+                    *pos += 1;
+                    match t.kind {
+                        TokenKind::ParamSlot(slot) if slot >= 1 && (slot as usize) <= args.len() => {
+                            let a = slot - 1;
+                            let arg = &args[a as usize];
+                            if let Some(&first) = arg.first() {
+                                if arg.len() > 1 {
+                                    *in_arg = Some((a, 1));
+                                }
+                                return Some(Token::new(first.kind, *span));
+                            }
+                        }
+                        kind => return Some(Token::new(kind, *span)),
                     }
-                    kind => return Some(Token::new(kind, *span)),
                 }
-            },
+                None
+            }
             InputFrame::Source {
                 file_id,
                 bytes,
@@ -325,6 +343,7 @@ impl InputFrame {
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn next_source_token(
     file_id: FileId,
@@ -357,10 +376,12 @@ fn next_source_token(
                 return None;
             }
             let start = *pos;
-            let mut e = start;
-            while e < len && bytes[e] != b'\n' && bytes[e] != b'\r' {
-                e += 1;
-            }
+            let rem_line = &bytes[start..len];
+            let e = start
+                + rem_line
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                    .unwrap_or(rem_line.len());
             let mut next = e;
             if next < len {
                 next += if bytes[next] == b'\r' && next + 1 < len && bytes[next + 1] == b'\n' {
