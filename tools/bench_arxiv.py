@@ -559,6 +559,9 @@ def evaluate_one_paper(task: dict) -> dict:
         diag = parse_ferritex_diagnostics(ftx_run["stderr"], ftx_log)
 
         ftx_pages = pdf_page_count(ftx_pdf)
+        ftx_pdf_sha256 = (
+            hashlib.sha256(ftx_pdf.read_bytes()).hexdigest() if ftx_pdf.is_file() else None
+        )
         ftx_text = pdftotext_raw(ftx_pdf) if ftx_pages else None
         ftx_words_list = normalize_words(ftx_text) if ftx_text else []
 
@@ -581,6 +584,7 @@ def evaluate_one_paper(task: dict) -> dict:
                 "wall_ms": round(ftx_run["wall_ms"], 2),
                 "pdf_written": ftx_pages is not None and ftx_pages > 0,
                 "pages": ftx_pages,
+                "pdf_sha256": ftx_pdf_sha256,
                 "word_count": len(ftx_words_list),
                 **diag,
             },
