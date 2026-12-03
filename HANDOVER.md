@@ -1,180 +1,131 @@
 # Handover: continuing work on Ferritex
 
-Written 2026-12-02 for the next agent (Gemini) taking over from Claude. Read this file, then
-`README.md`, then skim `git log` (the commit bodies explain what changed, why, and what was
-measured). Everything below was measured on 2026-12-02 at commit `d3ea308` or later.
+Updated 2026-12-03 on `main`. Read this file, then `README.md`, then skim `git log` (commit
+bodies state what changed, why, and before → after measurements).
 
 ## 1. What this is and where it stands
 
 Ferritex is a TeX/LaTeX engine in Rust with no external crates (`crates/`, MIT licence,
 <https://github.com/boergens/ferritex>). The owner's goal: **extremely fast and full-featured**,
-with output that matches pdfTeX/pdflatex exactly, and edits recompiled in milliseconds.
+with output that matches pdfTeX/pdflatex closely, multi-core parallel compilation on large
+documents, and edits recompiled in milliseconds.
 
-Today:
+Measured on 2026-12-03 (Linux, release build):
 
 | Check | Result |
 |---|---|
 | TeX core vs pdfTeX (`crates/ferritex-layout/tests/texcore/`) | 363 of 365 small plain-TeX cases identical (known failures: `param_char_other`, `write_deferred`) |
 | Line breaking vs pdflatex (`tools/compare_linebreaks.py`) | 54 of 54 real paragraphs break identically at 390, 345, 250 and 200pt |
 | Math vs pdflatex (`crates/ferritex-layout/tests/math_positions.rs`) | 1031 pdfTeX glyphs reproduced within 0.05pt |
-| Article layout vs pdflatex (`tools/compare_words.py`) | title, authors, abstract (1 and 2 columns), sections, amsthm theorems and proofs, text symbols: every word at pdflatex's position to 0.05bp at 10/11/12pt |
-| 30-paper corpus (`ferritex corpus --count 30 --with-pdflatex`) | 12/30 papers pass the full comparison; page count equal in 29/30; incremental == cold in 30/30 |
-| `ferritex bench` (28-page document) | every check passes: same page count as pdflatex, text recall 1.000, incremental == cold 14/14 edits |
-| Speed | `ferritex build` of the bench document 67 ms (pdflatex: 505 ms for its two runs); inserting one word mid-document recompiles in 1.3 ms (cold: 21 ms) |
-| Real LaTeX | `ferritex initex pdflatex.ini` boots latex.ltx + expl3 in 11.3 s (pdfTeX: 4.2 s), 0.5 GB, 3.3 MB format; clean except three Greek hyphenation loaders |
+| Native LaTeX semantics vs pdflatex (`crates/ferritex-layout/tests/native_semantics.rs`) | 246 of 246 register, counter, box, `\settowidth` and `\phantom` checks match pdflatex + `incremental == cold` |
+| Class & `geometry` registers vs pdflatex (`ClassProfile`) | 132 of 136 class/option/package cases match all 11 layout registers within 0.02pt |
+| 30-paper synthetic corpus (`ferritex corpus --count 30 --with-pdflatex`) | **30 / 30 (100.0%) PASS**, 30/30 exact pages, 30/30 `incremental == cold` (layout & spans), median 19.5 ms (51× faster than pdflatex), worst edit+SVG 5.6 ms |
+| `ferritex bench` (28-page + 280-page monograph) | **8 / 8 PASS**: 28p CLI 44.0 ms (11.5× vs pdflatex), 14/14 `incremental == cold`, 28p SVG 1.3 ms; **280p monograph**: 293 ms parallel 2-pass compile, 18.4 ms PDF, 4.0 ms SVG, 1.5 ms SyncTeX |
+| 2,491 real arXiv + Hugging Face papers (`tools/bench_arxiv.py --pdflatex-sample 400`) | **Fidelity (`n=361` pdflatex refs):** strict pass **8/361 (2.2%)**, median recall/precision **0.918 / 0.930**, exact pages **98/361 (27.1%)** (**30.6%** on error-free builds), within ±1 page **198/361 (54.8%)** (**59.3%** on error-free builds). **Robustness (`n=2,491`):** **0 crashes**, **0 timeouts**, max wall **819 ms**, p50 **109.6 ms** (13.9× faster than pdflatex), zero-error **2,018/2,491 (81.0%)**, median **5** logged approximations/paper |
+| Real LaTeX format boot | `ferritex initex pdflatex.ini` boots `latex.ltx` + `expl3` in **9.9 s** (`FTXFMT07`, reload 13.8 ms) |
 
-Documents are typeset by a **native LaTeX layer** (about 260 LaTeX commands reimplemented in
-Rust in `crates/ferritex-vm/src/vm.rs`, plus emulations of amsmath, amsthm, graphicx,
-hyperref, natbib, siunitx, physics, a TikZ subset, ...). Running documents on the real
-`latex.ltx` and package files is the long-term direction (section 6).
+### Architectural direction (owner decisions, 2026-12-03)
 
-Live demo: <https://ferritex-live.pages.dev> (WebAssembly; a slider changes one `\vspace` and
-the document recompiles incrementally). See `demo/README.md`.
+1. **Keep the native Rust LaTeX layer for performance.** Do not interpret TeX Live `.sty`/`.cls`
+   macro packages at runtime and do not chase 8-bit `inputenc` byte hacks. Standard classes and
+   high-frequency packages (`amsmath`, `graphicx`, `hyperref`, `geometry`, `natbib`, `booktabs`,
+   `siunitx`, `tikz`, conference/journal classes, ...) are implemented natively in Rust under
+   `crates/ferritex-vm/src/vm/latex/`.
+2. **Execute paper-local `.sty`/`.cls`/`.tex` files through the VM.** Files inside the document's
+   own directory tree (`VirtualFileSystem::read_local_file`, never TeX Live trees) are loaded by
+   `vm/latex/local_files.rs` with `@` as a letter, option hooks, and cycle protection while native
+   handlers keep precedence for structural commands they own.
+3. **Measure fidelity honestly and count approximations.** Benchmark reports lead with strict
+   `pdflatex` fidelity (exact pages + ≥ 0.98 word LCS recall/precision with 0 errors), not the
+   zero-error build rate. Whenever the native layer knowingly does less than LaTeX, call
+   `vm.approximate(span, "<stable short name>")` (`Severity::Approximation`: written to `.log`,
+   counted in the CLI summary `N approximations`, and ranked by `tools/bench_arxiv.py`).
 
-## 2. Rules that kept this project healthy
+Live demo: <https://ferritex-live.pages.dev> (WebAssembly; see `demo/README.md`).
 
-1. **Measure against pdflatex; never trust memory of TeX's behaviour.** Before changing
-   layout, get the exact numbers from pdfTeX itself:
-   - `\showlists` / `\showbox` with `\showboxdepth=2 \showboxbreadth=1000` and
-     `max_print_line=3000 pdflatex ...` give every glue, kern and box of a page (this is how
-     the abstract, amsthm and `\twocolumn` spacing were matched exactly);
-   - `\typeout{\the\leftmargini}` and friends give register values;
-   - `tftopl <font>.tfm` gives TFM widths and lig/kern programs;
-   - read the real sources: `kpsewhich latex.ltx`, `article.cls`, `size10.clo`, `ot1cmr.fd`,
-     `ts1enc.def`, `amsthm.sty`; the woven `tex.web`/`pdftex.web` listings are at
-     `/usr/share/doc/texlive-doc/generic/knuth-pdf/{tex/tex.pdf,pdftex/pdftex.pdf}`
-     (`pdftotext` them and search; cite § numbers in code comments).
-   Then compare word positions (`tools/compare_words.py`) or glyph positions.
-2. **Cap memory for every run of the engine, a test binary, or a probe.** Some inputs are
-   deliberately unbounded (runaway macros in the limits tests, booting latex.ltx). Use
-   `systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=0 cargo test ...` and
-   `ulimit -v 4000000` (or a 4G scope) for single runs. An uncapped test binary once grew to
-   57 GiB and froze the machine's session for hours.
-3. **Commit only when `cargo test --release --workspace --no-fail-fast` passes** (gate the
-   commit on the test log; without `--no-fail-fast` one failing crate hides the rest). The
-   texcore test is a ratchet: when a known failure starts passing, remove it from
-   `known_failures.txt`.
-4. **Check incremental == cold** after anything touching the engine, VM state or checkpoints:
-   `crates/ferritex-layout/tests/incremental_fuzz.rs` (deeper runs:
-   `FERRITEX_FUZZ_STEPS=400 FERRITEX_FUZZ_SEED=7 cargo test --release -p ferritex-layout --test incremental_fuzz`),
-   plus the corpus and bench checks.
-5. **Commit messages:** a short subject, then a body saying what changed, why, and what was
-   measured (before → after). The commits so far end with a `Co-Authored-By:` line for the AI
-   model that wrote them; keep doing that with your own model name.
-6. **After script-generated edits, read `git diff` for removed lines.** A patch once deleted
-   four unrelated primitive handlers; a catch-all match arm kept it compiling.
-7. **Shared registries:** new primitives are appended at the end of `enum PrimId` in
-   `vm.rs` (update `PrimId::LAST`); engine-private eqtb registers (`CountReg::…` etc. in
-   `ferritex-core/src/eqtb.rs`) need a free slot below `TOTAL_SLOTS` (two branches once took
-   the same slot). Any change to what a format file stores needs `FORMAT_VERSION` bumped in
-   `ferritex-core/src/format.rs`.
+## 2. Rules that keep this project healthy
+
+1. **Measure against pdflatex; never trust memory of TeX's behaviour.** Extract exact numbers from
+   pdfTeX using `\showlists` / `\showbox` (`\showboxdepth=2 \showboxbreadth=1000`,
+   `max_print_line=3000 pdflatex ...`), `\typeout{\the\leftmargini}`, `tftopl <font>.tfm`, and
+   `tools/compare_words.py`. Read `latex.ltx`, `article.cls`, `size10.clo`, and woven `tex.web` /
+   `pdftex.web` (`/usr/share/doc/texlive-doc/generic/knuth-pdf/`).
+2. **Cap memory for every run of the engine, a test binary, or a probe.** Use
+   `systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=0 cargo test ...` and a `4G`
+   scope for single runs. All scoped multi-threading goes through `ferritex_core::parallel`
+   (`<= 12` process-wide background workers, `1 MiB` data-parallel stacks, synchronous fallback on
+   thread-spawn error) so tight `RLIMIT_AS` sandboxes never panic.
+3. **Commit only when `cargo test --release --workspace --no-fail-fast` passes with 0 warnings**
+   (and check `cargo build --release -p ferritex-wasm --target wasm32-unknown-unknown` when
+   touching `#[cfg(not(target_arch = "wasm32"))]` code; `cargo build --release` rebuilds the CLI).
+4. **Check `incremental == cold` and `parallel == serial`** after touching the engine, VM state,
+   or checkpoints: `incremental_fuzz`, `parallel_compile`, `native_semantics`, `bench`, and
+   `corpus --count 30 --with-pdflatex`.
+5. **Commit messages:** short subject, body stating what changed, why, and before → after
+   measurements, ending with `Co-Authored-By:`. After script-generated edits, read `git diff` for
+   unintended removals.
+6. **Shared registries:**
+   - Append new `PrimId` variants strictly at the end of `enum PrimId` in
+     `crates/ferritex-vm/src/vm/prims.rs` (update `PrimId::LAST`; `< 64` names per `PrimId`).
+   - Allocate engine-private registers in `crates/ferritex-core/src/eqtb.rs` above `4096` and
+     below `TOTAL_SLOTS <= HIGH_REG_BASE (8192)` — never inside the e-TeX user range `0..4096`.
+     Bump `FORMAT_VERSION` in `crates/ferritex-core/src/format.rs` whenever format contents change.
 
 ## 3. Build, test, measure
 
 ```sh
 cargo build --release                       # target/release/ferritex (cargo test does not rebuild it)
 cargo test --release --workspace --no-fail-fast
+cargo build --release -p ferritex-wasm --target wasm32-unknown-unknown
 target/release/ferritex build doc.tex [-o out.pdf] [--synctex] [--fmt x.rtexfmt]
-target/release/ferritex bench               # 28-page document: speed, incremental == cold, vs pdflatex
-target/release/ferritex corpus --count 30 --with-pdflatex --out-dir /tmp/c   # 30 generated papers vs pdflatex
-target/release/ferritex initex pdflatex.ini -o pdflatex.rtexfmt             # boot real LaTeX
-tools/compare_words.py target/release/ferritex doc.tex      # word positions vs pdflatex
-tools/compare_linebreaks.py target/release/ferritex         # line breaks vs pdflatex
+target/release/ferritex bench               # 28p + 280p monograph: speed, incremental == cold, vs pdflatex
+target/release/ferritex corpus --count 30 --with-pdflatex --out-dir /tmp/c
+target/release/ferritex initex pdflatex.ini -o pdflatex.rtexfmt
+tools/compare_words.py target/release/ferritex doc.tex
+tools/compare_linebreaks.py target/release/ferritex
+python3 tools/bench_arxiv.py --corpus-dir bench-data/arxiv --pdflatex-sample 400 --jobs 24 --out-dir bench-data/arxiv/latest-run
 ```
-
-TeX Live is needed (Debian paths `/usr/share/texlive`); CI (`.github/workflows/ci.yml`) runs on
-Ubuntu 24.04 with apt's TeX Live, which is older than the local one: compare results with that
-in mind. Useful test files: `texcore.rs` (pdfTeX differential cases in
-`tests/texcore/cases/*.txt`, expected output generated by `generate.py` with pdfTeX),
-`math_positions.rs` (+ `math_positions/generate.py` to re-record from pdflatex),
-`ligatures.rs`, `boxes.rs`, `limits.rs`, `diagnostics.rs`, `format_robustness.rs`,
-`incremental_fuzz.rs`, `crates/ferritex-pdf/tests/fonts.rs`.
-
-Profiling works: `perf record --call-graph dwarf` on a build with
-`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` in a separate `CARGO_TARGET_DIR`.
 
 ## 4. Map of the code
 
-Pipeline: **VM** (tokens, expansion, primitives, native LaTeX layer) emits `StomachCommand`s
-→ **engine** (`StomachBuilder`: paragraphs, page builder, floats) ships `ShippedPage`s →
-**PDF / SVG / SyncTeX** writers.
+Pipeline: **VM** (tokens, expansion, primitives, native LaTeX layer, local `.sty`/`.cls` loader)
+emits `StomachCommand`s → **engine** (`StomachBuilder` + checkpoint-sharded multi-core Pass 2)
+ships `ShippedPage`s → parallel **PDF / SVG / SyncTeX** writers.
 
 | Where | What |
 |---|---|
-| `ferritex-core/src/eqtb.rs` | equivalence table with copy-on-write pages, save stack, register slots, `MacroArena` |
-| `ferritex-core/src/format.rs` | format files (`FTXFMT06`), validation, dump-time macro compaction |
-| `ferritex-core/src/{scaled,latex_sizes,mprand,zlib,checkpoint,span}.rs` | TeX arithmetic; size10/11/12.clo tables; pdfTeX's random numbers; deflate; checkpoints; source spans |
-| `ferritex-fonts/src/lib.rs` | TFM/VF/PFB parsing, `FontSystem` (slots, LaTeX design sizes via `resolve`, `\fontdimen` arrays, `shared_font`) |
-| `ferritex-vm/src/lexer.rs` | input frames: files (line-based, as tex.web), token lists, macro text read in place |
-| `ferritex-vm/src/vm.rs` | the VM: expansion, conditionals, all primitives (`CORE_PRIMS`), the native LaTeX layer (`LATEX_PRIMS`, environments in `PrimId::BeginEnv`/`EndEnv`), INITEX/format build, macro GC |
-| `ferritex-vm/src/vm/scan.rs`, `vm/math.rs`, `tikz.rs` | number/dimension scanning (tex.web), math parser, TikZ subset |
-| `ferritex-layout/src/engine.rs` | `IncrementalEngine` (cold/incremental compiles, checkpoints, early cutoff, span shifting) and `StomachBuilder` (paragraphs, headings, title, abstract, theorems, floats, columns, page builder) |
-| `ferritex-layout/src/{linebreak,ligkern,boxes}.rs`, `math_layout/` | Knuth–Plass, TeX's main loop for ligatures/kerns and hyphenation reconstitution, list items, Appendix G math |
-| `ferritex-pdf/src/{lib,pdffonts,type1,glyphs}.rs` | PDF writer, Type 1 subsetting, glyph lookup by name, ToUnicode |
-| `ferritex-render/src/` | SVG (Latin Modern optical sizes), live-preview deltas, SyncTeX |
-| `ferritex-cli/src/{main,corpus,server}.rs` | CLI, corpus generator/reference comparison, development server |
-| `ferritex-wasm/`, `web/`, `demo/`, `editors/vscode-ferritex/` | WebAssembly ABI, browser studio, live demo, VS Code extension |
-
-Things that are easy to get wrong:
-- The VM and the engine share one `Eqtb`. When an environment ends, the VM closes its group
-  before the engine sees the returned command; end code that must run inside the group
-  (the abstract's last paragraph) uses the `__ferritex_endgroup` (`PrimId::DeferredEndGroup`)
-  pattern. Other environments have not been audited for this.
-- Checkpoints are taken only at safe points in outer vertical mode
-  (`StomachBuilder::at_safe_point`, `TexVm::in_outer_vertical_mode`). Checkpoint hashes ignore
-  source offsets (`hash_without_span_offsets`); spans in reused pages and checkpoints are
-  shifted by the edit (`shift_carryover_spans`). Keep absolute source positions out of
-  anything hashed for early cutoff.
-- Fonts: standard styles resolve to LaTeX's design-size TFMs (`FontSystem::resolve`); text
-  symbols come from OT1 (cmr), OMS/OML (cmsy/cmmi) or TS1 (tcrm…) as latex.ltx defines them.
-- With a format booted from real latex.ltx, native names win where the native layer
-  implements them (`register_latex_layer`, `NATIVE_MATH_NAMES`); mixing the two is fragile.
+| `ferritex-core/src/eqtb.rs` | COW equivalence table, save stack, dedicated private register slots (`4096..4608`), `MacroArena` |
+| `ferritex-core/src/format.rs` | Format files (`FTXFMT07`), validation, dump-time macro compaction |
+| `ferritex-core/src/parallel.rs` | Process-budgeted (`<= 12` workers), compact-stack, panic-free scoped parallelism (`par_chunks`, `par_work_steal`, `par_join`) |
+| `ferritex-core/src/{scaled,latex_sizes,mprand,zlib,graphics,checkpoint,span}.rs` | TeX arithmetic; `size10/11/12.clo`; random numbers; SSE2/parallel deflate & PNG/JPEG/PDF asset inspection; checkpoints; spans |
+| `ferritex-vfs/src/` | TeX Live `FTXTIX03` `ls-R` index, local-only file lookup (`read_local_file`), in-memory & asset bundles |
+| `ferritex-fonts/src/` | TFM/VF/PFB parsing, `FontSystem` (design sizes, virtual fonts, `\fontdimen`) |
+| `ferritex-vm/src/vm.rs` + `vm/{prims,command,dispatch,expand,macros,input,text,pdftex,tex_prims,scan,math}.rs` | Core TeX VM: expansion, conditionals, scanning, math parser, primitives, diagnostics (`Severity::Approximation`) |
+| `ferritex-vm/src/vm/latex/` | Native LaTeX layer split by topic: `registry`, `classes` (`ClassProfile`), `local_files`, `document`, `environments`, `text`, `floats`, `tables`, `algorithms`, `references`, `graphics`, `math_decls`, `programming`, `verbatim` |
+| `ferritex-layout/src/engine.rs` + `engine/{incremental,parallel,commands,paragraphs,tables,latex_blocks,pages,pack,geometry}.rs` | `IncrementalEngine`, checkpoint-sharded multi-core Pass-2 (`parallel.rs`), `StomachBuilder`, page builder, floats, rich `\maketitle` |
+| `ferritex-layout/src/{linebreak,ligkern,boxes}.rs`, `math_layout/` | Knuth–Plass, ligatures/kerns & hyphenation reconstitution, Appendix G math layout |
+| `ferritex-pdf/src/{lib,pdffonts,type1,glyphs,glyph_unicode}.rs` | Multi-core PDF writer: parallel XObject `/Resources` templates, two-phase parallel page stream building + compression, Type 1 subsetting, `ToUnicode` |
+| `ferritex-render/src/{lib,synctex}.rs` | Multi-core SVG rendering, live-preview deltas, parallel SyncTeX |
+| `ferritex-cli/`, `ferritex-wasm/` | CLI, synthetic corpus & reference comparison, dev server, WebAssembly C ABI |
 
 ## 5. Work queue (most valuable first)
 
-Each item names the evidence; verify fixes with the tools in section 3.
-
-1. **Remaining layout differences found in the corpus** (none of them math):
-   - `\vspace` in horizontal mode ends the paragraph; LaTeX uses `\vadjust` (a display after
-     it gets an extra empty line and the short skip; +5.4pt in bio-tables).
-   - Page glue is stretched on `\raggedbottom` pages (abstract body moves 4–11pt).
-   - Two-column float placement (ml-twocol/short: pdflatex puts Table 1 at the bottom of
-     column 1); LaTeX's float algorithm is only approximated.
-   - IEEEtran geometry off by 0.17/0.48pt and lines short (astro-ieeetran/long: 3 pages vs 2,
-     text recall 0.74); acmart: `\institution` undefined (pl-acmart recall about 0.8).
-   - `\setlength{\textwidth}{…}` in the preamble is ignored; `\noindent\begin{tabular}` lands
-     about 130pt to the right; algorithmic `\State \Return` gives blank numbered lines.
-   - The PDF writer places glyphs inside a run by the Type 1 `/Widths` instead of TFM widths
-     (up to 0.05pt drift at 10pt, more at 17pt); pdfTeX positions by TFM widths.
-2. **Math leftovers:** `\eqno`/`\leqno`/`\tag` contents are set as text, not math; class
-   options `leqno`/`fleqn`; siunitx units with µ, Å, °C, `\SIrange`/`\qtyrange`/`\numrange`/`\ang`;
-   `mu_to_sp` in `vm/scan.rs` uses the text quad (math layout itself converts correctly).
-3. **TeX core:** `param_char_other` (a `MacroDef` must remember its parameter character) and
-   `write_deferred` (needs real whatsits at `\shipout`); `\discretionary` sets only its
-   no-break text; `\pdfnoligatures` ignored; `\pdfmatch` (regex) returns -1; `\parshape`
-   reads as 0; table cells, list labels and equation numbers get no ligatures or kerns.
-4. **Speed of the real-LaTeX boot** (11.3 s vs 4.2 s): the profile is spread over token
-   fetching (`TexVm::next_raw_token`, `InputFrame::next_raw_token`, about 30%) and expansion;
-   allocation was reduced but did not change the time. Needs systematic work on the hot loop.
-5. **Run documents on real LaTeX** (section 6), then retire the native layer piece by piece.
-6. **Page builder:** `\insert` and `\output` routines in general; LaTeX's float placement.
-7. **Memory in long documents:** the macro arena is append-only during document runs (it is
-   collected only in INITEX, `maybe_collect_macros`); collecting it there would need the
-   checkpoints as roots.
-
-## 6. Open decision for the owner
-
-**Byte-level input.** pdfTeX reads files as bytes ("é" is two input characters, which LaTeX's
-`inputenc` reassembles); Ferritex reads UTF-8 characters, like XeTeX/LuaTeX. This does not
-affect documents on the native layer, but real LaTeX packages detect the engine type this
-way (the Greek hyphenation loaders already take the Unicode-engine branch during the boot).
-Recommendation given to the owner: read bytes exactly like pdfTeX when running real LaTeX.
-The owner had not answered when this was written; ask before building it.
-
-## 7. Practicalities
-
-- The demo is deployed to Cloudflare Pages (project `ferritex-live`) with the owner's
-  Cloudflare login; follow `demo/README.md` (build the wasm, `ferritex bundle`, run the slider
-  sweep in `demo/tools/wasmcheck.mjs`, then deploy). If you cannot deploy, leave it to the owner.
-- The owner wants to hear about anything that slowed you down (missing tools, unclear docs,
-  flaky steps) with a concrete suggested fix, and prefers being asked over workarounds.
+1. **Top ranked native-layer approximations (`wave5-unified/report.md` §2b):**
+   - Rich `tabular` layout (`TableRow` / `ColAlign` in `vm/command.rs` + `engine/tables.rs`):
+     vertical column rules `|` (961 papers), `\multirow` row spans (366 papers), partial
+     `\cline{i-j}` / `\cmidrule{i-j}` rules (357 papers), wrapped `p{..}`/`m{..}`/`b{..}`/`X`
+     paragraph cells (257 papers), multi-line cells (207 papers), and nested `tabular` (121 papers).
+   - True small-caps font metrics for `\textsc` (`cmcsc10`, 246 papers), `\resizebox`/`\rotatebox`
+     transform matrices on arbitrary boxes, running headers (`\pagestyle`/`\markboth`), and
+     `\tableofcontents`.
+2. **Remaining corpus/layout precision:**
+   - `\vspace` in horizontal mode (`\vadjust` semantics instead of ending paragraph).
+   - Position glyphs inside PDF runs by TFM widths when Type 1 `/Widths` drift by >0.02pt.
+   - Implicit `\clearpage` before `\chapter` in `report`/`book` (also gives parallel Pass 2
+     exact chapter phase-lock on `report`/`book` theses).
+3. **Math & TeX core leftovers:**
+   - Math-mode `\eqno`/`\leqno`/`\tag` + `leqno`/`fleqn` class options; `mu_to_sp` in `vm/scan.rs`.
+   - `texcore` ratchets `param_char_other` and `write_deferred`; full `\discretionary` pre/post text.
+4. **Portability & CI:**
+   - `kpsewhich` / `$TEXMF*` fallback in `ferritex-vfs` for non-Debian TeX Live layouts.
+   - Add `clippy` and `rustfmt` checks to `.github/workflows/ci.yml`.
