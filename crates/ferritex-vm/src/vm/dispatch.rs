@@ -313,12 +313,31 @@ impl<'a> TexVm<'a> {
             PrimId::Hspace => {
                 let star = self.consume_optional_star();
                 if star {
-                    self.approximate(span, "\\hspace*: non-discardable star ignored");
+                    let raw_arg = self.read_macro_arg();
+                    let mut seq = self.tokenize_tex_snippet("\\penalty 10000\\hspace{", span);
+                    seq.extend(raw_arg);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.in_hmode_hint = true;
+                    self.push_tokens(seq);
+                    Some(StomachCommand::InlineRule {
+                        width: Scaled::ZERO,
+                        height: Scaled::ZERO,
+                        depth: Scaled::ZERO,
+                        color_rgba: 0,
+                        span,
+                    })
+                } else {
+                    let arg = self.read_braced_or_word_text();
+                    let glue = self.parse_glue_from_str(&arg);
+                    self.in_hmode_hint = true;
+                    Some(StomachCommand::HSkip { glue, span })
                 }
-                let arg = self.read_braced_or_word_text();
-                let glue = self.parse_glue_from_str(&arg);
-                self.in_hmode_hint = true;
-                Some(StomachCommand::HSkip { glue, span })
             }
             PrimId::Hskip | PrimId::Mskip => {
                 let glue = if prim == PrimId::Mskip {
@@ -914,7 +933,7 @@ impl<'a> TexVm<'a> {
             PrimId::BibItem => {
                 let opt_lbl = self
                     .try_read_bracket_tokens()
-                    .map(|t| self.tokens_to_plain_text(&t));
+                    .map(|t| self.format_bibitem_label_tokens(&t));
                 let key = self.read_braced_or_word_text();
                 let kt = key.trim().to_string();
                 let next_id = self.citations.len() + 1;
@@ -1096,10 +1115,15 @@ impl<'a> TexVm<'a> {
             }
             PrimId::ResizeBox => self.prim_resize_box(cs_id, span),
             PrimId::UseTikzLibrary => {
-                // `\usetikzlibrary{positioning,calc}` / `\pgfplotsset{...}`: read raw macro arg so `#1` inside `.code` / `.style` is not expanded.
-                // No visible output of its own; TikZ pictures are approximated where drawn.
+                // `\usetikzlibrary{positioning,calc}` / `\pgfplotsset{...}` / `\tikzset{...}`:
+                // read raw macro arg so `#1` inside `.code` / `.style` is not expanded.
+                let name = self.bound_prim_name(cs_id).to_string();
                 let _ = self.try_read_bracket_tokens();
-                let _ = self.read_macro_arg();
+                let raw = self.read_macro_arg();
+                if name == "tikzset" {
+                    let kv = self.tokens_to_serialized_tex(&raw);
+                    self.append_preamble_tikz_style(&kv, span);
+                }
                 None
             }
             PrimId::HyperSetup => {
@@ -1109,7 +1133,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Href => {
-                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_raw_lstlisting_brackets();
                 let url = self.read_verbatim_url_arg(false);
                 let text = self.read_braced_or_word_text();
                 self.hyperref_cfg.enabled = true;
@@ -1765,11 +1789,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::CiteT | PrimId::CiteAuthor | PrimId::CiteYear => self.prim_cite_t(prim, span),
-            PrimId::SiNum | PrimId::SiUnit | PrimId::SiQty
-                if !self.in_math && !self.interner.resolve(cs_id).ends_with("range") =>
-            {
-                // siunitx sets numbers and units in math (`number-mode = math`,
-                // `unit-mode = math`), also in text.
+            PrimId::SiNum | PrimId::SiAng if !self.in_math => {
                 self.in_hmode_hint = true;
                 let formula = self.math_command_as_formula(cs_id, span);
                 Some(StomachCommand::InlineMath {
@@ -1777,6 +1797,126 @@ impl<'a> TexVm<'a> {
                     color_rgba: self.eqtb.color_rgba(),
                     span,
                 })
+            }
+            PrimId::SiUnit if !self.in_math => {
+                let opt = self.try_read_bracket_tokens();
+                let u_toks = self.read_macro_arg();
+                let u_exp = self.expand_zero_arg_macros(&u_toks);
+                if self.si_tokens_have_non_ot1_unit(&u_exp) {
+                    if opt.is_some_and(|t| !t.is_empty()) {
+                        self.approximate(span, "siunitx: local [...] options ignored");
+                    }
+                    let seq = self.build_si_qty_tokens(None, &u_exp, span);
+                    self.in_hmode_hint = true;
+                    self.push_tokens(seq);
+                    None
+                } else {
+                    let mut replay = Vec::new();
+                    if let Some(ot) = opt {
+                        replay.push(Token::new(
+                            TokenKind::Char {
+                                ch: '[',
+                                cat: CatCode::Other,
+                            },
+                            span,
+                        ));
+                        replay.extend(ot);
+                        replay.push(Token::new(
+                            TokenKind::Char {
+                                ch: ']',
+                                cat: CatCode::Other,
+                            },
+                            span,
+                        ));
+                    }
+                    replay.push(Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    ));
+                    replay.extend(u_toks);
+                    replay.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(replay);
+                    self.in_hmode_hint = true;
+                    let formula = self.math_command_as_formula(cs_id, span);
+                    Some(StomachCommand::InlineMath {
+                        formula,
+                        color_rgba: self.eqtb.color_rgba(),
+                        span,
+                    })
+                }
+            }
+            PrimId::SiQty
+                if !self.in_math && !self.interner.resolve(cs_id).ends_with("range") =>
+            {
+                let opt = self.try_read_bracket_tokens();
+                let v_toks = self.read_macro_arg();
+                let u_toks = self.read_macro_arg();
+                let u_exp = self.expand_zero_arg_macros(&u_toks);
+                if self.si_tokens_have_non_ot1_unit(&u_exp) {
+                    if opt.is_some_and(|t| !t.is_empty()) {
+                        self.approximate(span, "siunitx: local [...] options ignored");
+                    }
+                    let seq = self.build_si_qty_tokens(Some(&v_toks), &u_exp, span);
+                    self.in_hmode_hint = true;
+                    self.push_tokens(seq);
+                    None
+                } else {
+                    let mut replay = Vec::new();
+                    if let Some(ot) = opt {
+                        replay.push(Token::new(
+                            TokenKind::Char {
+                                ch: '[',
+                                cat: CatCode::Other,
+                            },
+                            span,
+                        ));
+                        replay.extend(ot);
+                        replay.push(Token::new(
+                            TokenKind::Char {
+                                ch: ']',
+                                cat: CatCode::Other,
+                            },
+                            span,
+                        ));
+                    }
+                    let open_b = Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    );
+                    let close_b = Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    );
+                    replay.push(open_b);
+                    replay.extend(v_toks);
+                    replay.push(close_b);
+                    replay.push(open_b);
+                    replay.extend(u_toks);
+                    replay.push(close_b);
+                    self.push_tokens(replay);
+                    self.in_hmode_hint = true;
+                    let formula = self.math_command_as_formula(cs_id, span);
+                    Some(StomachCommand::InlineMath {
+                        formula,
+                        color_rgba: self.eqtb.color_rgba(),
+                        span,
+                    })
+                }
             }
             PrimId::SiNum => {
                 let _ = self.try_read_bracket_tokens();
@@ -1879,25 +2019,38 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::NewCounter => {
-                let name = self.bound_prim_name(cs_id);
+                let name = self.bound_prim_name(cs_id).to_string();
                 let _ = self.consume_optional_star();
                 if name == "newcounter" {
                     let cname = self.read_braced_or_word_text();
-                    let within = self.try_read_bracket_tokens();
+                    let within = self
+                        .try_read_bracket_tokens()
+                        .map(|t| self.tokens_to_plain_text(&t));
                     let _ = self.ensure_latex_counter(cname.trim());
-                    if within.is_some() {
-                        self.approximate(span, "\\newcounter: reset-within ignored");
+                    if let Some(w) = within {
+                        let wt = w.trim();
+                        if wt == "section" {
+                            self.set_counter_within_section(cname.trim(), true);
+                        } else if !wt.is_empty() {
+                            self.approximate(span, "\\newcounter: reset-within ignored");
+                        }
                     }
                 } else {
                     let _ = self.try_read_bracket_tokens();
-                    let _c1 = self.read_braced_or_word_text();
-                    if name != "counterwithout" {
-                        let _c2 = self.read_braced_or_word_text();
+                    let c1 = self.read_braced_or_word_text();
+                    let c2 = if name != "counterwithout" {
+                        self.read_braced_or_word_text()
                     } else if self.peek_is_begin_group() {
-                        let _c2 = self.read_braced_or_word_text();
+                        self.read_braced_or_word_text()
+                    } else {
+                        String::from("section")
+                    };
+                    if c2.trim() == "section" {
+                        self.set_counter_within_section(c1.trim(), name != "counterwithout");
+                    } else {
+                        let what = format!("\\{name}: ignored");
+                        self.approximate(span, what);
                     }
-                    let what = format!("\\{name}: ignored");
-                    self.approximate(span, what);
                 }
                 None
             }
@@ -1936,25 +2089,89 @@ impl<'a> TexVm<'a> {
             }
             PrimId::LatexNoopZero => {
                 let name = self.bound_prim_name(cs_id);
-                if name == "urlprefix" {
-                    self.in_hmode_hint = true;
-                    self.push_tokens(Self::str_to_other_tokens("URL ", span));
+                match name {
+                    "urlprefix" => {
+                        self.in_hmode_hint = true;
+                        self.push_tokens(Self::str_to_other_tokens("URL ", span));
+                        return None;
+                    }
+                    "sloppy" => {
+                        let em = self.fonts.em_quad(self.eqtb.font());
+                        self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                        self.eqtb.set_dimen(
+                            DimenReg::EMERGENCY_STRETCH,
+                            Scaled::from_sp(em.sp().saturating_mul(3)),
+                            false,
+                        );
+                        self.eqtb
+                            .set_dimen(DimenReg::HFUZZ, Scaled::from_pt_f64(0.5), false);
+                        self.eqtb
+                            .set_dimen(DimenReg::VFUZZ, Scaled::from_pt_f64(0.5), false);
+                        return None;
+                    }
+                    "fussy" => {
+                        self.eqtb.set_count(CountReg::TOLERANCE, 200, false);
+                        self.eqtb
+                            .set_dimen(DimenReg::EMERGENCY_STRETCH, Scaled::ZERO, false);
+                        self.eqtb
+                            .set_dimen(DimenReg::HFUZZ, Scaled::from_pt_f64(0.1), false);
+                        self.eqtb
+                            .set_dimen(DimenReg::VFUZZ, Scaled::from_pt_f64(0.1), false);
+                        return None;
+                    }
+                    "strut" => {
+                        let bs = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+                        let b = if bs.sp() > 0 {
+                            bs
+                        } else {
+                            Scaled::from_pt_int(12)
+                        };
+                        let h = Scaled::from_sp(((b.sp() as i64) * 7 / 10) as i32);
+                        let d = b - h;
+                        self.in_hmode_hint = true;
+                        return Some(StomachCommand::InlineRule {
+                            width: Scaled::ZERO,
+                            height: h,
+                            depth: d,
+                            color_rgba: 0,
+                            span,
+                        });
+                    }
+                    "mathstrut" => {
+                        let sz = self.eqtb.font().size_sp;
+                        let h = Scaled::from_sp(((sz.sp() as i64) * 3 / 4) as i32);
+                        let d = Scaled::from_sp(((sz.sp() as i64) / 4) as i32);
+                        self.in_hmode_hint = true;
+                        return Some(StomachCommand::InlineRule {
+                            width: Scaled::ZERO,
+                            height: h,
+                            depth: d,
+                            color_rgba: 0,
+                            span,
+                        });
+                    }
+                    "null" => {
+                        self.in_hmode_hint = true;
+                        self.push_scantokens_str("\\hbox{}", span);
+                        return None;
+                    }
+                    "leavevmode" => {
+                        self.in_hmode_hint = true;
+                        return None;
+                    }
+                    _ => {}
                 }
                 // The rest have no visible effect here (defaults, IEEEtran/ulem switches) or are
                 // approximations:
                 let approx = match name {
                     "tableofcontents" | "listoffigures" | "listoftables" => "list not generated",
-                    "strut" | "mathstrut" => "strut dropped",
-                    "null" => "empty box dropped",
                     "doublespacing" | "onehalfspacing" => "line spacing not changed",
-                    "sloppy" => "line-breaking tolerance not changed",
                     "linenumbers" => "line numbers not printed",
                     "balance" | "flushend" => "last-page columns not balanced",
                     "frontmatter" | "mainmatter" | "backmatter" => "page numbering/clearing ignored",
                     "restoregeometry" => "ignored",
                     "ContinuedFloat" => "float counter still stepped",
                     "LinesNumbered" | "SetAlgoLined" => "algorithm2e style ignored",
-                    "leavevmode" if !self.in_hmode_hint => "paragraph not started",
                     _ => "",
                 };
                 if !approx.is_empty() {
@@ -1964,13 +2181,27 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::LatexNoopOptOneArg => {
-                let name = self.bound_prim_name(cs_id);
+                let name = self.bound_prim_name(cs_id).to_string();
                 let _ = self.consume_optional_star();
-                let _ = self.try_read_bracket_tokens();
+                let opt_toks = self.try_read_bracket_tokens();
+                if matches!(name.as_str(), "linebreak" | "nolinebreak") {
+                    let level = opt_toks
+                        .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<i32>().ok())
+                        .unwrap_or(4);
+                    let mag = match level {
+                        0 => 0,
+                        1 => 51,
+                        2 => 151,
+                        3 => 301,
+                        _ => 10_000,
+                    };
+                    let penalty = if name == "linebreak" { -mag } else { mag };
+                    return Some(StomachCommand::HPenalty { penalty });
+                }
                 let mut arg = String::new();
                 if !matches!(
-                    name,
-                    "allowdisplaybreaks" | "displaybreak" | "linebreak" | "nolinebreak" | "nopagebreak"
+                    name.as_str(),
+                    "allowdisplaybreaks" | "displaybreak" | "nopagebreak"
                 ) {
                     let toks = self.read_macro_arg();
                     arg = self.tokens_to_plain_text(&toks).trim().to_string();
@@ -1978,7 +2209,7 @@ impl<'a> TexVm<'a> {
                 // Legitimately invisible: \nocite (the .bbl lists the entries),
                 // \DeclareGraphicsExtensions, TikZ/pgfplots style sets (pictures are approximated
                 // where drawn), \selectlanguage{english}.
-                let approx = match name {
+                let approx = match name.as_str() {
                     "pagestyle" | "thispagestyle" if arg != "plain" => "page style ignored",
                     "pagenumbering" if arg != "arabic" => "numbering style ignored",
                     "fancyhf" | "fancyhead" | "fancyfoot" | "lhead" | "chead" | "rhead"
@@ -1987,7 +2218,6 @@ impl<'a> TexVm<'a> {
                     "setlist" => "list layout ignored",
                     "setstretch" if arg != "1" => "line spacing not changed",
                     "todo" => "note dropped",
-                    "linebreak" => "line break not forced",
                     "allowdisplaybreaks" | "displaybreak" => "display page breaks not allowed",
                     "enlargethispage" => "page not enlarged",
                     "floatstyle" | "restylefloat" | "RestyleAlgo" => "float style ignored",
@@ -2003,14 +2233,26 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::LatexNoopTwoArgs => {
-                let name = self.bound_prim_name(cs_id);
+                let name = self.bound_prim_name(cs_id).to_string();
                 let _ = self.consume_optional_star();
-                let _ = self.read_macro_arg();
-                let _ = self.try_read_bracket_tokens();
-                let _ = self.try_read_bracket_tokens();
+                let first = self.read_macro_arg();
+                let opt1 = self.try_read_bracket_tokens();
+                let opt2 = self.try_read_bracket_tokens();
                 let second = self.read_macro_arg();
+                if name == "newcolumntype" {
+                    let col_s = self.tokens_to_plain_text(&first);
+                    if let Some(col_ch) = col_s.trim().chars().next() {
+                        let nargs = opt1
+                            .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<u8>().ok())
+                            .unwrap_or(0);
+                        let opt_def = opt2.map(|t| self.tokens_to_serialized_tex(&t));
+                        let spec_body = self.tokens_to_serialized_tex(&second);
+                        self.register_custom_columntype(col_ch, nargs, opt_def, &spec_body);
+                    }
+                    return None;
+                }
                 if matches!(
-                    name,
+                    name.as_str(),
                     "DeclareGraphicsRule" | "addcontentsline" | "newfloat" | "crefname" | "Crefname"
                 ) {
                     let _ = self.read_macro_arg();
@@ -2019,11 +2261,10 @@ impl<'a> TexVm<'a> {
                     }
                 }
                 // Invisible: \PassOptionsTo*, \DeclareGraphicsRule, \addcontentsline (no ToC).
-                let approx = match name {
+                let approx = match name.as_str() {
                     "foreignlanguage" if !second.is_empty() => "text dropped",
                     "crefname" | "Crefname" => "reference name ignored",
                     "markboth" => "running header dropped",
-                    "newcolumntype" => "column type not defined",
                     "newfloat" => "float type not defined",
                     n if n.starts_with("SetKw") => "algorithm2e keyword not defined",
                     _ => "",
@@ -2264,7 +2505,7 @@ impl<'a> TexVm<'a> {
                 }
                 None
             }
-            PrimId::PictureCmd => self.prim_picture_cmd(cs_id),
+            PrimId::PictureCmd => self.prim_picture_cmd(cs_id, span),
             PrimId::CenterDecl => self.prim_center_decl(cs_id, span),
             PrimId::QedCmd => self.prim_qed_cmd(cs_id, span),
             PrimId::AllocReg => self.handle_alloc_reg(cs_id),

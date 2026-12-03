@@ -1474,10 +1474,15 @@ impl<'a> TexVm<'a> {
                     "textcelsius" => '\u{2103}',
                     _ => '\u{00b0}',
                 };
+                let font = if name == "textmu" {
+                    self.ts1_font()
+                } else {
+                    self.eqtb.font()
+                };
                 self.in_hmode_hint = true;
                 return Some(StomachCommand::Char {
                     ch,
-                    font: self.eqtb.font(),
+                    font,
                     color_rgba: self.eqtb.color_rgba(),
                     span,
                 });
@@ -1869,6 +1874,7 @@ impl<'a> TexVm<'a> {
             }
             "thebibliography" => {
                 let _widest = self.read_braced_or_word_text();
+                self.rebind_at_empty_non_long();
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::SectionHeading {
                     level: 1,
@@ -2741,7 +2747,8 @@ impl<'a> TexVm<'a> {
                             _ => out.push(inner),
                         }
                     }
-                    return Some(self.tokens_to_plain_text(&out));
+                    let exp = self.expand_zero_arg_macros(&out);
+                    return Some(self.tokens_to_plain_text(&exp));
                 }
                 _ => {
                     skipped.push(tok);

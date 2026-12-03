@@ -183,10 +183,98 @@ impl<'a> TexVm<'a> {
             }
             "smartqed" | "FloatBarrier" | "@fb@secFB" => {}
             "shortstack" => {
-                let _ = self.try_read_bracket_tokens();
+                let pos_opt = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t).trim().to_string())
+                    .unwrap_or_else(|| String::from("c"));
                 let body = self.read_macro_arg();
-                self.approximate(span, "\\shortstack: set inline instead of stacked box");
-                self.push_tokens(body);
+                // Split `body` at top-level `\\` / `\cr` / `\newline` and build a TeX `\vbox`
+                // with `\lineskip 3pt` (`latex.ltx` `\@ishortstack`: `\vbox{\baselineskip-1pt\lineskip 3pt...}`).
+                let mut rows: Vec<Vec<Token>> = vec![Vec::new()];
+                let mut d = 0i32;
+                let mut bi = 0usize;
+                while bi < body.len() {
+                    let t = body[bi];
+                    bi += 1;
+                    match t.kind {
+                        TokenKind::Char {
+                            cat: CatCode::BeginGroup,
+                            ..
+                        } => {
+                            d += 1;
+                            rows.last_mut().unwrap().push(t);
+                        }
+                        TokenKind::Char {
+                            cat: CatCode::EndGroup,
+                            ..
+                        } => {
+                            d = (d - 1).max(0);
+                            rows.last_mut().unwrap().push(t);
+                        }
+                        TokenKind::ControlSeq(cid)
+                            if d == 0
+                                && matches!(self.interner.resolve(cid), "\\" | "cr" | "newline") =>
+                        {
+                            // Skip optional `*` and `[<dimen>]` after `\\`
+                            while bi < body.len()
+                                && matches!(
+                                    body[bi].kind,
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    }
+                                )
+                            {
+                                bi += 1;
+                            }
+                            if bi < body.len()
+                                && matches!(body[bi].kind, TokenKind::Char { ch: '*', .. })
+                            {
+                                bi += 1;
+                            }
+                            if bi < body.len()
+                                && matches!(body[bi].kind, TokenKind::Char { ch: '[', .. })
+                            {
+                                while bi < body.len() {
+                                    let t2 = body[bi];
+                                    bi += 1;
+                                    if matches!(t2.kind, TokenKind::Char { ch: ']', .. }) {
+                                        break;
+                                    }
+                                }
+                            }
+                            rows.push(Vec::new());
+                        }
+                        _ => rows.last_mut().unwrap().push(t),
+                    }
+                }
+                let align_ch = pos_opt.chars().next().unwrap_or('c');
+                let mut out = self.tokenize_tex_snippet("{\\dimen0=0pt ", span);
+                for r in &rows {
+                    out.extend(self.tokenize_tex_snippet("\\setbox0=\\hbox{", span));
+                    out.extend(r.iter().copied());
+                    out.extend(
+                        self.tokenize_tex_snippet("}\\ifdim \\wd0>\\dimen0 \\dimen0=\\wd0\\fi ", span),
+                    );
+                }
+                out.extend(self.tokenize_tex_snippet(
+                    "\\vbox{\\baselineskip -1pt\\lineskip 3pt\\lineskiplimit 16383pt",
+                    span,
+                ));
+                for r in rows {
+                    out.extend(self.tokenize_tex_snippet("\\hbox to \\dimen0{", span));
+                    if align_ch != 'l' {
+                        out.extend(self.tokenize_tex_snippet("\\hss ", span));
+                    }
+                    out.extend(r);
+                    if align_ch != 'r' {
+                        out.extend(self.tokenize_tex_snippet("\\hss ", span));
+                    }
+                    out.extend(self.tokenize_tex_snippet("}", span));
+                }
+                out.extend(self.tokenize_tex_snippet("}}", span));
+                self.in_hmode_hint = true;
+                self.push_tokens(out);
             }
             "ding" => {
                 let n_s = self.read_braced_or_word_text();
@@ -426,10 +514,37 @@ impl<'a> TexVm<'a> {
                 }
             }
             "numrange" => {
-                let _ = self.try_read_bracket_tokens();
-                let a = self.read_braced_or_word_text();
-                let b = self.read_braced_or_word_text();
-                self.push_tex_snippet(&format!("{}--{}", a.trim(), b.trim()), span);
+                if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "siunitx: local [...] options ignored");
+                }
+                let a = self.read_macro_arg();
+                let b = self.read_macro_arg();
+                let num_id = self.interner.intern("num");
+                let open_b = Token::new(
+                    TokenKind::Char {
+                        ch: '{',
+                        cat: CatCode::BeginGroup,
+                    },
+                    span,
+                );
+                let close_b = Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                );
+                let mut out = Vec::with_capacity(a.len() + b.len() + 10);
+                out.push(Token::new(TokenKind::ControlSeq(num_id), span));
+                out.push(open_b);
+                out.extend(a);
+                out.push(close_b);
+                out.extend(Self::str_to_tokens(" to ", span));
+                out.push(Token::new(TokenKind::ControlSeq(num_id), span));
+                out.push(open_b);
+                out.extend(b);
+                out.push(close_b);
+                self.push_tokens(out);
             }
             _ => {
                 let _ = self.read_macro_arg();

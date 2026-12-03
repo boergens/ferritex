@@ -216,7 +216,8 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn parse_latex_tabular(&mut self, col_spec: &str, target_env: &str) -> (Vec<ColAlign>, Vec<TableRow>) {
-        let expanded_spec = Self::expand_repeat_col_spec(col_spec);
+        let custom_expanded = self.expand_custom_columntypes(col_spec);
+        let expanded_spec = Self::expand_repeat_col_spec(&custom_expanded);
         let mut spec_approx: Vec<&'static str> = Vec::new();
         let mut col_aligns = Vec::new();
         let mut col_templates: Vec<(Vec<Token>, Vec<Token>, ColAlign)> = Vec::new();
@@ -287,15 +288,61 @@ impl<'a> TexVm<'a> {
                     col_aligns.push(align);
                     col_templates.push((core::mem::take(&mut pending_pre), Vec::new(), align));
                 }
-                '@' | '!' | 'w' | 'W' | 'D' | 'S' => {
-                    let arg = read_braced_str(&mut chars);
-                    spec_approx.push(match ch {
-                        '@' if arg.as_deref().is_some_and(|a| a.trim().is_empty()) => {
-                            "tabular: @{} column padding removal ignored"
+                '@' | '!' => {
+                    if let Some(arg) = read_braced_str(&mut chars) {
+                        if arg.trim().is_empty() {
+                            if ch == '@' {
+                                spec_approx.push("tabular: @{} column padding removal ignored");
+                            }
+                        } else {
+                            let toks = self.tokenize_tex_snippet(&arg, span);
+                            if !toks.is_empty() {
+                                has_template_tokens = true;
+                                if let Some(last) = col_templates.last_mut() {
+                                    last.1.extend(toks);
+                                } else {
+                                    pending_pre.extend(toks);
+                                }
+                            }
                         }
-                        '@' | '!' => "tabular: @{...}/!{...} inter-column material dropped",
-                        _ => "tabular: w/W/D/S column dropped from the spec",
-                    });
+                    }
+                }
+                'w' | 'W' | 'D' | 'S' => {
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                    if ch == 'S' && chars.peek() == Some(&'[') {
+                        chars.next();
+                        let mut bd = 1i32;
+                        for c2 in chars.by_ref() {
+                            if c2 == '[' {
+                                bd += 1;
+                            } else if c2 == ']' {
+                                bd -= 1;
+                                if bd == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if matches!(ch, 'w' | 'W') {
+                        // array.sty: `w{align}{width}` or `w{width}`
+                        let _ = read_braced_str(&mut chars);
+                        let _ = read_braced_str(&mut chars);
+                    } else {
+                        let _ = read_braced_str(&mut chars);
+                    }
+                    if ch == 'D' {
+                        let _ = read_braced_str(&mut chars);
+                        let _ = read_braced_str(&mut chars);
+                    }
+                    if ch == 'S' {
+                        col_aligns.push(ColAlign::Right);
+                        col_templates.push((core::mem::take(&mut pending_pre), Vec::new(), ColAlign::Right));
+                    } else {
+                        col_aligns.push(ColAlign::Center);
+                        col_templates.push((core::mem::take(&mut pending_pre), Vec::new(), ColAlign::Center));
+                        spec_approx.push("tabular: w/W/D column width/decimal alignment approximated");
+                    }
                 }
                 '|' => spec_approx.push("tabular: vertical rules dropped"),
                 '{' => {
@@ -452,9 +499,13 @@ impl<'a> TexVm<'a> {
                         )
                     }) {
                         if let TokenKind::ControlSeq(id) = clean_cell[first_non_sp].kind {
-                            if vm.interner.resolve(id) == "omit" {
+                            let cname = vm.interner.resolve(id);
+                            if cname == "omit" {
                                 omitted = true;
                                 clean_cell.remove(first_non_sp);
+                            } else if cname == "multicolumn" {
+                                // `\multicolumn` begins with `\omit`, bypassing column templates.
+                                omitted = true;
                             }
                         }
                     }
@@ -543,17 +594,54 @@ impl<'a> TexVm<'a> {
                             {
                                 i += 1;
                             }
-                            // Skip optional `[2pt]` after `\\`
+                            while i < tokens.len()
+                                && matches!(
+                                    tokens[i].kind,
+                                    TokenKind::Char {
+                                        cat: CatCode::Space,
+                                        ..
+                                    }
+                                )
+                            {
+                                i += 1;
+                            }
+                            // Apply optional `[<dimen>]` row depth spacing after `\\`
                             if i < tokens.len()
                                 && matches!(tokens[i].kind, TokenKind::Char { ch: '[', .. })
                             {
-                                self.approximate(tok.span, "tabular: extra row space \\\\[...] dropped");
+                                i += 1;
+                                let mut dim_toks = Vec::new();
                                 while i < tokens.len() {
                                     let t2 = tokens[i];
                                     i += 1;
                                     if matches!(t2.kind, TokenKind::Char { ch: ']', .. }) {
                                         break;
                                     }
+                                    dim_toks.push(t2);
+                                }
+                                let exp = self.expand_token_vec(dim_toks);
+                                let extra = self.parse_dimen_from_str(&self.tokens_to_serialized_tex(&exp));
+                                if extra > Scaled::ZERO {
+                                    if let Some(TableRow::Cells(last_cells)) = rows.last_mut() {
+                                        if let Some(last_cell) = last_cells.last_mut() {
+                                            last_cell.segments.push(TableCellSegment::Math(
+                                                crate::math_ast::MathFormula {
+                                                    list: vec![crate::math_ast::MathItem::noad(
+                                                        crate::math_ast::NoadKind::Ord,
+                                                        crate::math_ast::MathField::Strut {
+                                                            width: Scaled::ZERO,
+                                                            height: Scaled::ZERO,
+                                                            depth: Scaled::from_pt_f64(2.8) + extra,
+                                                        },
+                                                        tok.span,
+                                                    )],
+                                                    env: self.math_env(),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                } else if extra < Scaled::ZERO {
+                                    self.approximate(tok.span, "tabular: extra row space \\\\[...] dropped");
                                 }
                             }
                         }
@@ -561,6 +649,7 @@ impl<'a> TexVm<'a> {
                         | "svhline" | "botrule" | "colrule" | "topline" | "midline"
                         | "bottomline" | "firsthline" | "lasthline" => {
                             flush_cells(self, &mut cur_cells, &mut rows, templates);
+                            let mut custom_thick: Option<Scaled> = None;
                             if matches!(name.as_str(), "toprule" | "midrule" | "bottomrule") {
                                 while i < tokens.len()
                                     && matches!(
@@ -576,30 +665,40 @@ impl<'a> TexVm<'a> {
                                 if i < tokens.len()
                                     && matches!(tokens[i].kind, TokenKind::Char { ch: '[', .. })
                                 {
+                                    i += 1;
+                                    let mut wt = Vec::new();
                                     while i < tokens.len() {
                                         let t2 = tokens[i];
                                         i += 1;
                                         if matches!(t2.kind, TokenKind::Char { ch: ']', .. }) {
                                             break;
                                         }
+                                        wt.push(t2);
+                                    }
+                                    let exp = self.expand_token_vec(wt);
+                                    let parsed = self.parse_dimen_from_str(&self.tokens_to_serialized_tex(&exp));
+                                    if parsed > Scaled::ZERO {
+                                        custom_thick = Some(parsed);
                                     }
                                 }
                             }
-                            let thick = if matches!(
-                                name.as_str(),
-                                "toprule" | "bottomrule" | "topline" | "bottomline"
-                            ) {
-                                Scaled::from_pt_f64(0.8)
-                            } else {
-                                Scaled::from_pt_f64(0.45)
-                            };
+                            let thick = custom_thick.unwrap_or_else(|| {
+                                if matches!(
+                                    name.as_str(),
+                                    "toprule" | "bottomrule" | "topline" | "bottomline"
+                                ) {
+                                    Scaled::from_pt_f64(0.8)
+                                } else {
+                                    Scaled::from_pt_f64(0.45)
+                                }
+                            });
                             rows.push(TableRow::Rule { thickness: thick });
                         }
                         "cline" | "cmidrule" | "specialrule" | "addlinespace" | "Xhline"
                         | "@xhline" | "heavyrule" | "hlineB" | "clineB" | "Xcline"
                         | "cdashline" => {
                             flush_cells(self, &mut cur_cells, &mut rows, templates);
-                            let skip_delim = |tokens: &[Token], i: &mut usize, open: char, close: char| {
+                            let take_delim = |tokens: &[Token], i: &mut usize, open: char, close: char| -> Option<Vec<Token>> {
                                 while *i < tokens.len()
                                     && matches!(tokens[*i].kind, TokenKind::Char { cat: CatCode::Space, .. })
                                 {
@@ -609,23 +708,28 @@ impl<'a> TexVm<'a> {
                                     && matches!(tokens[*i].kind, TokenKind::Char { ch, .. } if ch == open)
                                 {
                                     *i += 1;
+                                    let mut inner = Vec::new();
                                     while *i < tokens.len() {
                                         let t2 = tokens[*i];
                                         *i += 1;
                                         if matches!(t2.kind, TokenKind::Char { ch, .. } if ch == close) {
                                             break;
                                         }
+                                        inner.push(t2);
                                     }
+                                    return Some(inner);
                                 }
+                                None
                             };
-                            skip_delim(tokens, &mut i, '[', ']');
-                            skip_delim(tokens, &mut i, '(', ')');
-                            let skip_brace = |vm: &Self, tokens: &[Token], i: &mut usize| {
+                            let opt_brack = take_delim(tokens, &mut i, '[', ']');
+                            let _ = take_delim(tokens, &mut i, '(', ')');
+                            let take_brace = |vm: &Self, tokens: &[Token], i: &mut usize| -> Vec<Token> {
                                 while *i < tokens.len()
                                     && matches!(tokens[*i].kind, TokenKind::Char { cat: CatCode::Space, .. })
                                 {
                                     *i += 1;
                                 }
+                                let mut inner = Vec::new();
                                 if *i < tokens.len() && vm.is_begin_group_token(&tokens[*i]) {
                                     *i += 1;
                                     let mut d = 1i32;
@@ -634,27 +738,84 @@ impl<'a> TexVm<'a> {
                                         *i += 1;
                                         if vm.is_begin_group_token(&nt) {
                                             d += 1;
+                                            inner.push(nt);
                                         } else if vm.is_end_group_token(&nt) {
                                             d -= 1;
+                                            if d > 0 {
+                                                inner.push(nt);
+                                            }
+                                        } else {
+                                            inner.push(nt);
                                         }
                                     }
                                 }
+                                inner
                             };
-                            let what = match name.as_str() {
-                                "addlinespace" => "\\addlinespace: space dropped",
-                                "cline" | "cmidrule" | "cdashline" | "Xcline" | "clineB" => {
-                                    "\\cline/\\cmidrule: partial rule drawn across the table"
+                            if name == "addlinespace" {
+                                let add_w = match opt_brack {
+                                    Some(bt) => {
+                                        let exp = self.expand_token_vec(bt);
+                                        self.parse_dimen_from_str(&self.tokens_to_serialized_tex(&exp))
+                                    }
+                                    None => Scaled::from_sp(self.fonts.em_quad(self.eqtb.font()).sp() / 2),
+                                };
+                                if add_w > Scaled::ZERO {
+                                    if let Some(TableRow::Cells(last_cells)) = rows.last_mut() {
+                                        if let Some(last_cell) = last_cells.last_mut() {
+                                            last_cell.segments.push(TableCellSegment::Math(
+                                                crate::math_ast::MathFormula {
+                                                    list: vec![crate::math_ast::MathItem::noad(
+                                                        crate::math_ast::NoadKind::Ord,
+                                                        crate::math_ast::MathField::Strut {
+                                                            width: Scaled::ZERO,
+                                                            height: Scaled::ZERO,
+                                                            depth: Scaled::from_pt_f64(2.8) + add_w,
+                                                        },
+                                                        tok.span,
+                                                    )],
+                                                    env: self.math_env(),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                } else if add_w < Scaled::ZERO {
+                                    self.approximate(tok.span, "\\addlinespace: space dropped");
                                 }
-                                _ => "\\specialrule/\\Xhline: rule thickness approximated",
-                            };
-                            self.approximate(tok.span, what);
-                            if name != "addlinespace" {
-                                skip_brace(self, tokens, &mut i);
+                            } else if matches!(
+                                name.as_str(),
+                                "Xhline" | "@xhline" | "heavyrule" | "hlineB" | "specialrule"
+                            ) {
+                                let b1 = take_brace(self, tokens, &mut i);
+                                let e1 = self.expand_token_vec(b1);
+                                let s1 = self.tokens_to_serialized_tex(&e1);
+                                let thick = if name == "hlineB" {
+                                    let mult = s1.trim().parse::<f64>().unwrap_or(2.0).clamp(0.25, 20.0);
+                                    Scaled::from_pt_f64(0.4 * mult)
+                                } else {
+                                    let parsed = self.parse_dimen_from_str(&s1);
+                                    if parsed > Scaled::ZERO {
+                                        parsed
+                                    } else {
+                                        Scaled::from_pt_f64(0.8)
+                                    }
+                                };
+                                if name == "specialrule" {
+                                    let _b2 = take_brace(self, tokens, &mut i);
+                                    let _b3 = take_brace(self, tokens, &mut i);
+                                    self.approximate(
+                                        tok.span,
+                                        "\\specialrule/\\Xhline: rule thickness approximated",
+                                    );
+                                }
+                                rows.push(TableRow::Rule { thickness: thick });
+                            } else {
+                                self.approximate(
+                                    tok.span,
+                                    "\\cline/\\cmidrule: partial rule drawn across the table",
+                                );
+                                let _ = take_brace(self, tokens, &mut i);
                                 if name == "clineB" || name == "Xcline" {
-                                    skip_brace(self, tokens, &mut i);
-                                } else if name == "specialrule" {
-                                    skip_brace(self, tokens, &mut i);
-                                    skip_brace(self, tokens, &mut i);
+                                    let _ = take_brace(self, tokens, &mut i);
                                 }
                                 rows.push(TableRow::Rule {
                                     thickness: Scaled::from_pt_f64(0.35),
@@ -759,46 +920,89 @@ impl<'a> TexVm<'a> {
         let mut col_span = 1usize;
         let mut align_override = None;
 
-        // Check for leading `\multicolumn{N}{align}{content}` inside the cell!
-        if let Some(first_tok) = self.next_expanded_token() {
-            let is_multicol = matches!(
-                first_tok.kind,
-                TokenKind::ControlSeq(id) if self.interner.resolve(id) == "multicolumn"
-            );
-            if is_multicol {
-                let n_str = self.read_braced_or_word_text();
-                col_span = n_str.trim().parse::<usize>().unwrap_or(1).clamp(1, 64);
-                let align_str = self.read_braced_or_word_text();
-                for ch in align_str.chars() {
-                    match ch {
-                        'l' | 'p' | 'm' | 'b' | 'X' => {
-                            align_override = Some(ColAlign::Left);
-                            break;
+        // Check for leading `\multicolumn{N}{align}{content}` inside the cell (skipping
+        // leading spaces and `\relax` tokens so `& \multicolumn{2}{c}{...}` and macros work)!
+        loop {
+            let Some(first_tok) = self.next_expanded_token() else {
+                break;
+            };
+            match first_tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => continue,
+                TokenKind::ControlSeq(id) if self.interner.resolve(id) == "relax" => continue,
+                TokenKind::ControlSeq(id) if self.interner.resolve(id) == "multicolumn" => {
+                    let n_str = self.read_braced_or_word_text();
+                    col_span = n_str.trim().parse::<usize>().unwrap_or(1).clamp(1, 64);
+                    let align_str = self.read_braced_or_word_text();
+                    for ch in align_str.chars() {
+                        match ch {
+                            'l' | 'p' | 'm' | 'b' | 'X' | 'L' | 'J' => {
+                                align_override = Some(ColAlign::Left);
+                                break;
+                            }
+                            'c' | 'C' => {
+                                align_override = Some(ColAlign::Center);
+                                break;
+                            }
+                            'r' | 'R' | 'S' => {
+                                align_override = Some(ColAlign::Right);
+                                break;
+                            }
+                            _ => {}
                         }
-                        'c' => {
-                            align_override = Some(ColAlign::Center);
-                            break;
-                        }
-                        'r' => {
-                            align_override = Some(ColAlign::Right);
-                            break;
-                        }
-                        _ => {}
                     }
+                    let content = self.read_macro_arg();
+                    self.push_tokens(content);
+                    break;
                 }
-                let content = self.read_macro_arg();
-                self.push_tokens(content);
-            } else {
-                self.back_input(first_tok);
+                _ => {
+                    self.back_input(first_tok);
+                    break;
+                }
             }
         }
 
+        let base_cell_size = self.eqtb.font().size_sp;
         let mut segments: Vec<TableCellSegment> = Vec::new();
         let mut cur_text = String::new();
-        let mut cur_bold = false;
+        let mut cur_font: Option<FontKey> = None;
         let mut seen_content = false;
-        let mut italic_reported = false;
         let mut safety = 0usize;
+
+        let push_text_run = |segments: &mut Vec<TableCellSegment>,
+                             text: String,
+                             fk: FontKey,
+                             base_sz: Scaled,
+                             menv: Box<crate::math_ast::MathEnv>,
+                             span: SourceSpan| {
+            if text.is_empty() {
+                return;
+            }
+            if fk.tfm_id == 0
+                && fk.size_sp == base_sz
+                && matches!(fk.style, FontStyle::Roman | FontStyle::Bold)
+            {
+                segments.push(TableCellSegment::Text {
+                    text,
+                    bold: fk.style == FontStyle::Bold,
+                });
+            } else {
+                segments.push(TableCellSegment::Math(crate::math_ast::MathFormula {
+                    list: vec![crate::math_ast::MathItem::noad(
+                        crate::math_ast::NoadKind::Ord,
+                        crate::math_ast::MathField::Text(Box::new(crate::math_ast::MathText {
+                            text,
+                            font: fk,
+                            scales_with_style: false,
+                        })),
+                        span,
+                    )],
+                    env: menv,
+                }));
+            }
+        };
 
         while !self.input_stack.is_empty() && safety < 4_096 {
             safety += 1;
@@ -806,35 +1010,44 @@ impl<'a> TexVm<'a> {
                 break;
             };
             match cmd {
-                StomachCommand::Char { ch, font, span, .. } => {
-                    let is_bold = matches!(font.style, FontStyle::Bold | FontStyle::BoldItalic);
-                    if !italic_reported
-                        && !matches!(font.style, FontStyle::Roman | FontStyle::Bold)
-                    {
-                        italic_reported = true;
-                        self.approximate(span, "table cell: font shape set upright");
+                StomachCommand::Char { ch, font, .. } => {
+                    if let Some(prev_fk) = cur_font {
+                        if !cur_text.is_empty() && prev_fk != font {
+                            let flushed = core::mem::take(&mut cur_text);
+                            push_text_run(
+                                &mut segments,
+                                flushed,
+                                prev_fk,
+                                base_cell_size,
+                                self.math_env(),
+                                cell_span,
+                            );
+                        }
                     }
-                    if !cur_text.is_empty() && cur_bold != is_bold {
-                        segments.push(TableCellSegment::Text {
-                            text: core::mem::take(&mut cur_text),
-                            bold: cur_bold,
-                        });
-                    }
-                    cur_bold = is_bold;
+                    cur_font = Some(font);
                     cur_text.push(ch);
                     seen_content = true;
                 }
-                StomachCommand::Space { .. } => {
+                StomachCommand::Space { font, .. } => {
                     if seen_content && !cur_text.ends_with(' ') {
+                        if cur_font.is_none() {
+                            cur_font = Some(font);
+                        }
                         cur_text.push(' ');
                     }
                 }
                 StomachCommand::InlineMath { formula, .. } => {
                     if !cur_text.is_empty() {
-                        segments.push(TableCellSegment::Text {
-                            text: core::mem::take(&mut cur_text),
-                            bold: cur_bold,
-                        });
+                        let flushed = core::mem::take(&mut cur_text);
+                        let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                        push_text_run(
+                            &mut segments,
+                            flushed,
+                            fk,
+                            base_cell_size,
+                            self.math_env(),
+                            cell_span,
+                        );
                     }
                     if !formula.list.is_empty() {
                         segments.push(TableCellSegment::Math(formula));
@@ -843,10 +1056,16 @@ impl<'a> TexVm<'a> {
                 }
                 StomachCommand::DisplayMath { rows, env, .. } => {
                     if !cur_text.is_empty() {
-                        segments.push(TableCellSegment::Text {
-                            text: core::mem::take(&mut cur_text),
-                            bold: cur_bold,
-                        });
+                        let flushed = core::mem::take(&mut cur_text);
+                        let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                        push_text_run(
+                            &mut segments,
+                            flushed,
+                            fk,
+                            base_cell_size,
+                            self.math_env(),
+                            cell_span,
+                        );
                     }
                     let mut combined = Vec::new();
                     for r in rows {
@@ -863,18 +1082,68 @@ impl<'a> TexVm<'a> {
                     }
                 }
                 StomachCommand::CodeInline { text, .. } => {
+                    let tt_font = FontKey::styled(FontStyle::Typewriter, self.eqtb.font().size_sp);
+                    if let Some(prev_fk) = cur_font {
+                        if !cur_text.is_empty() && prev_fk != tt_font {
+                            let flushed = core::mem::take(&mut cur_text);
+                            push_text_run(
+                                &mut segments,
+                                flushed,
+                                prev_fk,
+                                base_cell_size,
+                                self.math_env(),
+                                cell_span,
+                            );
+                        }
+                    }
+                    cur_font = Some(tt_font);
                     cur_text.push_str(&text);
                     seen_content = true;
                 }
-                // A cell holds only text runs (roman or bold) and formulas; anything else that
-                // LaTeX would show is lost (\hfil/\hfill alignment glue is handled by ColAlign).
-                StomachCommand::HSkip { glue, span } => {
+                StomachCommand::HSkip { glue, .. } => {
                     if glue.width != Scaled::ZERO {
-                        self.approximate(span, "table cell: horizontal space dropped");
+                        if !cur_text.is_empty() {
+                            let flushed = core::mem::take(&mut cur_text);
+                            let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                            push_text_run(
+                                &mut segments,
+                                flushed,
+                                fk,
+                                base_cell_size,
+                                self.math_env(),
+                                cell_span,
+                            );
+                        }
+                        segments.push(TableCellSegment::Math(crate::math_ast::MathFormula {
+                            list: vec![crate::math_ast::MathItem::Kern {
+                                width: glue.width,
+                                mu: false,
+                            }],
+                            env: self.math_env(),
+                        }));
+                        seen_content = true;
                     }
                 }
-                StomachCommand::HKern { .. } => {
-                    self.approximate(cell_span, "table cell: horizontal space dropped");
+                StomachCommand::HKern { width } => {
+                    if width != Scaled::ZERO {
+                        if !cur_text.is_empty() {
+                            let flushed = core::mem::take(&mut cur_text);
+                            let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                            push_text_run(
+                                &mut segments,
+                                flushed,
+                                fk,
+                                base_cell_size,
+                                self.math_env(),
+                                cell_span,
+                            );
+                        }
+                        segments.push(TableCellSegment::Math(crate::math_ast::MathFormula {
+                            list: vec![crate::math_ast::MathItem::Kern { width, mu: false }],
+                            env: self.math_env(),
+                        }));
+                        seen_content = true;
+                    }
                 }
                 StomachCommand::IncludeImage { span, .. } => {
                     self.approximate(span, "table cell: image dropped");
@@ -894,6 +1163,38 @@ impl<'a> TexVm<'a> {
                 StomachCommand::ListItem { span, .. } => {
                     self.approximate(span, "table cell: list dropped");
                 }
+                StomachCommand::InlineRule {
+                    width,
+                    height,
+                    depth,
+                    span,
+                    ..
+                } if width == Scaled::ZERO => {
+                    if !cur_text.is_empty() {
+                        let flushed = core::mem::take(&mut cur_text);
+                        let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+                        push_text_run(
+                            &mut segments,
+                            flushed,
+                            fk,
+                            base_cell_size,
+                            self.math_env(),
+                            cell_span,
+                        );
+                    }
+                    segments.push(TableCellSegment::Math(crate::math_ast::MathFormula {
+                        list: vec![crate::math_ast::MathItem::noad(
+                            crate::math_ast::NoadKind::Ord,
+                            crate::math_ast::MathField::Strut {
+                                width: Scaled::ZERO,
+                                height,
+                                depth,
+                            },
+                            span,
+                        )],
+                        env: self.math_env(),
+                    }));
+                }
                 StomachCommand::HRule { span, .. } | StomachCommand::InlineRule { span, .. } => {
                     self.approximate(span, "table cell: rule dropped");
                 }
@@ -908,15 +1209,29 @@ impl<'a> TexVm<'a> {
 
         if !cur_text.is_empty() {
             let trimmed_end = cur_text.trim_end().to_string();
-            if !trimmed_end.is_empty() {
-                segments.push(TableCellSegment::Text {
-                    text: trimmed_end,
-                    bold: cur_bold,
-                });
+            let fk = cur_font.take().unwrap_or_else(|| self.eqtb.font());
+            push_text_run(
+                &mut segments,
+                trimmed_end,
+                fk,
+                base_cell_size,
+                self.math_env(),
+                cell_span,
+            );
+        } else if let Some(last_seg) = segments.last_mut() {
+            match last_seg {
+                TableCellSegment::Text { text, .. } => {
+                    *text = text.trim_end().to_string();
+                }
+                TableCellSegment::Math(formula) if formula.list.len() == 1 => {
+                    if let crate::math_ast::MathItem::Noad(n) = &mut formula.list[0] {
+                        if let crate::math_ast::MathField::Text(mt) = &mut n.nucleus {
+                            mt.text = mt.text.trim_end().to_string();
+                        }
+                    }
+                }
+                _ => {}
             }
-        } else if let Some(TableCellSegment::Text { text, .. }) = segments.last_mut() {
-            let trimmed = text.trim_end().to_string();
-            *text = trimmed;
         }
 
         self.input_stack = saved_stack;
@@ -960,5 +1275,171 @@ impl<'a> TexVm<'a> {
         }
         self.input_stack = saved_stack;
         self.eval_table_cell(toks)
+    }
+
+    pub(in crate::vm) fn register_custom_columntype(
+        &mut self,
+        col_ch: char,
+        nargs: u8,
+        opt_default: Option<String>,
+        spec_body: &str,
+    ) {
+        let mname = format!("__ftx_coltype_{col_ch}");
+        let encoded = format!("{nargs}\x1F{}\x1F{spec_body}", opt_default.unwrap_or_default());
+        self.define_simple_macro(&mname, 0, "", SourceSpan::default());
+        if let Some(id) = self.interner.lookup(&mname) {
+            let mid = self.macros.alloc(MacroDef {
+                name: id,
+                param_count: 0,
+                prefix_tokens: Vec::new(),
+                param_delimiters: Vec::new(),
+                optional_default: None,
+                long: false,
+                outer: false,
+                protected: false,
+                body: Self::str_to_other_tokens(&encoded, SourceSpan::default()),
+            });
+            self.eqtb.set_cs(id, CsBinding::Macro(mid), true);
+        }
+    }
+
+    pub(in crate::vm) fn expand_custom_columntypes(&self, raw_spec: &str) -> String {
+        let mut current = raw_spec.to_string();
+        for _pass in 0..4 {
+            let expanded_repeat = Self::expand_repeat_col_spec(&current);
+            let mut out = String::with_capacity(expanded_repeat.len());
+            let mut changed = false;
+            let mut chars = expanded_repeat.chars().peekable();
+            let read_braced = |it: &mut core::iter::Peekable<core::str::Chars<'_>>| -> String {
+                while matches!(it.peek(), Some(' ' | '\t')) {
+                    it.next();
+                }
+                if it.peek() != Some(&'{') {
+                    return it.next().map(|c| c.to_string()).unwrap_or_default();
+                }
+                it.next();
+                let mut s = String::new();
+                let mut d = 1i32;
+                for c in it.by_ref() {
+                    if c == '{' {
+                        d += 1;
+                        s.push(c);
+                    } else if c == '}' {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                        s.push(c);
+                    } else {
+                        s.push(c);
+                    }
+                }
+                s
+            };
+            while let Some(ch) = chars.next() {
+                if matches!(ch, '>' | '<' | '@' | '!' | 'p' | 'm' | 'b' | 'w' | 'W') {
+                    out.push(ch);
+                    let g = read_braced(&mut chars);
+                    out.push('{');
+                    out.push_str(&g);
+                    out.push('}');
+                    continue;
+                }
+                if ch == '[' {
+                    out.push('[');
+                    let mut bd = 1i32;
+                    for c2 in chars.by_ref() {
+                        out.push(c2);
+                        if c2 == '[' {
+                            bd += 1;
+                        } else if c2 == ']' {
+                            bd -= 1;
+                            if bd == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ch == '{' {
+                    out.push('{');
+                    let mut d = 1i32;
+                    for c2 in chars.by_ref() {
+                        out.push(c2);
+                        if c2 == '{' {
+                            d += 1;
+                        } else if c2 == '}' {
+                            d -= 1;
+                            if d == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let lookup_def = self
+                    .interner
+                    .lookup(&format!("__ftx_coltype_{ch}"))
+                    .and_then(|id| match self.eqtb.cs(id) {
+                        CsBinding::Macro(mid) => {
+                            Some(self.tokens_to_plain_text(&self.macros.get(mid).body))
+                        }
+                        _ => None,
+                    });
+                if let Some(enc) = lookup_def {
+                    let mut parts = enc.splitn(3, '\x1F');
+                    let nargs = parts
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let opt_def = parts.next().unwrap_or("");
+                    let mut body = parts.next().unwrap_or("").to_string();
+                    let mut args: Vec<String> = Vec::with_capacity(nargs);
+                    if nargs > 0 {
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
+                        let start_k = if !opt_def.is_empty() || chars.peek() == Some(&'[') {
+                            if chars.peek() == Some(&'[') {
+                                chars.next();
+                                let mut opt_v = String::new();
+                                for c2 in chars.by_ref() {
+                                    if c2 == ']' {
+                                        break;
+                                    }
+                                    opt_v.push(c2);
+                                }
+                                args.push(opt_v);
+                                1usize
+                            } else if !opt_def.is_empty() {
+                                args.push(opt_def.to_string());
+                                1usize
+                            } else {
+                                0usize
+                            }
+                        } else {
+                            0usize
+                        };
+                        for _ in start_k..nargs {
+                            args.push(read_braced(&mut chars));
+                        }
+                        for (idx, val) in args.iter().enumerate() {
+                            body = body
+                                .replace(&format!("##{}", idx + 1), val)
+                                .replace(&format!("#{}", idx + 1), val);
+                        }
+                    }
+                    out.push_str(&body);
+                    changed = true;
+                } else {
+                    out.push(ch);
+                }
+            }
+            current = out;
+            if !changed {
+                break;
+            }
+        }
+        current
     }
 }

@@ -3,11 +3,123 @@
 use crate::vm::*;
 
 impl<'a> TexVm<'a> {
+    /// Format `\bibitem[...]` optional label tokens without running `expand_token_vec`
+    /// (which can report `Unbalanced write command` on `.bst` helper groups or undefined
+    /// `.bst` macros like `\astroncite`), while formatting `\citeauthoryear`, `\astroncite`,
+    /// `\citename`, `\harvardand`, and 0-arg user macros cleanly.
+    pub(in crate::vm) fn format_bibitem_label_tokens(&self, toks: &[Token]) -> String {
+        let expanded = self.expand_zero_arg_macros(toks);
+        let mut out = String::new();
+        let mut i = 0usize;
+        let take_group = |vm: &Self, slice: &[Token], idx: &mut usize| -> String {
+            while *idx < slice.len()
+                && matches!(
+                    slice[*idx].kind,
+                    TokenKind::Char {
+                        cat: CatCode::Space,
+                        ..
+                    }
+                )
+            {
+                *idx += 1;
+            }
+            if *idx < slice.len() && vm.is_begin_group_token(&slice[*idx]) {
+                *idx += 1;
+                let start = *idx;
+                let mut d = 1i32;
+                while *idx < slice.len() && d > 0 {
+                    if vm.is_begin_group_token(&slice[*idx]) {
+                        d += 1;
+                    } else if vm.is_end_group_token(&slice[*idx]) {
+                        d -= 1;
+                        if d == 0 {
+                            let res = vm.tokens_to_plain_text(&slice[start..*idx]);
+                            *idx += 1;
+                            return res;
+                        }
+                    }
+                    *idx += 1;
+                }
+                return vm.tokens_to_plain_text(&slice[start..*idx]);
+            }
+            if *idx < slice.len() {
+                let single = [slice[*idx]];
+                *idx += 1;
+                return vm.tokens_to_plain_text(&single);
+            }
+            String::new()
+        };
+        while i < expanded.len() {
+            let tok = expanded[i];
+            if let TokenKind::ControlSeq(id) = tok.kind {
+                let name = self.interner.resolve(id);
+                match name {
+                    "protect" | "relax" | "bgroup" | "egroup" => {
+                        i += 1;
+                        continue;
+                    }
+                    "citeauthoryear" => {
+                        i += 1;
+                        let g1 = take_group(self, &expanded, &mut i);
+                        let g2 = take_group(self, &expanded, &mut i);
+                        // Optional 3rd group `{year}` (`mnras.bst` / `natbib`) vs 2-arg `{author}{year}`
+                        let mut probe = i;
+                        while probe < expanded.len()
+                            && matches!(
+                                expanded[probe].kind,
+                                TokenKind::Char {
+                                    cat: CatCode::Space,
+                                    ..
+                                }
+                            )
+                        {
+                            probe += 1;
+                        }
+                        if probe < expanded.len() && self.is_begin_group_token(&expanded[probe]) {
+                            let g3 = take_group(self, &expanded, &mut i);
+                            let auth = if !g2.trim().is_empty() { g2 } else { g1 };
+                            out.push_str(&format!("{} ({})", auth.trim(), g3.trim()));
+                        } else {
+                            out.push_str(&format!("{} ({})", g1.trim(), g2.trim()));
+                        }
+                        continue;
+                    }
+                    "astroncite" => {
+                        i += 1;
+                        let g1 = take_group(self, &expanded, &mut i);
+                        let g2 = take_group(self, &expanded, &mut i);
+                        out.push_str(&format!("{} ({})", g1.trim(), g2.trim()));
+                        continue;
+                    }
+                    "citename" => {
+                        i += 1;
+                        let g1 = take_group(self, &expanded, &mut i);
+                        out.push_str(&g1);
+                        continue;
+                    }
+                    "harvardand" | "BBA" | "BBAA" | "BOthers" | "BOthersPeriod" => {
+                        i += 1;
+                        out.push_str(match name {
+                            "BOthers" | "BOthersPeriod" => "et al.",
+                            _ => "&",
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(&self.tokens_to_plain_text(&[tok]));
+            i += 1;
+        }
+        out.replace('~', " ")
+    }
+
     /// `dispatch_primitive` for `PrimId::Cite`.
     pub(in crate::vm) fn prim_cite(&mut self, span: SourceSpan) -> Option<StomachCommand> {
-        let opt_note = self
-            .try_read_bracket_tokens()
-            .map(|t| self.tokens_to_plain_text(&t));
+        let opt_note = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_zero_arg_macros(&t);
+            self.tokens_to_plain_text(&exp).replace('~', " ")
+        });
         let keys = self.read_braced_or_word_text();
         let mut labels = Vec::new();
         let mut first_key: Option<String> = None;
@@ -51,18 +163,23 @@ impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::CiteT`, `PrimId::CiteAuthor`, `PrimId::CiteYear`.
     pub(in crate::vm) fn prim_cite_t(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
         let _ = self.consume_optional_star();
-        let opt1 = self
-            .try_read_bracket_tokens()
-            .map(|t| self.tokens_to_plain_text(&t));
-        let opt2 = self
-            .try_read_bracket_tokens()
-            .map(|t| self.tokens_to_plain_text(&t));
-        if opt1.as_ref().is_some_and(|s| !s.trim().is_empty())
-            && opt2.as_ref().is_some_and(|s| !s.trim().is_empty())
-        {
-            self.approximate(span, "\\citet/\\citep: pre-note [...] dropped");
-        }
-        let post_note = opt2.or(opt1);
+        let opt1 = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_zero_arg_macros(&t);
+            self.tokens_to_plain_text(&exp).replace('~', " ")
+        });
+        let opt2 = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_zero_arg_macros(&t);
+            self.tokens_to_plain_text(&exp).replace('~', " ")
+        });
+        let (pre_note, post_note) = match (opt1, opt2) {
+            (Some(a), Some(b)) => (
+                Some(a.trim().to_string()).filter(|s| !s.is_empty()),
+                Some(b.trim().to_string()).filter(|s| !s.is_empty()),
+            ),
+            (Some(a), None) => (None, Some(a.trim().to_string()).filter(|s| !s.is_empty())),
+            (None, Some(b)) => (None, Some(b.trim().to_string()).filter(|s| !s.is_empty())),
+            (None, None) => (None, None),
+        };
         let keys = self.read_braced_or_word_text();
         let mut parts = Vec::new();
         let mut first_key: Option<String> = None;
@@ -83,11 +200,11 @@ impl<'a> TexVm<'a> {
                 PrimId::CiteAuthor => parts.push(author_s),
                 PrimId::CiteYear => parts.push(year_s),
                 _ => {
-                    let bracket_part = match post_note {
-                        Some(ref pn) if !pn.trim().is_empty() => {
-                            format!("[{year_s}, {}]", pn.trim())
-                        }
-                        _ => format!("[{year_s}]"),
+                    let bracket_part = match (&pre_note, &post_note) {
+                        (Some(pre), Some(pn)) => format!("[{pre} {year_s}, {pn}]"),
+                        (Some(pre), None) => format!("[{pre} {year_s}]"),
+                        (None, Some(pn)) => format!("[{year_s}, {pn}]"),
+                        (None, None) => format!("[{year_s}]"),
                     };
                     parts.push(format!("{author_s} {bracket_part}"));
                 }
@@ -119,32 +236,267 @@ impl<'a> TexVm<'a> {
             let a1 = self.read_macro_arg();
             let a2 = self.read_macro_arg();
             let au = self.read_macro_arg();
-            let v1 = Self::format_si_number_tex(&self.tokens_to_plain_text(&a1));
-            let v2 = Self::format_si_number_tex(&self.tokens_to_plain_text(&a2));
-            let u_s = self.format_si_unit_tokens(&au);
-            let s = if u_s.is_empty() {
-                format!("{v1} to {v2}")
+            let mut out = Vec::with_capacity(a1.len() + a2.len() + au.len() * 2 + 16);
+            let si_id = self.interner.intern("SI");
+            let open_b = Token::new(
+                TokenKind::Char {
+                    ch: '{',
+                    cat: CatCode::BeginGroup,
+                },
+                span,
+            );
+            let close_b = Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            );
+            if au.is_empty() {
+                let num_id = self.interner.intern("num");
+                out.push(Token::new(TokenKind::ControlSeq(num_id), span));
+                out.push(open_b);
+                out.extend(a1);
+                out.push(close_b);
+                out.extend(Self::str_to_tokens(" to ", span));
+                out.push(Token::new(TokenKind::ControlSeq(num_id), span));
+                out.push(open_b);
+                out.extend(a2);
+                out.push(close_b);
             } else {
-                format!("{v1}\\,{u_s} to {v2}\\,{u_s}")
-            };
-            self.push_scantokens_str(&s, span);
+                out.push(Token::new(TokenKind::ControlSeq(si_id), span));
+                out.push(open_b);
+                out.extend(a1);
+                out.push(close_b);
+                out.push(open_b);
+                out.extend(au.iter().copied());
+                out.push(close_b);
+                out.extend(Self::str_to_tokens(" to ", span));
+                out.push(Token::new(TokenKind::ControlSeq(si_id), span));
+                out.push(open_b);
+                out.extend(a2);
+                out.push(close_b);
+                out.push(open_b);
+                out.extend(au);
+                out.push(close_b);
+            }
+            self.push_tokens(out);
         } else {
             let av = self.read_macro_arg();
             let au = self.read_macro_arg();
-            let v_s = Self::format_si_number_tex(&self.tokens_to_plain_text(&av));
-            let u_s = self.format_si_unit_tokens(&au);
-            let s = if u_s.is_empty() {
-                v_s
-            } else if u_s == "%" {
-                format!("{v_s}\\%")
-            } else if u_s == "\u{00b0}" {
-                format!("{v_s}{u_s}")
-            } else {
-                format!("{v_s}\\,{u_s}")
-            };
-            self.push_scantokens_str(&s, span);
+            let seq = self.build_si_qty_tokens(Some(&av), &au, span);
+            self.push_tokens(seq);
         }
         None
+    }
+
+    pub(in crate::vm) fn si_tokens_have_non_ot1_unit(&self, u_toks: &[Token]) -> bool {
+        u_toks.iter().any(|t| match t.kind {
+            TokenKind::ControlSeq(id) => matches!(self.interner.resolve(id), "angstrom" | "micro"),
+            TokenKind::Char { ch, .. } => matches!(ch, '\u{00c5}' | '\u{00b5}' | '\u{03bc}'),
+            _ => false,
+        })
+    }
+
+    pub(in crate::vm) fn build_si_qty_tokens(
+        &mut self,
+        val_toks: Option<&[Token]>,
+        unit_toks: &[Token],
+        span: SourceSpan,
+    ) -> Vec<Token> {
+        let mut out = Vec::new();
+        let open_b = Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        );
+        let close_b = Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        );
+        if let Some(vt) = val_toks {
+            let num_id = self.interner.intern("num");
+            out.push(Token::new(TokenKind::ControlSeq(num_id), span));
+            out.push(open_b);
+            out.extend_from_slice(vt);
+            out.push(close_b);
+        }
+        if unit_toks.is_empty() {
+            return out;
+        }
+        let unit_preview = self.format_si_unit_tokens(unit_toks);
+        if val_toks.is_some() && !unit_preview.is_empty() && unit_preview != "\u{00b0}" {
+            out.extend(self.tokenize_tex_snippet("\\penalty 10000\\kern 0.16667em ", span));
+        }
+        // Build unit tokens preserving exact `\AA` (7.50pt) and TS1 `\textmu` (5.55pt, depth 1.94pt)
+        let mut per = false;
+        let mut need_sep = false;
+        let mut i = 0usize;
+        while i < unit_toks.len() {
+            let tok = unit_toks[i];
+            i += 1;
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => {}
+                TokenKind::Char { ch: '.' | '~', .. } => {
+                    need_sep = true;
+                }
+                TokenKind::Char { ch: '\u{00c5}', .. } => {
+                    if need_sep {
+                        out.extend(self.tokenize_tex_snippet("\\,", span));
+                        need_sep = false;
+                    }
+                    out.push(Token::new(
+                        TokenKind::ControlSeq(self.interner.intern("AA")),
+                        span,
+                    ));
+                }
+                TokenKind::Char {
+                    ch: '\u{00b5}' | '\u{03bc}',
+                    ..
+                } => {
+                    if need_sep {
+                        out.extend(self.tokenize_tex_snippet("\\,", span));
+                        need_sep = false;
+                    }
+                    out.push(Token::new(
+                        TokenKind::ControlSeq(self.interner.intern("textmu")),
+                        span,
+                    ));
+                }
+                TokenKind::Char { ch, .. } => {
+                    out.extend(Self::str_to_other_tokens(&ch.to_string(), span));
+                }
+                TokenKind::ControlSeq(id) => {
+                    let name = self.interner.resolve(id).to_string();
+                    match name.as_str() {
+                        "per" => {
+                            per = true;
+                        }
+                        "squared" => {
+                            out.extend(self.tokenize_tex_snippet("$^{2}$", span));
+                        }
+                        "cubed" => {
+                            out.extend(self.tokenize_tex_snippet("$^{3}$", span));
+                        }
+                        "micro" => {
+                            if need_sep {
+                                out.extend(self.tokenize_tex_snippet("\\,", span));
+                                need_sep = false;
+                            }
+                            out.push(Token::new(
+                                TokenKind::ControlSeq(self.interner.intern("textmu")),
+                                span,
+                            ));
+                        }
+                        "angstrom" => {
+                            if need_sep {
+                                out.extend(self.tokenize_tex_snippet("\\,", span));
+                            }
+                            out.push(Token::new(
+                                TokenKind::ControlSeq(self.interner.intern("AA")),
+                                span,
+                            ));
+                            if per {
+                                out.extend(self.tokenize_tex_snippet("$^{-1}$", span));
+                                per = false;
+                            }
+                            need_sep = true;
+                        }
+                        "celsius" | "degreeCelsius" => {
+                            if need_sep {
+                                out.extend(self.tokenize_tex_snippet("\\,", span));
+                            }
+                            out.extend(self.tokenize_tex_snippet("${}^{\\circ}\\mathrm{C}$", span));
+                            need_sep = true;
+                        }
+                        "degree" => {
+                            out.extend(self.tokenize_tex_snippet("${}^{\\circ}$", span));
+                        }
+                        "percent" | "%" => {
+                            out.push(Token::new(
+                                TokenKind::ControlSeq(self.interner.intern("%")),
+                                span,
+                            ));
+                        }
+                        _ => {
+                            let single = [tok];
+                            let s = self.format_si_unit_tokens(&single);
+                            let is_prefix = matches!(
+                                name.as_str(),
+                                "yocto"
+                                    | "zepto"
+                                    | "atto"
+                                    | "femto"
+                                    | "pico"
+                                    | "nano"
+                                    | "milli"
+                                    | "centi"
+                                    | "deci"
+                                    | "deca"
+                                    | "deka"
+                                    | "hecto"
+                                    | "kilo"
+                                    | "mega"
+                                    | "giga"
+                                    | "tera"
+                                    | "peta"
+                                    | "exa"
+                                    | "zetta"
+                                    | "yotta"
+                            );
+                            if need_sep && !s.is_empty() {
+                                out.extend(self.tokenize_tex_snippet("\\,", span));
+                                need_sep = false;
+                            }
+                            if !s.is_empty() {
+                                if s.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                    let mut pwr = String::new();
+                                    if per && !is_prefix {
+                                        if i < unit_toks.len() {
+                                            if let TokenKind::ControlSeq(nid) = unit_toks[i].kind {
+                                                let nn = self.interner.resolve(nid);
+                                                if nn == "squared" {
+                                                    pwr = String::from("^{-2}");
+                                                    i += 1;
+                                                } else if nn == "cubed" {
+                                                    pwr = String::from("^{-3}");
+                                                    i += 1;
+                                                } else {
+                                                    pwr = String::from("^{-1}");
+                                                }
+                                            } else {
+                                                pwr = String::from("^{-1}");
+                                            }
+                                        } else {
+                                            pwr = String::from("^{-1}");
+                                        }
+                                        per = false;
+                                    }
+                                    out.extend(
+                                        self.tokenize_tex_snippet(&format!("$\\mathrm{{{s}}}{pwr}$"), span),
+                                    );
+                                } else {
+                                    out.extend(Self::str_to_other_tokens(&s, span));
+                                }
+                                if !is_prefix {
+                                    need_sep = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                TokenKind::ParamSlot(_) => {}
+            }
+        }
+        out
     }
 
     /// `dispatch_primitive` for `PrimId::BibMeta`.
@@ -227,12 +579,16 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
             }
             "tikzstyle" => {
-                let _ = self.read_macro_arg();
+                let sname_toks = self.read_macro_arg();
+                let sname = self.tokens_to_plain_text(&sname_toks).trim().to_string();
                 self.consume_optional_equals();
-                if self.try_read_bracket_tokens().is_none() {
-                    let _ = self.read_macro_arg();
+                let val_toks = self
+                    .try_read_bracket_tokens()
+                    .unwrap_or_else(|| self.read_macro_arg());
+                let val_s = self.tokens_to_serialized_tex(&val_toks);
+                if !sname.is_empty() {
+                    self.append_preamble_tikz_style(&format!("{sname}/.style={{{val_s}}}"), span);
                 }
-                self.approximate(span, "\\tikzstyle: preamble style ignored");
             }
             _ => {
                 let _ = self.try_read_bracket_tokens();
@@ -652,7 +1008,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
             }
             "slink" => {
-                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_raw_lstlisting_brackets();
                 let _ = self.read_verbatim_url_arg(false);
             }
             "bauthor" | "beditor" | "bsnm" | "bfnm" | "binits" | "bparticle" | "bsuffix"

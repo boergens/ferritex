@@ -94,7 +94,9 @@ impl<'a> TexVm<'a> {
                 }
                 // [t]/[b] only moves the table relative to the surrounding baseline.
                 let _ = self.try_read_bracket_tokens();
-                let col_spec = self.read_braced_or_word_text();
+                let col_toks = self.read_macro_arg();
+                let col_exp = self.expand_zero_arg_macros(&col_toks);
+                let col_spec = self.tokens_to_serialized_tex(&col_exp);
                 let (col_aligns, rows) = self.parse_latex_tabular(&col_spec, &env);
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::AlignmentTable {
@@ -193,7 +195,8 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 let n = self.eqtb.count(CountReg::THEOREM_NO) + 1;
                 self.eqtb.set_count(CountReg::THEOREM_NO, n, true);
-                self.last_ref_value = n.to_string();
+                let num_s = self.format_counter_with_section(&env, n);
+                self.last_ref_value = num_s.clone();
                 let cap_name = {
                     let mut c = env.chars();
                     match c.next() {
@@ -202,8 +205,8 @@ impl<'a> TexVm<'a> {
                     }
                 };
                 let header = match opt_note {
-                    Some(note) if !note.is_empty() => format!("{cap_name} {n} ({note})."),
-                    _ => format!("{cap_name} {n}."),
+                    Some(note) if !note.is_empty() => format!("{cap_name} {num_s} ({note})."),
+                    _ => format!("{cap_name} {num_s}."),
                 };
                 let italic_body = !matches!(env.as_str(), "definition" | "remark");
                 if italic_body {
@@ -372,13 +375,172 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
                 return None;
             }
-            "subequations"
-            | "titlepage"
+            "quote" | "quotation" | "verse" | "displayquote" | "blockquote" => {
+                if self.in_hmode_hint {
+                    self.in_hmode_hint = false;
+                    self.push_tex_snippet(&format!("\\begin{{{env}}}"), span);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::EndParagraph {
+                        span,
+                        safe_offset,
+                        line,
+                    });
+                }
+                if matches!(env.as_str(), "displayquote" | "blockquote") {
+                    let _ = self.try_read_bracket_tokens();
+                    let _ = self.try_read_bracket_tokens();
+                }
+                self.open_group();
+                let margin = GlueSpec::fixed(Scaled::from_pt_f64(25.0));
+                let cur_l = self.eqtb.skip(SkipReg::LEFT_SKIP);
+                let cur_r = self.eqtb.skip(SkipReg::RIGHT_SKIP);
+                self.eqtb.set_skip(
+                    SkipReg::LEFT_SKIP,
+                    GlueSpec::fixed(cur_l.width + margin.width),
+                    false,
+                );
+                self.eqtb.set_skip(
+                    SkipReg::RIGHT_SKIP,
+                    GlueSpec::fixed(cur_r.width + margin.width),
+                    false,
+                );
+                if env == "quotation" {
+                    self.eqtb
+                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0), false);
+                    self.eqtb.set_skip(
+                        SkipReg::PARSKIP,
+                        GlueSpec::new(Scaled::ZERO, Scaled::ONE_PT, Scaled::ZERO),
+                        false,
+                    );
+                } else {
+                    self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
+                    self.eqtb.set_skip(
+                        SkipReg::PARSKIP,
+                        GlueSpec::new(
+                            Scaled::from_pt_f64(4.0),
+                            Scaled::from_pt_f64(2.0),
+                            Scaled::ONE_PT,
+                        ),
+                        false,
+                    );
+                }
+                self.env_stack.push(env.clone());
+                self.push_env_hook(&format!("__ftx_env_beg_{env}"));
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::VSkip {
+                    glue: GlueSpec::new(
+                        Scaled::from_pt_f64(8.0),
+                        Scaled::from_pt_f64(2.0),
+                        Scaled::from_pt_f64(4.0),
+                    ),
+                    star: false,
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "adjustwidth" | "adjustwidth*" | "addmargin" => {
+                if self.in_hmode_hint {
+                    self.in_hmode_hint = false;
+                    self.push_tex_snippet(&format!("\\begin{{{env}}}"), span);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::EndParagraph {
+                        span,
+                        safe_offset,
+                        line,
+                    });
+                }
+                let (dl, dr) = if env == "addmargin" {
+                    let opt_l = self.try_read_bracket_tokens();
+                    let arg = self.read_macro_arg();
+                    let arg_s = self.tokens_to_serialized_tex(&arg);
+                    let d_main = self.parse_dimen_from_str(&arg_s);
+                    if let Some(lt) = opt_l {
+                        let ls = self.tokens_to_serialized_tex(&lt);
+                        (self.parse_dimen_from_str(&ls), d_main)
+                    } else {
+                        (d_main, d_main)
+                    }
+                } else {
+                    let l_toks = self.read_macro_arg();
+                    let r_toks = self.read_macro_arg();
+                    let ls = self.tokens_to_serialized_tex(&l_toks);
+                    let rs = self.tokens_to_serialized_tex(&r_toks);
+                    (self.parse_dimen_from_str(&ls), self.parse_dimen_from_str(&rs))
+                };
+                self.open_group();
+                let cur_l = self.eqtb.skip(SkipReg::LEFT_SKIP);
+                let cur_r = self.eqtb.skip(SkipReg::RIGHT_SKIP);
+                self.eqtb.set_skip(
+                    SkipReg::LEFT_SKIP,
+                    GlueSpec::fixed(cur_l.width + dl),
+                    false,
+                );
+                self.eqtb.set_skip(
+                    SkipReg::RIGHT_SKIP,
+                    GlueSpec::fixed(cur_r.width + dr),
+                    false,
+                );
+                self.env_stack.push(env.clone());
+                self.push_env_hook(&format!("__ftx_env_beg_{env}"));
+                return None;
+            }
+            "sloppypar" => {
+                if self.in_hmode_hint {
+                    self.in_hmode_hint = false;
+                    self.push_tex_snippet("\\begin{sloppypar}", span);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::EndParagraph {
+                        span,
+                        safe_offset,
+                        line,
+                    });
+                }
+                self.open_group();
+                let em = self.fonts.em_quad(self.eqtb.font());
+                self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                self.eqtb.set_dimen(
+                    DimenReg::EMERGENCY_STRETCH,
+                    Scaled::from_sp(em.sp().saturating_mul(3)),
+                    false,
+                );
+                self.eqtb
+                    .set_dimen(DimenReg::HFUZZ, Scaled::from_pt_f64(0.5), false);
+                self.eqtb
+                    .set_dimen(DimenReg::VFUZZ, Scaled::from_pt_f64(0.5), false);
+                self.env_stack.push(env.clone());
+                self.push_env_hook("__ftx_env_beg_sloppypar");
+                return None;
+            }
+            "alltt" => {
+                self.open_group();
+                let fk = FontKey::styled(FontStyle::Typewriter, self.eqtb.font().size_sp);
+                self.eqtb.set_font(fk, false);
+                self.env_stack.push(env.clone());
+                self.push_env_hook("__ftx_env_beg_alltt");
+                return None;
+            }
+            "subequations" => {
+                let parent_n = self.eqtb.count(CountReg::EQUATION_NO) + 1;
+                self.eqtb.set_count(CountReg::EQUATION_NO, parent_n, true);
+                let parent_str = self.format_equation_number(parent_n);
+                self.last_ref_value = parent_str.clone();
+                self.last_ref_kind = String::from("Equation");
+                self.open_group();
+                let saved_id = self.interner.intern("__ftx_subeq_saved");
+                self.eqtb.set_cs(
+                    saved_id,
+                    CsBinding::CharDef(parent_n.clamp(0, 65535) as u16),
+                    false,
+                );
+                self.define_simple_macro("__ftx_subeq_prefix", 0, &parent_str, span);
+                self.eqtb.set_count(CountReg::EQUATION_NO, 0, true);
+                self.env_stack.push(env.clone());
+                self.push_env_hook("__ftx_env_beg_subequations");
+                return None;
+            }
+            "titlepage"
             | "frontmatter"
-            | "quote"
-            | "quotation"
-            | "verse"
-            | "sloppypar"
             | "framed"
             | "shaded"
             | "tcolorbox"
@@ -400,7 +562,6 @@ impl<'a> TexVm<'a> {
             | "icmlauthorlist"
             | "acronym"
             | "tabbing"
-            | "addmargin"
             | "CJK"
             | "CJK*"
             | "savenotes"
@@ -408,14 +569,9 @@ impl<'a> TexVm<'a> {
             | "linenomath"
             | "linenomath*"
             | "mdframed"
-            | "adjustwidth"
-            | "adjustwidth*"
             | "singlespace"
             | "onehalfspace"
             | "doublespace"
-            | "displayquote"
-            | "blockquote"
-            | "alltt"
             | "turn"
             | "rotate"
             | "sideways"
@@ -452,7 +608,6 @@ impl<'a> TexVm<'a> {
                         | "tablenotes"
                         | "IEEEbiography"
                         | "acronym"
-                        | "addmargin"
                         | "mdframed"
                         | "biography"
                         | "bibunit"
@@ -468,7 +623,6 @@ impl<'a> TexVm<'a> {
                     "spacing"
                         | "IEEEbiography"
                         | "IEEEbiographynophoto"
-                        | "addmargin"
                         | "turn"
                         | "rotate"
                         | "biography"
@@ -477,10 +631,7 @@ impl<'a> TexVm<'a> {
                 ) {
                     let _ = self.read_macro_arg();
                 }
-                if matches!(
-                    env.as_str(),
-                    "CJK" | "CJK*" | "adjustwidth" | "adjustwidth*" | "hangparas"
-                ) {
+                if matches!(env.as_str(), "CJK" | "CJK*" | "hangparas") {
                     let _ = self.read_braced_or_word_text();
                     let _ = self.read_braced_or_word_text();
                 }
@@ -493,12 +644,7 @@ impl<'a> TexVm<'a> {
                 // The rest (titlepage, keywords, savenotes, NoHyper, threeparttable, ...) look
                 // the same in LaTeX or are handled by their hooks.
                 let approx = match env.as_str() {
-                    "quote" | "quotation" | "verse" | "displayquote" | "blockquote" => {
-                        "margins not indented"
-                    }
-                    "addmargin" | "adjustwidth" | "adjustwidth*" | "indented" | "hangparas" => {
-                        "margins not changed"
-                    }
+                    "indented" | "hangparas" => "margins not changed",
                     "framed" | "shaded" | "tcolorbox" | "mdframed" | "codebox" => {
                         "frame/shading dropped"
                     }
@@ -509,10 +655,7 @@ impl<'a> TexVm<'a> {
                     "widetext" => "not set across both columns",
                     "ruledtabular" => "rules dropped",
                     "tabbing" => "tab stops ignored",
-                    "alltt" => "typewriter font not applied",
                     "textblock" | "textblock*" => "absolute position ignored",
-                    "subequations" => "sub-numbering (1a, 1b) not applied",
-                    "sloppypar" => "line-breaking tolerance not changed",
                     "fleqn" => "equations not set flush left",
                     "mathpar" | "bytefield" | "program" | "floatrow" => "layout not emulated",
                     _ => "",
@@ -562,12 +705,30 @@ impl<'a> TexVm<'a> {
                 });
             }
             "picture" => {
-                let _ = self.try_read_paren_text();
-                let _ = self.try_read_paren_text();
-                // \put contents are set as text; lines, circles, ovals and vectors are dropped.
-                self.approximate(span, "picture environment: drawing approximated");
+                let u = self.current_unitlength();
+                let (w_sp, h_sp) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let (x0_sp, y0_sp) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
                 self.open_group();
+                self.define_simple_macro("__ftx_pic_ht", 0, &h_sp.max(0).to_string(), span);
                 self.env_stack.push(env);
+                self.in_hmode_hint = true;
+                let neg_x0 = -x0_sp;
+                let shift_cmd = if y0_sp >= 0 {
+                    format!("\\lower {y0_sp}sp")
+                } else {
+                    format!("\\raise {}sp", -y0_sp)
+                };
+                let open_snip = format!(
+                    "\\setbox0=\\hbox to {}sp{{\\kern {neg_x0}sp{shift_cmd}\\hbox to 0pt{{\\ignorespaces ",
+                    w_sp.max(0),
+                );
+                self.push_scantokens_str(&open_snip, span);
                 return None;
             }
             "overpic" => {
@@ -759,6 +920,7 @@ impl<'a> TexVm<'a> {
                     let _widest = self.read_braced_or_word_text();
                 }
                 self.open_group();
+                self.rebind_at_empty_non_long();
                 self.env_stack.push(env);
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::SectionHeading {
@@ -855,6 +1017,67 @@ impl<'a> TexVm<'a> {
             let eg = self.interner.intern("__ferritex_endgroup");
             self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
             return Some(StomachCommand::EndAbstract { span });
+        }
+        if env == "picture" {
+            let h_sp = self
+                .interner
+                .lookup("__ftx_pic_ht")
+                .and_then(|id| match self.eqtb.cs(id) {
+                    CsBinding::Macro(mid) => self
+                        .tokens_to_plain_text(&self.macros.get(mid).body)
+                        .trim()
+                        .parse::<i32>()
+                        .ok(),
+                    _ => None,
+                })
+                .unwrap_or(0)
+                .max(0);
+            let eg = self.interner.intern("__ferritex_endgroup");
+            self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
+            let close_snip = format!("\\hss}}\\hss}}\\ht0={h_sp}sp\\dp0=0sp\\box0");
+            self.push_scantokens_str(&close_snip, span);
+            return None;
+        }
+        if matches!(
+            env.as_str(),
+            "quote" | "quotation" | "verse" | "displayquote" | "blockquote"
+        ) {
+            let par_id = self.interner.intern("par");
+            let eg = self.interner.intern("__ferritex_endgroup");
+            let mut seq = vec![
+                Token::new(TokenKind::ControlSeq(par_id), span),
+                Token::new(TokenKind::ControlSeq(eg), span),
+            ];
+            seq.extend(self.tokenize_tex_snippet("\\vspace{8pt plus 2pt minus 4pt}", span));
+            self.push_tokens(seq);
+            return None;
+        }
+        if matches!(
+            env.as_str(),
+            "adjustwidth" | "adjustwidth*" | "addmargin" | "sloppypar" | "flushleft"
+                | "FlushLeft" | "flushright" | "FlushRight"
+        ) {
+            let par_id = self.interner.intern("par");
+            let eg = self.interner.intern("__ferritex_endgroup");
+            self.push_tokens(vec![
+                Token::new(TokenKind::ControlSeq(par_id), span),
+                Token::new(TokenKind::ControlSeq(eg), span),
+            ]);
+            return None;
+        }
+        if env == "subequations" {
+            let saved_n = self
+                .interner
+                .lookup("__ftx_subeq_saved")
+                .and_then(|id| match self.eqtb.cs(id) {
+                    CsBinding::CharDef(v) => Some(v as i32),
+                    _ => None,
+                });
+            self.close_group();
+            if let Some(n) = saved_n {
+                self.eqtb.set_count(CountReg::EQUATION_NO, n, true);
+            }
+            return None;
         }
         if !env.is_empty()
             && !matches!(
@@ -1429,5 +1652,205 @@ impl<'a> TexVm<'a> {
             8 => format!("({})", Self::format_counter_style("Roman", n)),
             _ => format!("{n}."),
         }
+    }
+
+    /// Rebind `\@empty` with `long: false` inside bibliography environments so `\ifx\@tempa\@empty`
+    /// matches `\def\@tempa{#1}` in BibTeX `.bbl` styles (such as `mnras.bst`).
+    pub(in crate::vm) fn rebind_at_empty_non_long(&mut self) {
+        let id = self.interner.intern("@empty");
+        let mid = self.macros.alloc(MacroDef {
+            name: id,
+            param_count: 0,
+            prefix_tokens: Vec::new(),
+            param_delimiters: Vec::new(),
+            optional_default: None,
+            long: false,
+            outer: false,
+            protected: false,
+            body: Vec::new(),
+        });
+        self.eqtb.set_cs(id, CsBinding::Macro(mid), false);
+    }
+
+    /// Expand 0-argument user macros (`CsBinding::Macro`) up to depth 8 without reporting
+    /// errors on package-internal unit or column tokens (e.g. `\angstrom`, `\bfseries`, `\pm`).
+    pub(in crate::vm) fn expand_zero_arg_macros(&self, toks: &[Token]) -> Vec<Token> {
+        let mut cur: Vec<Token> = toks.to_vec();
+        for _ in 0..8 {
+            let mut next = Vec::with_capacity(cur.len());
+            let mut changed = false;
+            for t in cur {
+                if let TokenKind::ControlSeq(id) = t.kind {
+                    if let CsBinding::Macro(mid) = self.eqtb.cs(id) {
+                        let m = self.macros.get(mid);
+                        if m.param_count == 0 && m.optional_default.is_none() {
+                            next.extend(m.body.iter().copied());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                next.push(t);
+            }
+            cur = next;
+            if !changed {
+                break;
+            }
+        }
+        cur
+    }
+
+    pub(in crate::vm) fn parse_picture_coord(&self, raw: &str, unit: Scaled) -> i32 {
+        let s = raw.trim();
+        if s.is_empty() {
+            return 0;
+        }
+        if let Ok(v) = s.parse::<f64>() {
+            if v.is_finite() {
+                return ((v * (unit.sp() as f64)).round()).clamp(-1.0e9, 1.0e9) as i32;
+            }
+        }
+        self.parse_dimen_from_str(s).sp()
+    }
+
+    pub(in crate::vm) fn parse_picture_pair(&self, raw: &str, unit: Scaled) -> (i32, i32) {
+        if let Some((a, b)) = raw.split_once(',') {
+            (
+                self.parse_picture_coord(a, unit),
+                self.parse_picture_coord(b, unit),
+            )
+        } else {
+            (self.parse_picture_coord(raw, unit), 0)
+        }
+    }
+
+    pub(in crate::vm) fn set_counter_within_section(&mut self, cname: &str, within: bool) {
+        let clean = cname.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let _ = self.ensure_latex_counter(clean);
+        let flag_id = self.interner.intern(&format!("__ftx_within_sec_{clean}"));
+        self.eqtb.set_cs(
+            flag_id,
+            CsBinding::CharDef(if within { 1 } else { 0 }),
+            true,
+        );
+        if within {
+            let list_id = self.interner.intern("__ftx_sec_reset_list");
+            let mut cur_list = match self.eqtb.cs(list_id) {
+                CsBinding::Macro(mid) => self.tokens_to_plain_text(&self.macros.get(mid).body),
+                _ => String::new(),
+            };
+            if !cur_list.split(',').any(|x| x.trim() == clean) {
+                if !cur_list.is_empty() {
+                    cur_list.push(',');
+                }
+                cur_list.push_str(clean);
+                let mid = self.macros.alloc(MacroDef {
+                    name: list_id,
+                    param_count: 0,
+                    prefix_tokens: Vec::new(),
+                    param_delimiters: Vec::new(),
+                    optional_default: None,
+                    long: false,
+                    outer: false,
+                    protected: false,
+                    body: Self::str_to_other_tokens(&cur_list, SourceSpan::default()),
+                });
+                self.eqtb.set_cs(list_id, CsBinding::Macro(mid), true);
+            }
+            let the_cs = self.interner.intern(&format!("the{clean}"));
+            let body = self.tokenize_tex_snippet(
+                &format!("\\arabic{{section}}.\\arabic{{{clean}}}"),
+                SourceSpan::default(),
+            );
+            let mid = self.macros.alloc(MacroDef {
+                name: the_cs,
+                param_count: 0,
+                prefix_tokens: Vec::new(),
+                param_delimiters: Vec::new(),
+                optional_default: None,
+                long: false,
+                outer: false,
+                protected: false,
+                body,
+            });
+            self.eqtb.set_cs(the_cs, CsBinding::Macro(mid), true);
+        } else {
+            let the_cs = self.interner.intern(&format!("the{clean}"));
+            let body = self.tokenize_tex_snippet(
+                &format!("\\arabic{{{clean}}}"),
+                SourceSpan::default(),
+            );
+            let mid = self.macros.alloc(MacroDef {
+                name: the_cs,
+                param_count: 0,
+                prefix_tokens: Vec::new(),
+                param_delimiters: Vec::new(),
+                optional_default: None,
+                long: false,
+                outer: false,
+                protected: false,
+                body,
+            });
+            self.eqtb.set_cs(the_cs, CsBinding::Macro(mid), true);
+        }
+    }
+
+    pub(in crate::vm) fn is_counter_within_section(&self, cname: &str) -> bool {
+        let Some(id) = self.interner.lookup(&format!("__ftx_within_sec_{}", cname.trim())) else {
+            return false;
+        };
+        matches!(self.eqtb.cs(id), CsBinding::CharDef(v) if v != 0)
+    }
+
+    pub(in crate::vm) fn reset_section_scoped_counters(&mut self) {
+        let Some(list_id) = self.interner.lookup("__ftx_sec_reset_list") else {
+            return;
+        };
+        let list_s = match self.eqtb.cs(list_id) {
+            CsBinding::Macro(mid) => self.tokens_to_plain_text(&self.macros.get(mid).body),
+            _ => return,
+        };
+        let names: Vec<String> = list_s
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for cname in names {
+            if self.is_counter_within_section(&cname) {
+                let reg = self.ensure_latex_counter(&cname);
+                self.eqtb.set_count(reg, 0, true);
+            }
+        }
+    }
+
+    pub(in crate::vm) fn format_counter_with_section(&self, cname: &str, n: i32) -> String {
+        if self.is_counter_within_section(cname) {
+            let sec = self.eqtb.count(CountReg::SECTION_NO);
+            let in_appendix = self.eqtb.count(CountReg::APPENDIX_MODE) > 0;
+            let sec_s = if in_appendix && sec >= 1 {
+                (((b'A' + (((sec - 1).clamp(0, 25)) as u8)) as char)).to_string()
+            } else {
+                sec.to_string()
+            };
+            format!("{sec_s}.{n}")
+        } else {
+            n.to_string()
+        }
+    }
+
+    pub(in crate::vm) fn format_equation_number(&self, n: i32) -> String {
+        if let Some(pid) = self.interner.lookup("__ftx_subeq_prefix") {
+            if let CsBinding::Macro(mid) = self.eqtb.cs(pid) {
+                let pref = self.tokens_to_plain_text(&self.macros.get(mid).body);
+                if !pref.is_empty() {
+                    let sub_s = Self::format_counter_style("alph", n);
+                    return format!("{pref}{sub_s}");
+                }
+            }
+        }
+        self.format_counter_with_section("equation", n)
     }
 }

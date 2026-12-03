@@ -1,5 +1,7 @@
 //! `\includegraphics`, `\includepdf`, image lookup and measurement, TikZ glue, `picture`.
 
+use ferritex_core::{ArrowKind, DashStyle, VectorOp};
+
 use crate::vm::*;
 
 impl<'a> TexVm<'a> {
@@ -223,43 +225,332 @@ impl<'a> TexVm<'a> {
         None
     }
 
+    pub(in crate::vm) fn current_unitlength(&self) -> Scaled {
+        if let Some(id) = self.interner.lookup("unitlength") {
+            match self.eqtb.cs(id) {
+                CsBinding::DimenDef(reg) => {
+                    let d = self.eqtb.dimen(reg as usize);
+                    if d != Scaled::ZERO {
+                        return d;
+                    }
+                }
+                CsBinding::SkipDef(reg) => {
+                    let d = self.eqtb.skip(reg as usize).width;
+                    if d != Scaled::ZERO {
+                        return d;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Scaled::ONE_PT
+    }
+
+    fn current_picture_line_width(&self) -> Scaled {
+        self.interner
+            .lookup("__ftx_pic_lw")
+            .and_then(|id| match self.eqtb.cs(id) {
+                CsBinding::Macro(mid) => self
+                    .tokens_to_plain_text(&self.macros.get(mid).body)
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .map(Scaled::from_sp),
+                _ => None,
+            })
+            .unwrap_or_else(|| Scaled::from_pt_f64(0.4))
+    }
+
+    fn set_picture_line_width(&mut self, lw: Scaled, span: SourceSpan) {
+        self.define_simple_macro("__ftx_pic_lw", 0, &lw.sp().max(1).to_string(), span);
+    }
+
+    fn emit_picture_zero_box_op(&mut self, op: VectorOp, tag: &str, span: SourceSpan) -> StomachCommand {
+        self.in_hmode_hint = true;
+        let memo_key = det_hash128(&("picture_op", tag, &op));
+        StomachCommand::TikzDiagram {
+            diagram: CompiledTikzDiagram {
+                width: Scaled::ZERO,
+                height: Scaled::ZERO,
+                ops: vec![op],
+                labels: Vec::new(),
+            },
+            evaluated_labels: Vec::new(),
+            memo_key,
+            span,
+        }
+    }
+
     /// `dispatch_primitive` for `PrimId::PictureCmd`.
-    pub(in crate::vm) fn prim_picture_cmd(&mut self, cs_id: CsId) -> Option<StomachCommand> {
+    pub(in crate::vm) fn prim_picture_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "put" => {
-                let _ = self.try_read_paren_text();
+                let u = self.current_unitlength();
+                let (x_sp, y_sp) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
                 let body = self.read_macro_arg();
-                self.push_tokens(body);
+                let shift_cmd = if y_sp >= 0 {
+                    format!("\\raise {y_sp}sp")
+                } else {
+                    format!("\\lower {}sp", -y_sp)
+                };
+                let mut seq = self.tokenize_tex_snippet(
+                    &format!("{shift_cmd}\\hbox to 0pt{{\\kern {x_sp}sp "),
+                    span,
+                );
+                seq.extend(body);
+                seq.extend(self.tokenize_tex_snippet("\\hss}\\ignorespaces ", span));
+                self.in_hmode_hint = true;
+                self.push_tokens(seq);
             }
             "multiput" => {
-                let _ = self.try_read_paren_text();
-                let _ = self.try_read_paren_text();
-                let _n = self.read_braced_or_word_text();
+                let u = self.current_unitlength();
+                let (x0_sp, y0_sp) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let (dx_sp, dy_sp) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let n_s = self.read_braced_or_word_text();
+                let n = n_s.trim().parse::<i32>().unwrap_or(0).clamp(0, 1000);
                 let body = self.read_macro_arg();
-                self.push_tokens(body);
+                let mut seq = Vec::with_capacity((body.len() + 16) * (n.max(1) as usize));
+                for k in 0..n {
+                    let xk = x0_sp.saturating_add(dx_sp.saturating_mul(k));
+                    let yk = y0_sp.saturating_add(dy_sp.saturating_mul(k));
+                    let shift_cmd = if yk >= 0 {
+                        format!("\\raise {yk}sp")
+                    } else {
+                        format!("\\lower {}sp", -yk)
+                    };
+                    seq.extend(self.tokenize_tex_snippet(
+                        &format!("{shift_cmd}\\hbox to 0pt{{\\kern {xk}sp "),
+                        span,
+                    ));
+                    seq.extend(body.iter().copied());
+                    seq.extend(self.tokenize_tex_snippet("\\hss}", span));
+                }
+                seq.extend(self.tokenize_tex_snippet("\\ignorespaces ", span));
+                self.in_hmode_hint = true;
+                self.push_tokens(seq);
             }
             "linethickness" => {
-                let _ = self.read_macro_arg();
+                let raw = self.read_macro_arg();
+                let exp = self.expand_token_vec(raw);
+                let lw = self.parse_dimen_from_str(&self.tokens_to_serialized_tex(&exp));
+                if lw > Scaled::ZERO {
+                    self.set_picture_line_width(lw, span);
+                }
             }
-            "thinlines" | "thicklines" => {}
+            "thinlines" => {
+                self.set_picture_line_width(Scaled::from_pt_f64(0.4), span);
+            }
+            "thicklines" => {
+                self.set_picture_line_width(Scaled::from_pt_f64(0.8), span);
+            }
             "oval" => {
-                let _ = self.try_read_paren_text();
-                let _ = self.try_read_bracket_tokens();
+                let u = self.current_unitlength();
+                let (w_raw, h_raw) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let part = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t).trim().to_string())
+                    .unwrap_or_default();
+                let w_sp = w_raw.abs();
+                let h_sp = h_raw.abs();
+                let hw = w_sp / 2;
+                let hh = h_sp / 2;
+                let lw = self.current_picture_line_width();
+                let color = self.eqtb.color_rgba();
+                if part.is_empty() {
+                    let r = hw.min(hh).min(Scaled::from_pt_int(10).sp());
+                    let op = VectorOp::Rect {
+                        x: Scaled::from_sp(-hw),
+                        y: Scaled::from_sp(-hh),
+                        width: Scaled::from_sp(w_sp),
+                        height: Scaled::from_sp(h_sp),
+                        corner_radius: Scaled::from_sp(r),
+                        stroke_rgba: Some(color),
+                        fill_rgba: None,
+                        line_width: lw,
+                        dash: DashStyle::Solid,
+                    };
+                    return Some(self.emit_picture_zero_box_op(op, "oval", span));
+                }
+                let pts: Vec<(Scaled, Scaled)> = match part.as_str() {
+                    "t" => vec![
+                        (Scaled::from_sp(-hw), Scaled::ZERO),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::ZERO),
+                    ],
+                    "b" => vec![
+                        (Scaled::from_sp(-hw), Scaled::ZERO),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(hh)),
+                        (Scaled::from_sp(hw), Scaled::ZERO),
+                    ],
+                    "l" => vec![
+                        (Scaled::ZERO, Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(hh)),
+                        (Scaled::ZERO, Scaled::from_sp(hh)),
+                    ],
+                    "r" => vec![
+                        (Scaled::ZERO, Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(hh)),
+                        (Scaled::ZERO, Scaled::from_sp(hh)),
+                    ],
+                    "tl" | "lt" => vec![
+                        (Scaled::from_sp(-hw), Scaled::ZERO),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(-hh)),
+                        (Scaled::ZERO, Scaled::from_sp(-hh)),
+                    ],
+                    "tr" | "rt" => vec![
+                        (Scaled::ZERO, Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(-hh)),
+                        (Scaled::from_sp(hw), Scaled::ZERO),
+                    ],
+                    "bl" | "lb" => vec![
+                        (Scaled::from_sp(-hw), Scaled::ZERO),
+                        (Scaled::from_sp(-hw), Scaled::from_sp(hh)),
+                        (Scaled::ZERO, Scaled::from_sp(hh)),
+                    ],
+                    _ => vec![
+                        (Scaled::ZERO, Scaled::from_sp(hh)),
+                        (Scaled::from_sp(hw), Scaled::from_sp(hh)),
+                        (Scaled::from_sp(hw), Scaled::ZERO),
+                    ],
+                };
+                let op = VectorOp::Path {
+                    points: pts,
+                    closed: false,
+                    stroke_rgba: Some(color),
+                    fill_rgba: None,
+                    line_width: lw,
+                    dash: DashStyle::Solid,
+                    arrow: ArrowKind::None,
+                };
+                return Some(self.emit_picture_zero_box_op(op, "oval_part", span));
             }
             "circle" => {
-                let _ = self.consume_optional_star();
-                let _ = self.read_macro_arg();
+                let star = self.consume_optional_star();
+                let u = self.current_unitlength();
+                let d_raw = self.read_macro_arg();
+                let d_exp = self.expand_token_vec(d_raw);
+                let d_sp = self
+                    .parse_picture_coord(&self.tokens_to_serialized_tex(&d_exp), u)
+                    .abs();
+                let r = Scaled::from_sp(d_sp / 2);
+                let lw = self.current_picture_line_width();
+                let color = self.eqtb.color_rgba();
+                let op = VectorOp::Ellipse {
+                    cx: Scaled::ZERO,
+                    cy: Scaled::ZERO,
+                    rx: r,
+                    ry: r,
+                    stroke_rgba: Some(color),
+                    fill_rgba: if star { Some(color) } else { None },
+                    line_width: lw,
+                    dash: DashStyle::Solid,
+                };
+                return Some(self.emit_picture_zero_box_op(op, "circle", span));
             }
             "line" | "vector" => {
-                let _ = self.try_read_paren_text();
-                let _ = self.read_macro_arg();
+                let u = self.current_unitlength();
+                let slope_s = self.try_read_paren_text().unwrap_or_default();
+                let (sx, sy) = slope_s
+                    .split_once(',')
+                    .map(|(a, b)| {
+                        (
+                            a.trim().parse::<f64>().unwrap_or(1.0),
+                            b.trim().parse::<f64>().unwrap_or(0.0),
+                        )
+                    })
+                    .unwrap_or((1.0, 0.0));
+                let len_raw = self.read_macro_arg();
+                let len_exp = self.expand_token_vec(len_raw);
+                let len_sp = self
+                    .parse_picture_coord(&self.tokens_to_serialized_tex(&len_exp), u)
+                    .abs();
+                let (dx_sp, dy_sp) = if sx.abs() < 1e-9 {
+                    (0, if sy >= 0.0 { len_sp } else { -len_sp })
+                } else {
+                    let dx = if sx >= 0.0 { len_sp } else { -len_sp };
+                    let dy = (((len_sp as f64) * (sy / sx.abs())).round()).clamp(-1.0e9, 1.0e9) as i32;
+                    (dx, dy)
+                };
+                let lw = self.current_picture_line_width();
+                let color = self.eqtb.color_rgba();
+                let op = VectorOp::Path {
+                    points: vec![
+                        (Scaled::ZERO, Scaled::ZERO),
+                        (Scaled::from_sp(dx_sp), Scaled::from_sp(-dy_sp)),
+                    ],
+                    closed: false,
+                    stroke_rgba: Some(color),
+                    fill_rgba: None,
+                    line_width: lw,
+                    dash: DashStyle::Solid,
+                    arrow: if name == "vector" {
+                        ArrowKind::End
+                    } else {
+                        ArrowKind::None
+                    },
+                };
+                return Some(self.emit_picture_zero_box_op(op, &name, span));
             }
             "qbezier" => {
                 let _ = self.try_read_bracket_tokens();
-                let _ = self.try_read_paren_text();
-                let _ = self.try_read_paren_text();
-                let _ = self.try_read_paren_text();
+                let u = self.current_unitlength();
+                let (x1, y1) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let (x2, y2) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let (x3, y3) = self
+                    .try_read_paren_text()
+                    .map(|s| self.parse_picture_pair(&s, u))
+                    .unwrap_or((0, 0));
+                let p1 = (x1 as i64, (-y1) as i64);
+                let p2 = (x2 as i64, (-y2) as i64);
+                let p3 = (x3 as i64, (-y3) as i64);
+                let c1 = (
+                    Scaled::from_sp(((p1.0 + 2 * p2.0) / 3) as i32),
+                    Scaled::from_sp(((p1.1 + 2 * p2.1) / 3) as i32),
+                );
+                let c2 = (
+                    Scaled::from_sp(((p3.0 + 2 * p2.0) / 3) as i32),
+                    Scaled::from_sp(((p3.1 + 2 * p2.1) / 3) as i32),
+                );
+                let lw = self.current_picture_line_width();
+                let color = self.eqtb.color_rgba();
+                let op = VectorOp::CubicBezier {
+                    start: (Scaled::from_sp(p1.0 as i32), Scaled::from_sp(p1.1 as i32)),
+                    c1,
+                    c2,
+                    end: (Scaled::from_sp(p3.0 as i32), Scaled::from_sp(p3.1 as i32)),
+                    stroke_rgba: Some(color),
+                    line_width: lw,
+                    dash: DashStyle::Solid,
+                    arrow: ArrowKind::None,
+                };
+                return Some(self.emit_picture_zero_box_op(op, "qbezier", span));
             }
             _ => {}
         }
@@ -1202,16 +1493,69 @@ impl<'a> TexVm<'a> {
         self.tokens_to_serialized_tex(&body_toks)
     }
 
+    pub(in crate::vm) fn append_preamble_tikz_style(&mut self, kv: &str, span: SourceSpan) {
+        let trimmed = kv.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let id = self.interner.intern("__ftx_tikz_styles");
+        let existing = match self.eqtb.cs(id) {
+            CsBinding::Macro(mid) => self.tokens_to_serialized_tex(&self.macros.get(mid).body),
+            _ => String::new(),
+        };
+        let combined = if existing.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{existing},{trimmed}")
+        };
+        let global = self.eqtb.group_level() <= 1;
+        let body = self.tokenize_tex_snippet(&combined, span);
+        let mid = self.macros.alloc(MacroDef {
+            name: id,
+            param_count: 0,
+            prefix_tokens: Vec::new(),
+            param_delimiters: Vec::new(),
+            optional_default: None,
+            long: true,
+            outer: false,
+            protected: false,
+            body,
+        });
+        self.eqtb.set_cs(id, CsBinding::Macro(mid), global);
+        self.maybe_collect_macros();
+    }
+
     pub(in crate::vm) fn build_tikz_stomach_command(
         &mut self,
         pic_opts: Option<&str>,
         body_str: &str,
         span: SourceSpan,
     ) -> StomachCommand {
+        let global_styles = self
+            .interner
+            .lookup("__ftx_tikz_styles")
+            .and_then(|id| match self.eqtb.cs(id) {
+                CsBinding::Macro(mid) => {
+                    Some(self.tokens_to_serialized_tex(&self.macros.get(mid).body))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let merged_opts = match (global_styles.is_empty(), pic_opts) {
+            (true, opt) => opt.map(str::to_string),
+            (false, None) => Some(global_styles),
+            (false, Some(o)) if o.trim().is_empty() => Some(global_styles),
+            (false, Some(o)) => Some(format!("{global_styles},{o}")),
+        };
+        let effective_opts = merged_opts.as_deref();
         let base_color = self.eqtb.color_rgba();
         let _ = compile_tikzpicture;
-        let (diagram, tikz_approx) =
-            crate::tikz::compile_tikzpicture_checked(pic_opts, body_str, &self.color_palette, base_color);
+        let (diagram, tikz_approx) = crate::tikz::compile_tikzpicture_checked(
+            effective_opts,
+            body_str,
+            &self.color_palette,
+            base_color,
+        );
         for what in tikz_approx {
             self.approximate(span, what);
         }
@@ -1224,7 +1568,7 @@ impl<'a> TexVm<'a> {
 
         let memo_key = det_hash128(&(
             "tikzpicture",
-            pic_opts.unwrap_or(""),
+            effective_opts.unwrap_or(""),
             body_str,
             base_color,
             self.eqtb.font().size_sp.sp(),

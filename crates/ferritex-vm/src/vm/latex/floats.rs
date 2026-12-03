@@ -37,6 +37,7 @@ impl<'a> TexVm<'a> {
                     for reg in within_regs {
                         self.eqtb.set_count(reg, 0, true);
                     }
+                    self.reset_section_scoped_counters();
                     let s = fmt_sec_no(n);
                     self.last_ref_value = s.clone();
                     self.last_ref_kind = String::from(ref_kind);
@@ -113,21 +114,24 @@ impl<'a> TexVm<'a> {
         } else if in_algorithm {
             let n = self.eqtb.count(CountReg::ALGORITHM_NO) + 1;
             self.eqtb.set_count(CountReg::ALGORITHM_NO, n, true);
-            self.last_ref_value = n.to_string();
+            let s = self.format_counter_with_section("algorithm", n);
+            self.last_ref_value = s.clone();
             self.last_ref_kind = String::from("Algorithm");
-            format!("Algorithm {n}:")
+            format!("Algorithm {s}:")
         } else if in_table {
             let n = self.eqtb.count(CountReg::TABLE_NO) + 1;
             self.eqtb.set_count(CountReg::TABLE_NO, n, true);
-            self.last_ref_value = n.to_string();
+            let s = self.format_counter_with_section("table", n);
+            self.last_ref_value = s.clone();
             self.last_ref_kind = String::from("Table");
-            format!("Table {n}:")
+            format!("Table {s}:")
         } else {
             let n = self.eqtb.count(CountReg::FIGURE_NO) + 1;
             self.eqtb.set_count(CountReg::FIGURE_NO, n, true);
-            self.last_ref_value = n.to_string();
+            let s = self.format_counter_with_section("figure", n);
+            self.last_ref_value = s.clone();
             self.last_ref_kind = String::from("Figure");
-            format!("Figure {n}:")
+            format!("Figure {s}:")
         };
         let fn_id = self.interner.intern("footnotesize");
         let end_cap_id = self.interner.intern("__ferritex_endcaption");
@@ -206,29 +210,45 @@ impl<'a> TexVm<'a> {
         let sub_idx = self.eqtb.count(CountReg::ENUM_I) + 1;
         self.eqtb.set_count(CountReg::ENUM_I, sub_idx, true);
         let letter = ((b'a' + ((sub_idx - 1).clamp(0, 25) as u8)) as char).to_string();
-        let mut seq = Vec::with_capacity(body.len() + 16);
-        seq.push(Token::new(
-            TokenKind::Char {
-                ch: '{',
-                cat: CatCode::BeginGroup,
-            },
-            span,
-        ));
+        let in_table = self.env_stack.iter().any(|e| e.starts_with("table"));
+        let parent_n = if in_table {
+            self.eqtb.count(CountReg::TABLE_NO) + 1
+        } else {
+            self.eqtb.count(CountReg::FIGURE_NO) + 1
+        };
+        let parent_s = self.format_counter_with_section(if in_table { "table" } else { "figure" }, parent_n);
+        self.last_ref_value = format!("{parent_s}{letter}");
+        self.last_ref_kind = String::from(if in_table { "Table" } else { "Figure" });
+        // `subfig.sty`: measure body (`\box0`) and subcaption (`\box2`); wrap caption to `\wd0`
+        // when the subfigure is at least 48pt wide and the caption exceeds `\wd0`, otherwise
+        // center both `\box0` and `\box2` to `max(\wd0, \wd2)` inside `\vtop`.
+        let mut seq = Vec::with_capacity(body.len() + 64);
+        seq.extend(self.tokenize_tex_snippet("{\\setbox0=\\hbox{", span));
         seq.extend(body);
-        if let Some(cap_toks) = subcap {
-            if !cap_toks.is_empty() {
-                self.approximate(span, "\\subfloat: caption set inline instead of below");
-                seq.extend(Self::str_to_other_tokens(&format!(" ({letter}) "), span));
-                seq.extend(cap_toks);
-            }
+        seq.extend(self.tokenize_tex_snippet("}\\setbox2=\\hbox{{\\footnotesize (", span));
+        seq.extend(Self::str_to_other_tokens(&letter, span));
+        if let Some(cap_toks) = subcap.filter(|t| !t.is_empty()) {
+            seq.extend(Self::str_to_tokens(") ", span));
+            let cap_clone = cap_toks.clone();
+            seq.extend(cap_toks);
+            seq.extend(self.tokenize_tex_snippet(
+                "}}\\ifdim \\wd2>\\wd0 \\ifdim \\wd0>48pt \\vtop{\\box0\\vskip 4pt\\vbox{\\hsize=\\wd0\\noindent\\centering\\footnotesize (",
+                span,
+            ));
+            seq.extend(Self::str_to_other_tokens(&letter, span));
+            seq.extend(Self::str_to_tokens(") ", span));
+            seq.extend(cap_clone);
+            seq.extend(self.tokenize_tex_snippet(
+                "\\par}}\\else \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\fi \\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
+                span,
+            ));
+        } else {
+            seq.extend(self.tokenize_tex_snippet(
+                ")}}\\ifdim \\wd2>\\wd0 \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
+                span,
+            ));
         }
-        seq.push(Token::new(
-            TokenKind::Char {
-                ch: '}',
-                cat: CatCode::EndGroup,
-            },
-            span,
-        ));
+        self.in_hmode_hint = true;
         self.push_tokens(seq);
         None
     }
@@ -424,26 +444,29 @@ impl<'a> TexVm<'a> {
                 let sub_idx = self.eqtb.count(CountReg::ENUM_I) + 1;
                 self.eqtb.set_count(CountReg::ENUM_I, sub_idx, true);
                 let letter = ((b'a' + ((sub_idx - 1).clamp(0, 25) as u8)) as char).to_string();
-                let mut out = Vec::with_capacity(body.len() + heading.len() + 12);
-                out.push(Token::new(
-                    TokenKind::Char {
-                        ch: '{',
-                        cat: CatCode::BeginGroup,
-                    },
-                    span,
-                ));
+                let in_table = self.env_stack.iter().any(|e| e.starts_with("table"));
+                let parent_n = if in_table {
+                    self.eqtb.count(CountReg::TABLE_NO) + 1
+                } else {
+                    self.eqtb.count(CountReg::FIGURE_NO) + 1
+                };
+                let parent_s = self.format_counter_with_section(if in_table { "table" } else { "figure" }, parent_n);
+                self.last_ref_value = format!("{parent_s}{letter}");
+                self.last_ref_kind = String::from(if in_table { "Table" } else { "Figure" });
+                let mut out = Vec::with_capacity(body.len() + heading.len() + 64);
+                out.extend(self.tokenize_tex_snippet("{\\setbox0=\\hbox{", span));
                 out.extend(body);
+                out.extend(self.tokenize_tex_snippet("}\\setbox2=\\hbox{{\\footnotesize (", span));
+                out.extend(Self::str_to_other_tokens(&letter, span));
                 if !heading.is_empty() {
-                    out.extend(Self::str_to_other_tokens(&format!(" ({letter}) "), span));
+                    out.extend(Self::str_to_tokens(") ", span));
                     out.extend(heading);
                 }
-                out.push(Token::new(
-                    TokenKind::Char {
-                        ch: '}',
-                        cat: CatCode::EndGroup,
-                    },
+                out.extend(self.tokenize_tex_snippet(
+                    ")}}\\ifdim \\wd2>\\wd0 \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
                     span,
                 ));
+                self.in_hmode_hint = true;
                 self.push_tokens(out);
             }
             "DeclareCaptionLabelSeparator"

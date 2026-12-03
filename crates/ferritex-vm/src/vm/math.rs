@@ -361,6 +361,8 @@ fn si_unit_symbol(name: &str) -> Option<&'static str> {
         "byte" => "B",
         "bar" => "bar",
         "degree" => "{}^{\\circ}",
+        "celsius" | "degreeCelsius" => "{}^{\\circ}C",
+        "angstrom" => "\\mathring{A}",
         "arcminute" => "{}'",
         "arcsecond" => "{}''",
         _ => return None,
@@ -814,9 +816,10 @@ impl<'a> TexVm<'a> {
             RowTag::Auto if numbered => {
                 let n = self.eqtb.count(CountReg::EQUATION_NO) + 1;
                 self.eqtb.set_count(CountReg::EQUATION_NO, n, true);
-                self.last_ref_value = n.to_string();
+                let s = self.format_equation_number(n);
+                self.last_ref_value = s.clone();
                 self.last_ref_kind = String::from("Equation");
-                Some(format!("({n})"))
+                Some(format!("({s})"))
             }
             RowTag::Auto => None,
         };
@@ -1413,11 +1416,32 @@ impl<'a> TexVm<'a> {
         rows
     }
 
-    /// `\\` in an alignment: skip `*` and `[<dimen>]`.
-    fn skip_cr_options(&mut self, span: SourceSpan) {
+    /// `\\` in an alignment: consume `*` and apply positive `[<dimen>]` row depth strut.
+    fn scan_cr_extra_space(&mut self, l: &mut MList, span: SourceSpan) {
         let _ = self.consume_optional_star();
-        if self.try_read_bracket_tokens().is_some() {
-            self.approximate(span, "math alignment: extra row space \\\\[...] dropped");
+        if let Some(opt_toks) = self.try_read_bracket_tokens() {
+            let exp = self.expand_token_vec(opt_toks);
+            let s = self.tokens_to_serialized_tex(&exp);
+            let extra = self.parse_dimen_from_str(&s);
+            if extra > Scaled::ZERO {
+                let bs = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+                let dp_base = if bs.sp() > 0 {
+                    Scaled::from_sp(((bs.sp() as i64) * 3 / 10) as i32)
+                } else {
+                    Scaled::from_pt_f64(3.6)
+                };
+                l.noad(
+                    NoadKind::Ord,
+                    MathField::Strut {
+                        width: Scaled::ZERO,
+                        height: Scaled::ZERO,
+                        depth: dp_base + extra,
+                    },
+                    span,
+                );
+            } else if extra < Scaled::ZERO {
+                self.approximate(span, "math alignment: extra row space \\\\[...] dropped");
+            }
         }
     }
 
@@ -1570,13 +1594,13 @@ impl<'a> TexVm<'a> {
             "]" if end.bracket => return Some(MathStop::CloseBracket),
             "\\" | "cr" | "crcr" | "newline" if end.align => {
                 if name == "\\" {
-                    self.skip_cr_options(span);
+                    self.scan_cr_extra_space(l, span);
                 }
                 return Some(MathStop::Cr);
             }
             "\\" | "cr" | "crcr" | "newline" => {
                 if name == "\\" {
-                    self.skip_cr_options(span);
+                    self.scan_cr_extra_space(l, span);
                 }
             }
             "endaligned" | "endgathered" | "endlgathered" | "endrgathered" | "endsplit" => {
@@ -2787,7 +2811,8 @@ impl<'a> TexVm<'a> {
                 if st.display {
                     st.labels.push(key);
                 } else {
-                    let v = self.eqtb.count(CountReg::EQUATION_NO).max(1).to_string();
+                    let n = self.eqtb.count(CountReg::EQUATION_NO).max(1);
+                    let v = self.format_equation_number(n);
                     self.labels.insert(key, v);
                 }
             }
@@ -2965,8 +2990,17 @@ impl<'a> TexVm<'a> {
                     self.approximate(span, "siunitx: local [...] options ignored");
                 }
                 let a = self.read_macro_arg();
-                let text = Self::format_si_angle(&self.tokens_to_plain_text(&a));
-                l.push(self.text_item_from(text, span));
+                let raw = self.tokens_to_plain_text(&a);
+                let parts: Vec<&str> = raw.split(';').map(str::trim).collect();
+                let suffixes = ["{}^{\\circ}", "{}'", "{}''"];
+                for (idx, part) in parts.iter().take(3).enumerate() {
+                    if !part.is_empty() {
+                        self.push_si_number(part, l, span);
+                        self.push_scantokens_str(&format!("{}}}", suffixes[idx]), span);
+                        let items = self.scan_math_group(st);
+                        l.items.extend(items);
+                    }
+                }
             }
             "Call" => {
                 let fname = self.read_braced_or_word_text();

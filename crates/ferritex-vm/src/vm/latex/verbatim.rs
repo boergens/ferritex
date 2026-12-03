@@ -6,11 +6,69 @@ impl<'a> TexVm<'a> {
     /// Read a URL argument of `\url` / `\path` / `\doi` / `\href` without `%` acting as a comment
     /// when reading directly from an `InputFrame::Source` stream.
     pub(in crate::vm) fn read_verbatim_url_arg(&mut self, allow_any_delim: bool) -> String {
+        self.pop_finished_token_frames();
+        // If an optional-bracket probe (`try_read_bracket_tokens`) just peeked `{` from the
+        // underlying `Source` frame and pushed `Tokens([Space*, '{'])`, rewind back to `{` in
+        // `Source` so `%` inside the URL is read verbatim instead of as a TeX comment.
+        if self.input_stack.len() >= 2 {
+            let rewind_target = match (
+                &self.input_stack[self.input_stack.len() - 2],
+                self.input_stack.last().unwrap(),
+            ) {
+                (
+                    InputFrame::Source {
+                        file_id, bytes, ..
+                    },
+                    InputFrame::Tokens { tokens, cursor },
+                ) => {
+                    let rem = &tokens[*cursor..];
+                    let non_sp: Vec<&Token> = rem
+                        .iter()
+                        .filter(|t| {
+                            !matches!(
+                                t.kind,
+                                TokenKind::Char {
+                                    cat: CatCode::Space,
+                                    ..
+                                }
+                            )
+                        })
+                        .collect();
+                    if non_sp.len() == 1
+                        && matches!(non_sp[0].kind, TokenKind::Char { ch: '{', .. })
+                        && non_sp[0].span.file == *file_id
+                        && matches!(rem.last(), Some(last) if matches!(last.kind, TokenKind::Char { ch: '{', .. }))
+                    {
+                        let start = non_sp[0].span.start as usize;
+                        if start < bytes.len() && bytes[start] == b'{' {
+                            Some((start, non_sp[0].span.line))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((brace_pos, brace_line)) = rewind_target {
+                self.pop_frame();
+                if let Some(InputFrame::Source {
+                    pos, line, limit, ..
+                }) = self.input_stack.last_mut()
+                {
+                    *pos = brace_pos;
+                    *line = brace_line.max(1);
+                    *limit = usize::MAX;
+                }
+            }
+        }
         if let Some(InputFrame::Source {
             bytes,
             pos,
             line,
             state,
+            limit,
             ..
         }) = self.input_stack.last_mut()
         {
@@ -26,16 +84,37 @@ impl<'a> TexVm<'a> {
                     p += 1;
                 }
             }
-            if p < len && matches!(bytes[p], b'\r' | b'\n') {
-                if bytes[p] == b'\r' && p + 1 < len && bytes[p + 1] == b'\n' {
-                    p += 2;
-                } else {
-                    p += 1;
-                }
-                extra_lines += 1;
+            // Skip `%` line comments and at most one non-comment line break before `{url}`
+            let mut saw_plain_nl = false;
+            loop {
                 while p < len && matches!(bytes[p], b' ' | b'\t') {
                     p += 1;
                 }
+                if p < len && bytes[p] == b'%' {
+                    while p < len && bytes[p] != b'\n' && bytes[p] != b'\r' {
+                        p += 1;
+                    }
+                    if p < len {
+                        if bytes[p] == b'\r' && p + 1 < len && bytes[p + 1] == b'\n' {
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                        extra_lines += 1;
+                    }
+                    continue;
+                }
+                if !saw_plain_nl && p < len && matches!(bytes[p], b'\r' | b'\n') {
+                    if bytes[p] == b'\r' && p + 1 < len && bytes[p + 1] == b'\n' {
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                    extra_lines += 1;
+                    saw_plain_nl = true;
+                    continue;
+                }
+                break;
             }
             if p < len {
                 let open = bytes[p];
@@ -47,6 +126,9 @@ impl<'a> TexVm<'a> {
                         let b = bytes[p];
                         p += 1;
                         if b == b'\\' && p < len && matches!(bytes[p], b'{' | b'}' | b'%' | b'\\' | b'#' | b'&' | b'_') {
+                            if bytes[p] == b'\n' {
+                                extra_lines += 1;
+                            }
                             p += 1;
                             continue;
                         }
@@ -62,6 +144,7 @@ impl<'a> TexVm<'a> {
                     *pos = p;
                     *line += extra_lines;
                     *state = ScannerState::MidLine;
+                    *limit = usize::MAX;
                     let raw = String::from_utf8_lossy(&bytes[start..end]);
                     return raw
                         .replace("\\%", "%")
@@ -82,6 +165,7 @@ impl<'a> TexVm<'a> {
                     *pos = p;
                     *line += extra_lines;
                     *state = ScannerState::MidLine;
+                    *limit = usize::MAX;
                     return String::from_utf8_lossy(&bytes[start..end]).into_owned();
                 }
             }
@@ -177,11 +261,13 @@ impl<'a> TexVm<'a> {
     /// Reads optional raw `[...]` options immediately following `\begin{lstlisting}` or `\lstinline`
     /// without letting `%` or `#` inside `caption={...}` break scanning.
     pub(in crate::vm) fn try_read_raw_lstlisting_brackets(&mut self) -> Option<String> {
+        self.pop_finished_token_frames();
         if let Some(InputFrame::Source {
             bytes,
             pos,
             line,
             state,
+            limit,
             ..
         }) = self.input_stack.last_mut()
         {
@@ -206,9 +292,11 @@ impl<'a> TexVm<'a> {
                     } else if b == b']' && brace_depth == 0 {
                         let end = *pos - 1;
                         *state = ScannerState::MidLine;
+                        *limit = usize::MAX;
                         return Some(String::from_utf8_lossy(&bytes[start..end]).into_owned());
                     }
                 }
+                *limit = usize::MAX;
                 return Some(String::from_utf8_lossy(&bytes[start..*pos]).into_owned());
             } else {
                 *pos = saved_pos;
