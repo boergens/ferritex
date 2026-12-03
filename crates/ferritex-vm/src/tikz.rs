@@ -1600,7 +1600,7 @@ fn parse_path_stmt(
                 cur_pt = p2;
             }
         } else if cur.starts_with("node") {
-            cur = parse_optional_inline_edge_nodes(
+            let next_cur = parse_optional_inline_edge_nodes(
                 cur,
                 cur_pt,
                 cur_pt,
@@ -1610,6 +1610,11 @@ fn parse_path_stmt(
                 named_styles,
                 labels,
             );
+            if next_cur.len() == cur.len() {
+                cur = &cur[4..];
+            } else {
+                cur = next_cur;
+            }
         } else {
             // Advance past unrecognized token safely to avoid infinite loops
             let ch = cur.chars().next().unwrap();
@@ -1642,7 +1647,8 @@ fn parse_optional_inline_edge_nodes<'a>(
     while let Some(after_kw) = cur.trim_start().strip_prefix("node") {
         let mut r = after_kw.trim_start();
         let mut n_opts = String::new();
-        while r.starts_with('[') || r.starts_with('(') {
+        let mut explicit_at: Option<(f64, f64)> = None;
+        loop {
             if r.starts_with('[') {
                 let (r2, o) = take_bracket_str(r);
                 if !n_opts.is_empty() {
@@ -1650,9 +1656,29 @@ fn parse_optional_inline_edge_nodes<'a>(
                 }
                 n_opts.push_str(&o);
                 r = r2.trim_start();
-            } else {
+            } else if r.starts_with('(') {
                 let (r2, _) = take_paren_str(r);
                 r = r2.trim_start();
+            } else if let Some(after_at) = r.strip_prefix("at") {
+                if after_at.starts_with(|c: char| c.is_whitespace() || c == '(') {
+                    let after_at = after_at.trim_start();
+                    if after_at.starts_with('(') {
+                        let (r2, c_str) = take_paren_str(after_at);
+                        if let Some((xs, ys)) = c_str.split_once(',') {
+                            if let (Some(x), Some(y)) = (
+                                parse_tikz_dimen_pt(xs, unit_x_pt),
+                                parse_tikz_dimen_pt(ys, unit_x_pt),
+                            ) {
+                                explicit_at = Some((x, y));
+                            }
+                        }
+                        r = r2.trim_start();
+                        continue;
+                    }
+                }
+                break;
+            } else {
+                break;
             }
         }
         if !r.starts_with('{') {
@@ -1669,8 +1695,9 @@ fn parse_optional_inline_edge_nodes<'a>(
             named_styles,
             0,
         );
-        let mid_x = 0.5 * (p0.0 + p1.0) + st.xshift_pt;
-        let mid_y = 0.5 * (p0.1 + p1.1) + st.yshift_pt;
+        let (base_x, base_y) = explicit_at.unwrap_or((0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1)));
+        let mid_x = base_x + st.xshift_pt;
+        let mid_y = base_y + st.yshift_pt;
         let (lx, ly) = apply_anchor_offset(mid_x, mid_y, st.label_anchor);
         labels.push(RawLabel {
             x_pt: lx,

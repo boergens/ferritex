@@ -495,6 +495,17 @@ fn unfilter_row(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(
 /// differences heuristic) for a `/Predictor 15` stream.
 fn png_filter_rows(pixels: &[u8], row_bytes: usize, height: usize, bpp: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(height * (row_bytes + 1));
+    if pixels.len() > 1_000_000 {
+        for y in 0..height {
+            let cur = &pixels[y * row_bytes..(y + 1) * row_bytes];
+            out.push(1u8);
+            for i in 0..row_bytes {
+                let a = if i >= bpp { cur[i - bpp] } else { 0 };
+                out.push(cur[i].wrapping_sub(a));
+            }
+        }
+        return out;
+    }
     let zero = vec![0u8; row_bytes];
     let mut cand = vec![0u8; row_bytes];
     let mut best = vec![0u8; row_bytes];
@@ -507,7 +518,8 @@ fn png_filter_rows(pixels: &[u8], row_bytes: usize, height: usize, bpp: usize) -
         };
         let mut best_score = u64::MAX;
         let mut best_filter = 0u8;
-        for filter in 0..5u8 {
+        let filter_count = if pixels.len() > 1_000_000 { 3u8 } else { 5u8 };
+        for filter in 0..filter_count {
             for i in 0..row_bytes {
                 let a = if i >= bpp { cur[i - bpp] } else { 0 };
                 let b = prev[i];

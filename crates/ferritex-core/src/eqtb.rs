@@ -480,6 +480,8 @@ impl CountReg {
     pub const ENUM_LABEL_STYLE: usize = 4235;
     /// Next user `\dimen` slot allocated by `\newlength` (`3900..4090`).
     pub const NEXT_CUSTOM_DIMEN: usize = 4236;
+    /// Scratch slot for LaTeX/package integer parameters (`\interdisplaylinepenalty`, etc.).
+    pub const LATEX_MISC_COUNT: usize = 4237;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
     /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
     pub const PDF_INT_PARAMS_BASE: usize = 4240;

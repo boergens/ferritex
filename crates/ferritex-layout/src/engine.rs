@@ -6014,4 +6014,82 @@ User environments expand cleanly across checkpoints.
             assert_eq!(a.content_hash, b.content_hash);
         }
     }
+
+    #[test]
+    fn wave2_arxiv_inlining_math_moving_args_newif_algo2e_and_incremental() {
+        let vfs = ferritex_vfs::MemoryVfs::new();
+        let mut engine = IncrementalEngine::new(&vfs);
+        let src = r#"\documentclass[twocolumn]{IEEEtran}
+\usepackage{amsmath,amssymb,algorithm2e,ifthen,tikz,acronym}
+\newif\ifcameraready
+\camerareadytrue
+\newboolean{showextra}
+\setboolean{showextra}{true}
+\DeclareMathAlphabet{\mathpzc}{OT1}{pzc}{m}{it}
+\SetKwInOut{Parameter}{Parameter}
+\newacronym{sgd}{SGD}{Stochastic Gradient Descent}
+\let\eps\varepsilon
+\AtBeginDocument{\newcommand{\hookword}{HOOKOK}}
+\title{Convergence of $\alpha/\beta$ Methods}
+\author{Alice$^{\dagger}$ and Bob$^{\ast}$}
+\begin{document}
+\maketitle
+\section{Bounds for $\lambda \in \mathbb{R}$ and \texorpdfstring{$\Sigma$}{Sigma}}
+\ifcameraready CAMREADY \else DRAFT \fi
+\ifthenelse{\boolean{showextra}}{IFTHENOK}{IFTHENBAD}
+\makeatletter\@ifundefined{nosuchcommandxyz}{UNDEFOK}{UNDEFBAD}\makeatother
+\hookword{} and \acf{sgd} with \underline{underlined text} and $\eps > 0$.\footnote{Recall $v \in Q$ with $\frac{1}{k}$ and $q^\dagger$.}
+\begin{IEEEeqnarray}{rCl}
+  S^{n-1} &\xrightarrow[\text{sub}]{\iota}& \mathpzc{F}(x) + \Box + \nicefrac{1}{2}
+\end{IEEEeqnarray}
+\begin{algorithm}[h]
+\KwIn{Matrix $A \in \mathbb{R}^{n\times n}$}
+\KwOut{Vector $y$}
+\Parameter{Step $\eta$}
+\For(outer loop){$i = 1$ \KwTo $n$}{
+  \eIf{$x_i > 0$}{\Return $x_i$}{y \leftarrow 0}
+}
+\caption{Fast solver}
+\end{algorithm}
+\begin{tikzpicture}
+\draw[color=black] (0,0) rectangle (1,1);
+\draw[color=black,anchor=north west] node at (0.5,0.5) {obs};
+\end{tikzpicture}
+\clearpage
+{\fontsize{9}{11}\selectfont\linespread{1.05}Second page with \acp{sgd} and \vspace{2mm} marker.\qed}
+\end{document}
+"#;
+        let cold = engine.compile_cold(src.as_bytes(), &vfs);
+        assert!(
+            cold.diagnostics.is_empty(),
+            "expected zero errors/warnings, got: {:?}",
+            cold.diagnostics
+        );
+
+        let mut all_text = String::new();
+        for p in engine.pages() {
+            for el in &p.elements {
+                if let LayoutElement::GlyphRun { text, .. } = el {
+                    all_text.push_str(text);
+                    all_text.push(' ');
+                }
+            }
+        }
+        assert!(all_text.contains("CAMREADY"), "missing \\newif true branch: {all_text}");
+        assert!(all_text.contains("IFTHENOK"), "missing \\ifthenelse branch: {all_text}");
+        assert!(all_text.contains("UNDEFOK"), "missing \\@ifundefined branch: {all_text}");
+        assert!(all_text.contains("HOOKOK"), "missing \\AtBeginDocument hook: {all_text}");
+        assert!(all_text.contains("Stochastic Gradient Descent"), "missing \\acf expansion: {all_text}");
+        assert!(all_text.contains("SGDs"), "missing \\acp plural on page 2: {all_text}");
+
+        let edited = src.replace("\\vspace{2mm}", "\\vspace{7mm}");
+        let inc = engine.compile_incremental(edited.as_bytes(), &vfs);
+        assert!(inc.stats.was_incremental);
+        let mut oracle = IncrementalEngine::new(&vfs);
+        oracle.compile_cold(edited.as_bytes(), &vfs);
+        assert_eq!(engine.pages().len(), oracle.pages().len());
+        for (a, b) in engine.pages().iter().zip(oracle.pages().iter()) {
+            assert_eq!(a.content_hash, b.content_hash);
+        }
+    }
 }

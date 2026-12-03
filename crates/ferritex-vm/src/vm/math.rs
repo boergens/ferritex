@@ -481,6 +481,23 @@ fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
         "eqqcolon" => "=\\mathrel{\\mkern-1.2mu}\\vcentcolon",
         "eqcolon" => "\\mathrel{-}\\mathrel{\\mkern-1.2mu}\\vcentcolon",
         "dotsb" | "dotsm" | "dotsi" if !amsmath => "\\cdots",
+        // latexsym / amsfonts / amssymb aliases
+        "Box" => "\\square",
+        "Diamond" => "\\lozenge",
+        "leadsto" => "\\rightsquigarrow",
+        "lhd" => "\\mathbin{\\mathchar\"0443}",
+        "rhd" => "\\mathbin{\\mathchar\"0442}",
+        "unlhd" => "\\mathbin{\\mathchar\"0445}",
+        "unrhd" => "\\mathbin{\\mathchar\"0444}",
+        "Join" => "\\mathrel{\\mathchar\"056F\\mkern-13.8mu\\mathchar\"056E}",
+        "checkmark" => "{\\mathchar\"0458}",
+        "yen" => "{\\mathchar\"0455}",
+        "circledR" => "{\\mathchar\"0472}",
+        "maltese" => "{\\mathchar\"047A}",
+        "lbrack" => "[",
+        "rbrack" => "]",
+        "llbracket" => "[\\mkern-2.5mu[",
+        "rrbracket" => "]\\mkern-2.5mu]",
         _ => return None,
     })
 }
@@ -1825,8 +1842,8 @@ impl<'a> TexVm<'a> {
                 }
             }
             // ---- operators ----
-            "operatorname" | "operatorname*" => {
-                let star = self.consume_optional_star();
+            "operatorname" | "operatorname*" | "operatornamewithlimits" => {
+                let star = name == "operatornamewithlimits" || self.consume_optional_star();
                 let text = self.read_braced_or_word_text();
                 let lim = if star { Limits::Normal } else { Limits::NoLimits };
                 // amsmath: `\mathop{\kern\z@\operator@font #1}`, `\newmcodes@` inside.
@@ -1948,6 +1965,8 @@ impl<'a> TexVm<'a> {
             "mathtt" => self.math_alphabet(fam::TT as i32, l, st, span),
             "mathfrak" => self.math_alphabet(fam::FRAK as i32, l, st, span),
             "mathscr" => self.math_alphabet(fam::SCR as i32, l, st, span),
+            "bold" => self.math_alphabet(fam::BF as i32, l, st, span),
+            "lefteqn" => self.math_comp(NoadKind::Ord, l, st, span),
             "rm" | "rmfamily" | "upshape" | "normalfont" | "mdseries" => st.fam = fam::RM as i32,
             "bf" | "bfseries" => st.fam = fam::BF as i32,
             "it" | "itshape" | "sl" | "slshape" | "em" => st.fam = fam::IT as i32,
@@ -2067,6 +2086,86 @@ impl<'a> TexVm<'a> {
                 };
                 l.noad(kind, MathField::List(vec![MathItem::Noad(op)]), span);
             }
+            "xrightarrow" | "xleftarrow" | "xleftrightarrow" | "xRightarrow" | "xLeftarrow"
+            | "xLeftrightarrow" | "xhookrightarrow" | "xhookleftarrow" | "xmapsto"
+            | "xrightleftharpoons" => {
+                let sub_opt = self
+                    .try_read_bracket_tokens()
+                    .map(|t| collapse_field(self.scan_tokens_as_group(t, st)));
+                let sup_field = self.scan_math_field(st);
+                let arrow_sym = match name.as_str() {
+                    "xleftarrow" | "xhookleftarrow" => MathChar::new(fam::SY, 0x20),
+                    "xleftrightarrow" => MathChar::new(fam::SY, 0x24),
+                    "xRightarrow" => MathChar::new(fam::SY, 0x29),
+                    "xLeftarrow" => MathChar::new(fam::SY, 0x28),
+                    "xLeftrightarrow" => MathChar::new(fam::SY, 0x2C),
+                    _ => MathChar::new(fam::SY, 0x21),
+                };
+                let mut op = Noad::new(
+                    NoadKind::Op(Limits::Limits),
+                    MathField::Char(arrow_sym),
+                    span,
+                );
+                op.sup = sup_field;
+                if let Some(sub_f) = sub_opt {
+                    op.sub = sub_f;
+                }
+                l.noad(NoadKind::Rel, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "overrightarrow" | "overleftarrow" | "overleftrightarrow" | "underrightarrow"
+            | "underleftarrow" | "underleftrightarrow" => {
+                let base = self.scan_math_field(st);
+                let arrow_sym = match name.as_str() {
+                    "overleftarrow" | "underleftarrow" => MathChar::new(fam::SY, 0x20),
+                    "overleftrightarrow" | "underleftrightarrow" => MathChar::new(fam::SY, 0x24),
+                    _ => MathChar::new(fam::SY, 0x21),
+                };
+                let mut op = Noad::new(NoadKind::Op(Limits::Limits), base, span);
+                if name.starts_with("under") {
+                    op.sub = MathField::Char(arrow_sym);
+                } else {
+                    op.sup = MathField::Char(arrow_sym);
+                }
+                l.noad(NoadKind::Ord, MathField::List(vec![MathItem::Noad(op)]), span);
+            }
+            "nicefrac" | "sfrac" => {
+                let _ = self.try_read_bracket_tokens();
+                let num = self.scan_math_field(st);
+                let den = self.scan_math_field(st);
+                let mut n_top = Noad::new(NoadKind::Ord, MathField::Empty, span);
+                n_top.sup = num;
+                l.push(MathItem::Noad(n_top));
+                l.push(MathItem::Kern {
+                    width: Scaled(-(2 << 16)),
+                    mu: true,
+                });
+                l.noad(NoadKind::Ord, char_field(fam::MI, 0x3D), span);
+                l.push(MathItem::Kern {
+                    width: Scaled(-(1 << 16)),
+                    mu: true,
+                });
+                let mut n_bot = Noad::new(NoadKind::Ord, MathField::Empty, span);
+                n_bot.sub = den;
+                l.push(MathItem::Noad(n_bot));
+            }
+            "bordermatrix" => {
+                let body = self.read_macro_arg();
+                let mut matrix_src = String::from("\\begin{pmatrix}");
+                let mut i = 0usize;
+                while i < body.len() {
+                    match body[i].kind {
+                        TokenKind::ControlSeq(cid) if self.interner.resolve(cid) == "cr" => {
+                            matrix_src.push_str("\\\\");
+                        }
+                        _ => {
+                            matrix_src.push_str(&self.tokens_to_serialized_tex(&body[i..=i]));
+                        }
+                    }
+                    i += 1;
+                }
+                matrix_src.push_str("\\end{pmatrix}");
+                self.push_scantokens_str(&matrix_src, span);
+            }
             // ---- delimiters ----
             "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
             | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
@@ -2093,13 +2192,14 @@ impl<'a> TexVm<'a> {
                 l.noad(kind, big, span);
             }
             // ---- dots ----
-            "dots" | "ldots" | "cdots" | "dotsc" | "dotsb" | "dotsm" | "dotsi" | "dotso"
-                if ams || matches!(name.as_str(), "dots" | "ldots" | "cdots") =>
+            "dots" | "ldots" | "hdots" | "cdots" | "dotsc" | "dotsb" | "dotsm" | "dotsi" | "dotso"
+                if ams || matches!(name.as_str(), "dots" | "ldots" | "hdots" | "cdots") =>
             {
+                let dname = if name == "hdots" { "ldots" } else { name.as_str() };
                 if ams {
-                    self.ams_dots(&name, l, st, span);
+                    self.ams_dots(dname, l, st, span);
                 } else {
-                    let c = if name == "cdots" {
+                    let c = if dname == "cdots" {
                         MathChar::new(fam::SY, 0x01)
                     } else {
                         MathChar::new(fam::MI, 0x3A)
@@ -2376,6 +2476,7 @@ impl<'a> TexVm<'a> {
                         ),
                         Some(
                             PrimId::PhysicsMathMacro
+                            | PrimId::NativeMathCmd
                             | PrimId::SiNum
                             | PrimId::SiUnit
                             | PrimId::SiQty,

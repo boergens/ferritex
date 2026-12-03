@@ -808,10 +808,12 @@ impl<'a> Encoder<'a> {
         if max_len < MIN_MATCH {
             return (0, 0);
         }
+        let max_chain = if d.len() > 1_000_000 { 8 } else { MAX_CHAIN };
+        let nice = if d.len() > 1_000_000 { 32 } else { NICE_MATCH };
         let mut best = prev_len.max(MIN_MATCH - 1);
         let mut best_dist = 0;
         let mut chain = 0;
-        while cand != NIL && chain < MAX_CHAIN {
+        while cand != NIL && chain < max_chain {
             let c = cand as usize;
             // `prev` is a ring of WSIZE entries: a distance of WSIZE would read the slot that
             // position `i` itself just overwrote.
@@ -826,7 +828,7 @@ impl<'a> Encoder<'a> {
                 if l > best {
                     best = l;
                     best_dist = i - c;
-                    if l >= NICE_MATCH.min(max_len) {
+                    if l >= nice.min(max_len) {
                         break;
                     }
                 }
@@ -867,6 +869,33 @@ impl<'a> Encoder<'a> {
     /// `i` is not longer.
     fn run(&mut self, last: bool) {
         let n = self.data.len();
+        if n > 1_000_000 {
+            let mut i = 0;
+            while i < n {
+                let cand = self.insert(i);
+                let (len, dist) = if cand != NIL {
+                    self.longest_match(i, cand, 0)
+                } else {
+                    (0, 0)
+                };
+                if len >= MIN_MATCH {
+                    self.matched(len, dist);
+                    if len <= 8 {
+                        for p in i + 1..i + len {
+                            self.insert(p);
+                        }
+                    } else {
+                        self.insert(i + len - 1);
+                    }
+                    i += len;
+                } else {
+                    self.literal(self.data[i]);
+                    i += 1;
+                }
+            }
+            self.flush_block(last);
+            return;
+        }
         let mut i = 0;
         let mut pending: Option<(usize, usize)> = None;
         while i < n {
@@ -881,8 +910,18 @@ impl<'a> Encoder<'a> {
                 Some((plen, pdist)) if len <= plen => {
                     // Emit the match that starts at i - 1; i is already hashed.
                     self.matched(plen, pdist);
-                    for p in i + 1..i - 1 + plen {
-                        self.insert(p);
+                    if plen <= 32 {
+                        for p in i + 1..i - 1 + plen {
+                            self.insert(p);
+                        }
+                    } else {
+                        for p in i + 1..(i + 15).min(i - 1 + plen) {
+                            self.insert(p);
+                        }
+                        let tail = (i - 1 + plen).saturating_sub(2).max(i + 15);
+                        for p in tail..i - 1 + plen {
+                            self.insert(p);
+                        }
                     }
                     i = i - 1 + plen;
                     pending = None;
