@@ -1,6 +1,10 @@
 //! Font selection (NFSS), text commands, LaTeX text symbols, colour and boxes.
 
 use crate::vm::*;
+use super::classes::{
+    LAYOUT_CLASS_REG, LAYOUT_FLAG_IEEE_COMPSOC, LAYOUT_FLAG_LATEX_DOC, NORM_BLS_MACRO,
+    NORM_FSIZE_MACRO,
+};
 use ferritex_core::eqtb::BoxReg;
 
 impl<'a> TexVm<'a> {
@@ -294,40 +298,46 @@ impl<'a> TexVm<'a> {
                 let bls_s = self.read_braced_or_word_text();
                 let sz = self.parse_nfss_size(&sz_s);
                 let bls = self.parse_nfss_size(&bls_s);
-                if sz.sp() > 0 {
-                    let mut fk = self.eqtb.font();
-                    fk.size_sp = sz;
-                    self.eqtb.set_font(fk, false);
-                }
-                if bls.sp() > 0 {
+                self.apply_nfss_size_and_bls(sz, bls, false);
+            }
+            "selectfont" => {
+                let nominal_bls = self.current_nominal_f_baselineskip();
+                if nominal_bls.sp() > 0 {
+                    let eff_bls = self.stretch_baselineskip(nominal_bls);
                     self.eqtb
-                        .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(bls), false);
+                        .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(eff_bls), false);
+                    self.eqtb.set_skip(
+                        SkipReg::LATEX_NORMALBASELINESKIP,
+                        GlueSpec::fixed(eff_bls),
+                        false,
+                    );
                 }
             }
-            "selectfont" | "boldmath" | "unboldmath" => {}
+            "boldmath" | "unboldmath" => {}
             "linespread" => {
                 let f_s = self.read_braced_or_word_text();
-                if let Ok(factor) = f_s.trim().parse::<f64>() {
-                    if factor > 0.1 && factor < 10.0 {
-                        let cur = self.eqtb.skip(SkipReg::BASELINESKIP).width;
-                        let base = if cur.sp() > 0 {
-                            cur
-                        } else {
-                            Scaled::from_pt_f64(self.base_font_pt * 1.2)
-                        };
-                        let next = Scaled::from_sp(((base.sp() as f64) * factor) as i32);
-                        self.eqtb
-                            .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(next), false);
+                let trimmed = f_s.trim();
+                if let Ok(factor) = trimmed.parse::<f64>() {
+                    if factor > 0.05 && factor < 20.0 {
+                        self.set_other_str_macro("baselinestretch", trimmed, false, span);
+                        let base = self.current_nominal_f_baselineskip();
+                        if base.sp() > 0 {
+                            let next = self.stretch_baselineskip(base);
+                            self.eqtb
+                                .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(next), false);
+                            self.eqtb.set_skip(
+                                SkipReg::LATEX_NORMALBASELINESKIP,
+                                GlueSpec::fixed(next),
+                                false,
+                            );
+                        }
                     }
                 }
             }
             "ninept" => {
-                let mut fk = self.eqtb.font();
-                fk.size_sp = Scaled::from_pt_f64(9.0);
-                self.eqtb.set_font(fk, false);
-                self.eqtb.set_skip(
-                    SkipReg::BASELINESKIP,
-                    GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                self.apply_nfss_size_and_bls(
+                    Scaled::from_pt_f64(9.0),
+                    Scaled::from_pt_f64(11.0),
                     false,
                 );
             }
@@ -543,14 +553,208 @@ impl<'a> TexVm<'a> {
         FontKey::styled(next_style, cur.size_sp)
     }
 
-    /// `\normalsize`, `\large`, ...: the size and `\baselineskip` of size10/11/12.clo.
+    pub(in crate::vm) fn set_other_str_macro(
+        &mut self,
+        name: &str,
+        val: &str,
+        global: bool,
+        span: SourceSpan,
+    ) {
+        let id = self.interner.intern(name);
+        let body = Self::str_to_other_tokens(val, span);
+        let mid = self.macros.alloc(MacroDef {
+            name: id,
+            param_count: 0,
+            prefix_tokens: Vec::new(),
+            param_delimiters: Vec::new(),
+            optional_default: None,
+            long: true,
+            outer: false,
+            protected: false,
+            body,
+        });
+        self.eqtb.set_cs(id, CsBinding::Macro(mid), global);
+    }
+
+    /// Current `\baselinestretch` decimal factor when non-unity (`!= 1`).
+    pub(in crate::vm) fn current_baselinestretch(&self) -> Option<String> {
+        let id = self.interner.lookup("baselinestretch")?;
+        let CsBinding::Macro(mid) = self.eqtb.cs(id) else {
+            return None;
+        };
+        let exp = self.expand_zero_arg_macros(&self.macros.get(mid).body);
+        let s = self.tokens_to_plain_text(&exp).trim().to_string();
+        let v = s.parse::<f64>().ok()?;
+        if v > 0.05 && v < 20.0 && (v - 1.0).abs() > 1e-9 {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    /// Multiply a nominal (unstretched) `\baselineskip` by `\baselinestretch` using TeX's
+    /// exact fixed-point decimal scaling (`\baselineskip=\baselinestretch\baselineskip`).
+    pub(in crate::vm) fn stretch_baselineskip(&self, nominal_bls: Scaled) -> Scaled {
+        if let Some(ref factor_s) = self.current_baselinestretch() {
+            self.scale_dimen_by_decimal(nominal_bls, factor_s)
+        } else {
+            nominal_bls
+        }
+    }
+
+    fn lookup_sp_macro(&self, name: &str) -> Option<Scaled> {
+        let id = self.interner.lookup(name)?;
+        let CsBinding::Macro(mid) = self.eqtb.cs(id) else {
+            return None;
+        };
+        let txt = self.tokens_to_plain_text(&self.macros.get(mid).body);
+        let sp = txt.trim().strip_suffix("sp")?.trim().parse::<i32>().ok()?;
+        (sp > 0).then_some(Scaled::from_sp(sp))
+    }
+
+    /// Class/package nominal `(font_size, unity_baselineskip)` for `\normalsize`.
+    pub(in crate::vm) fn nominal_normal_size_and_bls(&self) -> (Scaled, Scaled) {
+        let class_pt = self.base_font_pt.round() as i32;
+        let (def_pt, def_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+        let sz = self
+            .lookup_sp_macro(NORM_FSIZE_MACRO)
+            .unwrap_or_else(|| Scaled::from_pt_f64(def_pt));
+        let bls = self
+            .lookup_sp_macro(NORM_BLS_MACRO)
+            .unwrap_or_else(|| Scaled::from_pt_f64(def_bls));
+        (sz, bls)
+    }
+
+    pub(in crate::vm) fn current_nominal_f_baselineskip(&mut self) -> Scaled {
+        if let Some(id) = self.interner.lookup("f@baselineskip") {
+            if let CsBinding::Macro(mid) = self.eqtb.cs(id) {
+                let s = self.tokens_to_plain_text(&self.macros.get(mid).body);
+                let parsed = self.parse_nfss_size(&s);
+                if parsed.sp() > 0 {
+                    return parsed;
+                }
+            }
+        }
+        self.nominal_normal_size_and_bls().1
+    }
+
+    /// Update `\f@size`, `\f@baselineskip` (nominal), current font size, and stretched
+    /// `\baselineskip` / `\normalbaselineskip` (`latex.ltx` `\set@fontsize` + `\size@update`).
+    pub(in crate::vm) fn apply_nfss_size_and_bls(
+        &mut self,
+        sz: Scaled,
+        nominal_bls: Scaled,
+        global: bool,
+    ) {
+        let span = SourceSpan::default();
+        if sz.sp() > 0 {
+            let mut fk = self.eqtb.font();
+            fk.size_sp = sz;
+            self.eqtb.set_font(fk, global);
+            let mut sz_str = String::new();
+            ferritex_core::scaled::print_scaled(&mut sz_str, sz.sp());
+            self.set_other_str_macro("f@size", &sz_str, global, span);
+        }
+        if nominal_bls.sp() > 0 {
+            let mut bls_str = String::new();
+            ferritex_core::scaled::print_scaled(&mut bls_str, nominal_bls.sp());
+            bls_str.push_str("pt");
+            self.set_other_str_macro("f@baselineskip", &bls_str, global, span);
+            let eff_bls = self.stretch_baselineskip(nominal_bls);
+            self.eqtb
+                .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(eff_bls), global);
+            self.eqtb.set_skip(
+                SkipReg::LATEX_NORMALBASELINESKIP,
+                GlueSpec::fixed(eff_bls),
+                global,
+            );
+        }
+    }
+
+    /// Synchronize `\normalsize` and preamble `\baselinestretch` at `\begin{document}`
+    /// (`latex.ltx` line 9060) before Checkpoint 0 is captured.
+    pub fn sync_begin_document_spacing(&mut self) {
+        if (self.eqtb.count(LAYOUT_CLASS_REG) & LAYOUT_FLAG_LATEX_DOC) == 0 {
+            return;
+        }
+        let (sz, nominal_bls) = self.nominal_normal_size_and_bls();
+        self.apply_nfss_size_and_bls(sz, nominal_bls, true);
+    }
+
+    fn ieeetran_size_sp(class_pt: i32, compsoc: bool, size: LatexSize) -> (Scaled, Scaled) {
+        use LatexSize::*;
+        let (sz_num, bls_num): (f64, f64) = match (class_pt, size) {
+            (9, Tiny) => (5.0, 6.0),
+            (9, Script) => (7.0, 8.0),
+            (9, Footnote) => (8.0, 9.0),
+            (9, Small) => (8.5, 10.0),
+            (9, Normal) => (9.0, 11.0476),
+            (9, Large) => (10.0, 12.0),
+            (9, Large2) => (12.0, 14.0),
+            (9, Large3) => (14.0, 17.0),
+            (9, Huge) => (17.0, 20.0),
+            (9, Huge2) => (20.0, 24.0),
+
+            (11, Tiny) => (6.0, 7.0),
+            (11, Script) => (8.0, 9.0),
+            (11, Footnote) => (9.0, 10.5),
+            (11, Small) => (10.0, 12.0),
+            (11, Normal) => (11.0, 13.5),
+            (11, Large) => (12.0, 14.0),
+            (11, Large2) => (14.0, 17.0),
+            (11, Large3) => (17.0, 20.0),
+            (11, Huge) => (20.0, 24.0),
+            (11, Huge2) => (24.0, 28.0),
+
+            (12, Tiny) => (6.0, 7.0),
+            (12, Script) => (8.0, 9.0),
+            (12, Footnote) => (9.0, 10.5),
+            (12, Small) => (10.0, 12.0),
+            (12, Normal) => (12.0, 14.0),
+            (12, Large) => (14.0, 17.0),
+            (12, Large2) => (17.0, 20.0),
+            (12, Large3) => (20.0, 24.0),
+            (12, Huge) => (22.0, 26.0),
+            (12, Huge2) => (24.0, 28.0),
+
+            (_, Tiny) => (5.0, 6.0),
+            (_, Script) => (7.0, 8.0),
+            (_, Footnote) => (8.0, 9.0),
+            (_, Small) => (9.0, 10.0),
+            (_, Normal) => (10.0, 12.0),
+            (_, Large) => (12.0, 14.0),
+            (_, Large2) => (14.0, 17.0),
+            (_, Large3) => (17.0, 20.0),
+            (_, Huge) => (20.0, 24.0),
+            (_, Huge2) => (24.0, 28.0),
+        };
+        if compsoc {
+            let to_bp_sp = |v: f64| {
+                let raw = Scaled::from_pt_f64(v).sp();
+                Scaled::from_sp(
+                    ferritex_core::scaled::xn_over_d(raw, 7227, 7200).map_or(raw, |x| x.0),
+                )
+            };
+            (to_bp_sp(sz_num), to_bp_sp(bls_num))
+        } else {
+            (Scaled::from_pt_f64(sz_num), Scaled::from_pt_f64(bls_num))
+        }
+    }
+
+    /// `\normalsize`, `\large`, ...: the size and `\baselineskip` of `size10/11/12.clo`
+    /// (or class-specific `IEEEtran` / `ClassProfile` nominal sizes), scaled by `\baselinestretch`.
     pub(in crate::vm) fn set_latex_size(&mut self, size: LatexSize) {
         let class_pt = self.base_font_pt.round() as i32;
-        let (pt, bls) = latex_size_pt(class_pt, size);
-        let mut fk = self.eqtb.font();
-        fk.size_sp = Scaled::from_pt_f64(pt);
-        self.eqtb.set_font(fk, false);
-        self.eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(bls)), false);
+        let flags = self.eqtb.count(LAYOUT_CLASS_REG);
+        let (sz, nominal_bls) = if size == LatexSize::Normal {
+            self.nominal_normal_size_and_bls()
+        } else if (flags & 0xFF) == 1 {
+            Self::ieeetran_size_sp(class_pt, (flags & LAYOUT_FLAG_IEEE_COMPSOC) != 0, size)
+        } else {
+            let (pt, bls) = latex_size_pt(class_pt, size);
+            (Scaled::from_pt_f64(pt), Scaled::from_pt_f64(bls))
+        };
+        self.apply_nfss_size_and_bls(sz, nominal_bls, false);
         if size == LatexSize::Normal {
             self.set_latex_display_skips(class_pt);
         }
@@ -564,22 +768,16 @@ impl<'a> TexVm<'a> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "eightpt" => {
-                let mut fk = self.eqtb.font();
-                fk.size_sp = Scaled::from_pt_f64(8.0);
-                self.eqtb.set_font(fk, false);
-                self.eqtb.set_skip(
-                    SkipReg::BASELINESKIP,
-                    GlueSpec::fixed(Scaled::from_pt_f64(9.5)),
+                self.apply_nfss_size_and_bls(
+                    Scaled::from_pt_f64(8.0),
+                    Scaled::from_pt_f64(9.5),
                     false,
                 );
             }
             "tenpt" => {
-                let mut fk = self.eqtb.font();
-                fk.size_sp = Scaled::from_pt_f64(10.0);
-                self.eqtb.set_font(fk, false);
-                self.eqtb.set_skip(
-                    SkipReg::BASELINESKIP,
-                    GlueSpec::fixed(Scaled::from_pt_f64(12.0)),
+                self.apply_nfss_size_and_bls(
+                    Scaled::from_pt_f64(10.0),
+                    Scaled::from_pt_f64(12.0),
                     false,
                 );
             }
@@ -633,20 +831,21 @@ impl<'a> TexVm<'a> {
                 }
             }
             "@setfontsize" => {
-                let _cmd = self.read_macro_arg();
+                let cmd_toks = self.read_macro_arg();
                 let sz_s = self.read_braced_or_word_text();
                 let bls_s = self.read_braced_or_word_text();
                 let sz = self.parse_nfss_size(&sz_s);
                 let bls = self.parse_nfss_size(&bls_s);
-                if sz.sp() > 0 {
-                    let mut fk = self.eqtb.font();
-                    fk.size_sp = sz;
-                    self.eqtb.set_font(fk, false);
+                if !self.in_document
+                    && sz.sp() > 0
+                    && bls.sp() > 0
+                    && cmd_toks.iter().any(|t| {
+                        matches!(t.kind, TokenKind::ControlSeq(id) if self.interner.resolve(id) == "normalsize")
+                    })
+                {
+                    self.record_class_normal_metrics(sz, bls, span);
                 }
-                if bls.sp() > 0 {
-                    self.eqtb
-                        .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(bls), false);
-                }
+                self.apply_nfss_size_and_bls(sz, bls, false);
             }
             "DeclareSymbolFontAlphabet" => {
                 let cmd_opt = self.read_definable_cs_arg();

@@ -838,6 +838,7 @@ fn run_shard_worker(
         let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
         if is_begin_doc {
             in_document_now = true;
+            vm.sync_begin_document_spacing();
             activate_class_fonts(&mut vm.eqtb, vm.fonts, ctx.vfs);
         }
         let hyph_ref: &HyphenationDict = if share_hyph_readonly {
@@ -1602,6 +1603,7 @@ impl IncrementalEngine {
                 let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
                 if is_begin_doc {
                     in_doc_repair = true;
+                    vm.sync_begin_document_spacing();
                     activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
                 }
                 let hyph_ref: &HyphenationDict = if source_mutates_hyphenation {

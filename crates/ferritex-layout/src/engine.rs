@@ -193,7 +193,8 @@ struct StomachBuilder {
     pending_outlines: Vec<OutlineEntry>,
     active_link: Option<(LinkTarget, Option<u32>, SourceSpan, Vec<HItem>)>,
     subfig_stack: Vec<SavedVListContext>,
-    float_stack: Vec<(String, bool, SavedVListContext)>,
+    float_stack: Vec<(String, bool, Scaled, i32, SavedVListContext)>,
+    pending_after_par_floats: Vec<(String, Vec<VItem>, Scaled)>,
     deferred_abstract_ctx: Option<(i32, Scaled, SavedVListContext)>,
     deferred_abstract_vitems: Vec<VItem>,
     /// Boxes being built (`\hbox{...}` etc.), innermost last.
@@ -1051,6 +1052,336 @@ Column two text on the same shipped page.
             assert!((g["th"] - exp_th).abs() < 0.1, "{label} th: got {:?}, exp {exp_th}", g.get("th"));
             assert!((g["hs"] - exp_hs).abs() < 0.1, "{label} hs: got {:?}, exp {exp_hs}", g.get("hs"));
             assert!((g["bls"] - exp_bls).abs() < 0.1, "{label} bls: got {:?}, exp {exp_bls}", g.get("bls"));
+        }
+    }
+
+    #[test]
+    fn mid_paragraph_spanning_floats_preserve_twocolumn_hsize_and_continuity() {
+        let vfs = MemoryVfs::new();
+        let make_doc = |extra_word: &str| -> String {
+            format!(
+                r#"\documentclass[10pt,journal,cspaper,compsoc]{{IEEEtran}}
+\begin{{document}}
+\noindent\textbf{{Estimation of integral images:}}
+We show that good quality {extra_word} estimates of integral images can be obtained using our framework across many test images in column one before the float.
+\begin{{table*}}
+\centering
+\begin{{tabular}}{{|l|l|l|l|}}
+\hline
+Method & ReFInE & RG-CoSamP & Gain \\ \hline
+RSNR in dB & 38.95 & -16.76 & +55.71 \\ \hline
+\end{{tabular}}
+\caption{{Comparison of average RSNR and time for recovered integral image estimates obtained using our method with RG-CoSamP across full two-column textwidth.}}
+\end{{table*}}
+The average RSNR for recovered integral image estimates continues right after end table star on the exact same paragraph without breaking column width or colliding into column two.
+\begin{{figure*}}[ht!]
+\centering
+\rule{{320pt}}{{24pt}}
+\caption{{Wide spanning figure box across both columns with a long caption verifying full textwidth formatting inside the float group.}}
+\end{{figure*}}
+Image-wise RSNR plots also continue in the same column-one paragraph without indentation or width corruption.
+
+Second paragraph in column one after an explicit blank line, followed by filler text so both incremental and parallel checks have clean multi-page structure.
+\end{{document}}
+"#
+            )
+        };
+
+        let doc_v1 = make_doc("baseline");
+        let mut engine = IncrementalEngine::new(&vfs);
+        let upd = engine.compile_cold(doc_v1.as_bytes(), &vfs);
+        assert!(
+            upd.diagnostics
+                .iter()
+                .all(|d| d.severity != ferritex_vm::Severity::Error),
+            "unexpected errors: {:?}",
+            upd.diagnostics
+        );
+        assert!(engine.pages().len() >= 2, "expected spanning floats on page 2");
+
+        // `cspaper`: 7.875in x 10.75in = 569.12624pt x 776.9025pt (`567 x 774 bp`).
+        let p1 = &engine.pages()[0];
+        assert!((p1.page_width.to_pt_f64() - 569.126).abs() < 0.05, "pw={}", p1.page_width.to_pt_f64());
+        assert!((p1.page_height.to_pt_f64() - 776.903).abs() < 0.05, "ph={}", p1.page_height.to_pt_f64());
+
+        // Column 1 ends at `hoffset + columnwidth` = `25.596pt + 252.945pt = 278.541pt`.
+        // Every glyph run on page 1 (which has only Column 1 body text) must stay <= 280pt!
+        let col1_limit_pt = 280.0;
+        let mut saw_continuation_unindented = false;
+        let mut body_lines: Vec<(i32, f64, f64, String)> = Vec::new();
+        for el in &p1.elements {
+            if let LayoutElement::GlyphRun {
+                x,
+                baseline_y,
+                width,
+                text,
+                ..
+            } = el
+            {
+                if baseline_y.to_pt_f64() < 30.0 {
+                    continue; // running header/page number
+                }
+                let right_pt = (*x + *width).to_pt_f64();
+                assert!(
+                    right_pt <= col1_limit_pt,
+                    "mid-paragraph float clobbered Column 1 \\hsize! `{text}` reached x_end={right_pt:.2}pt (> {col1_limit_pt}pt)"
+                );
+                body_lines.push((baseline_y.sp(), x.to_pt_f64(), right_pt, text.clone()));
+            }
+        }
+        assert!(!body_lines.is_empty());
+        // Verify "The average" did NOT start an indented new paragraph (`x ≈ 25.6 + 14.3 = 39.9pt`),
+        // whereas "Second" (after the blank line) DID get `\parindent` (`~39.9pt`).
+        let mut second_par_x = None;
+        for &(_, x_pt, _, ref txt) in &body_lines {
+            if txt.contains("The") || txt.contains("average") {
+                saw_continuation_unindented = true;
+                assert!(
+                    (x_pt - 39.9).abs() > 2.0,
+                    "continuation after mid-paragraph table* must not start an indented paragraph (x={x_pt:.2}pt)"
+                );
+            }
+            if txt.starts_with("Second") {
+                second_par_x = Some(x_pt);
+            }
+        }
+        assert!(saw_continuation_unindented);
+        assert!(
+            second_par_x.is_some_and(|x| (x - 39.9).abs() < 1.5),
+            "expected indented second paragraph at ~39.9pt, got {second_par_x:?}"
+        );
+
+        // Page 2 holds the spanning `table*` and `figure*`, whose captions span > 400pt (`\textwidth = 517.935pt`).
+        let p2_max_right = engine.pages()[1]
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                LayoutElement::GlyphRun { x, width, baseline_y, .. } if baseline_y.to_pt_f64() > 30.0 => {
+                    Some((*x + *width).to_pt_f64())
+                }
+                _ => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            p2_max_right > 450.0,
+            "spanning table*/figure* caption on page 2 should span full textwidth, got max_x={p2_max_right:.2}pt"
+        );
+
+        // Incremental == cold after editing the enclosing paragraph.
+        let doc_v2 = make_doc("updated_incremental");
+        let inc = engine.compile_incremental(doc_v2.as_bytes(), &vfs);
+        assert!(inc.stats.was_incremental);
+        let mut cold = IncrementalEngine::new(&vfs);
+        cold.compile_cold_serial(doc_v2.as_bytes(), &vfs);
+        assert_eq!(engine.pages().len(), cold.pages().len());
+        for (i, (a, b)) in engine.pages().iter().zip(cold.pages()).enumerate() {
+            assert_eq!(a.content_hash, b.content_hash, "page {} diverged", i + 1);
+        }
+    }
+
+    #[test]
+    fn baselinestretch_def_renewcommand_and_linespread_unify_across_size_switches() {
+        let vfs = MemoryVfs::new();
+        for (tag, stretch_cmd) in [
+            ("renewcommand", "\\renewcommand{\\baselinestretch}{1.5}"),
+            ("def", "\\def\\baselinestretch{1.5}"),
+            ("linespread", "\\linespread{1.5}"),
+        ] {
+            let doc = format!(
+                "\\documentclass[12pt]{{article}}\n\
+                 {stretch_cmd}\n\
+                 \\begin{{document}}\n\
+                 \\typeout{{B beg=\\the\\baselineskip|nbls=\\the\\normalbaselineskip}}\n\
+                 \\normalsize\\normalsize\\selectfont\n\
+                 \\typeout{{B norm=\\the\\baselineskip}}\n\
+                 {{\\small\\typeout{{B sml=\\the\\baselineskip}}}}\n\
+                 {{\\footnotesize\\typeout{{B foot=\\the\\baselineskip}}}}\n\
+                 {{\\large\\typeout{{B lrg=\\the\\baselineskip}}}}\n\
+                 {{\\renewcommand{{\\baselinestretch}}{{1.0}}\\selectfont\\typeout{{B grp1=\\the\\baselineskip}}}}\n\
+                 \\typeout{{B after=\\the\\baselineskip}}\n\
+                 Paragraph text.\n\\end{{document}}\n"
+            );
+            let mut eng = IncrementalEngine::new(&vfs);
+            eng.max_print_line = 10_000;
+            let upd = eng.compile_cold(doc.as_bytes(), &vfs);
+            let lines: Vec<String> = upd
+                .transcript
+                .terminal()
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("B "))
+                .map(ToOwned::to_owned)
+                .collect();
+            let expected = [
+                "B beg=21.75pt|nbls=21.75pt",
+                "B norm=21.75pt",
+                "B sml=20.40001pt",
+                "B foot=18.0pt",
+                "B lrg=27.0pt",
+                "B grp1=14.5pt",
+                "B after=21.75pt",
+            ];
+            assert_eq!(lines, expected, "mismatch for {tag}");
+        }
+
+        // Verify non-standard class nominal baselineskip (`acmart` = 13.75pt) and `setspace`
+        // `\doublespacing` (12pt = 23.99748pt) survive repeated `\normalsize` without clobbering
+        // or double-multiplying.
+        for (label, src, want) in [
+            (
+                "acmart-normalsize",
+                "\\documentclass{acmart}\\begin{document}\\normalsize\\typeout{C \\the\\baselineskip}x\\end{document}",
+                "C 13.75pt",
+            ),
+            (
+                "setspace-normalsize",
+                "\\documentclass[12pt]{article}\\usepackage{setspace}\\doublespacing\\begin{document}\\normalsize\\typeout{C \\the\\baselineskip}x\\end{document}",
+                "C 23.99748pt",
+            ),
+        ] {
+            let mut eng = IncrementalEngine::new(&vfs);
+            eng.max_print_line = 10_000;
+            let upd = eng.compile_cold(src.as_bytes(), &vfs);
+            let got: Vec<&str> = upd
+                .transcript
+                .terminal()
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("C "))
+                .collect();
+            assert_eq!(got, vec![want], "mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn ieeetran_cspaper_compsoc_and_draft_modes_match_pdflatex_registers() {
+        let vfs = MemoryVfs::new();
+        let probe = |opts: &str| -> HashMap<String, f64> {
+            let doc = format!(
+                "\\documentclass[{opts}]{{IEEEtran}}\n\
+                 \\begin{{document}}\n\
+                 \\typeout{{R pw=\\the\\paperwidth}}\n\
+                 \\typeout{{R ph=\\the\\paperheight}}\n\
+                 \\typeout{{R tw=\\the\\textwidth}}\n\
+                 \\typeout{{R th=\\the\\textheight}}\n\
+                 \\typeout{{R cw=\\the\\columnwidth}}\n\
+                 \\typeout{{R cs=\\the\\columnsep}}\n\
+                 \\typeout{{R bls=\\the\\baselineskip}}\n\
+                 \\typeout{{R ts=\\the\\topskip}}\n\
+                 \\typeout{{R pi=\\the\\parindent}}\n\
+                 \\typeout{{R osm=\\the\\oddsidemargin}}\n\
+                 \\typeout{{R tm=\\the\\topmargin}}\n\
+                 \\typeout{{R hh=\\the\\headheight}}\n\
+                 \\typeout{{R hs=\\the\\headsep}}\n\
+                 \\typeout{{R fs=\\the\\footskip}}\n\
+                 \\typeout{{R fsz=\\csname f@size\\endcsname pt}}\n\
+                 {{\\small\\typeout{{R sml=\\the\\baselineskip}}}}\n\
+                 {{\\footnotesize\\typeout{{R foot=\\the\\baselineskip}}}}\n\
+                 Body.\n\\end{{document}}\n"
+            );
+            let mut eng = IncrementalEngine::new(&vfs);
+            eng.max_print_line = 10_000;
+            let upd = eng.compile_cold(doc.as_bytes(), &vfs);
+            let mut out = HashMap::new();
+            for line in upd.transcript.terminal().lines() {
+                if let Some(rest) = line.trim().strip_prefix("R ") {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        if let Some(num) = v.trim().strip_suffix("pt") {
+                            if let Ok(f) = num.trim().parse::<f64>() {
+                                out.insert(k.to_string(), f);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // Ground-truth register table measured directly from TeX Live `pdflatex` (`IEEEtran.cls` V1.8b):
+        // (opts, pw, ph, tw, th, cw, cs, bls, ts, pi, osm, tm, hs, fs, fsz, sml_bls, foot_bls)
+        let cases: &[(&str, [f64; 16])] = &[
+            (
+                "10pt,journal,cspaper,compsoc",
+                [
+                    569.12624, 776.9025, 517.935, 706.5793, 252.94499, 12.045, 11.58327, 11.58327,
+                    14.30342, -46.67438, -59.6145, 6.69788, 19.1765, 9.53561, 10.03749, 9.03374,
+                ],
+            ),
+            (
+                "12pt,journal,compsoc",
+                [
+                    614.295, 794.96999, 517.935, 708.245, 252.94499, 12.045, 14.45398, 14.45398,
+                    18.06749, -24.09, -54.08456, 8.45543, 23.45547, 12.045, 12.045, 10.53937,
+                ],
+            ),
+            (
+                "10pt,conference,cspaper,compsoc",
+                [
+                    569.12624, 776.9025, 460.72124, 629.55139, 221.32687, 18.06749, 11.24199,
+                    11.24199, 15.05623, -18.06749, -44.49448, 30.54504, 41.18797, 10.03749,
+                    10.03749, 9.03374,
+                ],
+            ),
+            (
+                "10pt,draft,onecolumn",
+                [
+                    614.295, 794.96999, 469.75502, 660.0, 469.75502, 12.0, 18.0, 12.0, 10.0, 0.0,
+                    -47.40071, 26.87326, 38.27646, 10.0, 15.0, 13.5,
+                ],
+            ),
+            (
+                "11pt,draftcls,onecolumn",
+                [
+                    614.295, 794.96999, 469.75502, 655.84505, 469.75502, 12.0, 20.07689, 13.3846,
+                    11.0, 0.0, -45.90295, 26.98643, 39.88246, 11.0, 18.0, 15.75,
+                ],
+            ),
+            (
+                "12pt,draftclsnofoot,onecolumn",
+                [
+                    614.295, 794.96999, 469.75502, 661.19968, 469.75502, 12.0, 20.87999, 13.92,
+                    12.0, 0.0, -47.32889, 25.6931, 38.67303, 12.0, 18.0, 15.75,
+                ],
+            ),
+            (
+                "12pt,draftclsnofoot",
+                [
+                    614.295, 794.96999, 469.75502, 661.19968, 228.8775, 12.0, 20.87999, 13.92,
+                    12.0, 0.0, -47.32889, 25.6931, 38.67303, 12.0, 18.0, 15.75,
+                ],
+            ),
+            (
+                "12pt,draftcls,a4paper,onecolumn",
+                [
+                    597.50787, 845.04684, 452.9679, 702.95966, 452.9679, 12.0, 20.87999, 13.92,
+                    12.0, 0.0, -45.24966, 27.77231, 40.75226, 12.0, 18.0, 15.75,
+                ],
+            ),
+            (
+                "10pt,compsoc,draftcls,onecolumn",
+                [
+                    614.295, 794.96999, 469.75502, 654.45432, 469.75502, 12.045, 17.3749, 11.58327,
+                    14.30342, 0.0, -24.51826, 6.69788, 19.1765, 9.53561, 15.05623, 13.5506,
+                ],
+            ),
+        ];
+
+        let keys = [
+            "pw", "ph", "tw", "th", "cw", "cs", "bls", "ts", "pi", "osm", "tm", "hs", "fs", "fsz",
+            "sml", "foot",
+        ];
+        for (opts, want) in cases {
+            let got = probe(opts);
+            assert!((got["hh"] - 12.0).abs() < 0.02, "{opts} hh={:?}", got.get("hh"));
+            for (k, &exp) in keys.iter().zip(want.iter()) {
+                let g = *got
+                    .get(*k)
+                    .unwrap_or_else(|| panic!("{opts}: missing key {k} in {got:?}"));
+                assert!(
+                    (g - exp).abs() <= 0.02,
+                    "IEEEtran [{opts}] {k}: pdflatex {exp:.5} != ferritex {g:.5}"
+                );
+            }
         }
     }
 }

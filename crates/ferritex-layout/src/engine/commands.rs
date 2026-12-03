@@ -11,6 +11,7 @@ impl StomachBuilder {
         self.hlist.is_empty()
             && self.char_run.is_empty()
             && self.float_stack.is_empty()
+            && self.pending_after_par_floats.is_empty()
             && self.subfig_stack.is_empty()
             && self.active_link.is_none()
             && self.pending_outlines.is_empty()
@@ -37,6 +38,7 @@ impl StomachBuilder {
             active_link: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            pending_after_par_floats: Vec::new(),
             deferred_abstract_ctx: None,
             deferred_abstract_vitems: Vec::new(),
             box_stack: Vec::new(),
@@ -60,6 +62,7 @@ impl StomachBuilder {
             active_link: None,
             subfig_stack: Vec::new(),
             float_stack: Vec::new(),
+            pending_after_par_floats: Vec::new(),
             deferred_abstract_ctx: None,
             deferred_abstract_vitems: Vec::new(),
             box_stack: Vec::new(),
@@ -972,13 +975,31 @@ impl StomachBuilder {
                 spanning,
                 top_rule,
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                let saved = self.save_vlist_context(eqtb.dimen(DimenReg::HSIZE));
-                self.float_stack.push((placement_spec, spanning, saved));
+                let outer_hsize = eqtb.dimen(DimenReg::HSIZE);
+                let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+                // Only `float.sty`'s `[H]` ends the enclosing paragraph; standard floats (`[t]`,
+                // `[b]`, `[p]`, `[h]`, and `figure*`/`table*`) build inside an isolated `\vbox`
+                // while preserving any open horizontal-mode paragraph (`latex.ltx` `\@xfloat`).
+                if placement_spec.contains('H') && !(spanning && is_twocol) {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                }
+                let outer_sf = eqtb.count(CountReg::SPACE_FACTOR);
+                let saved = self.save_vlist_context(outer_hsize);
+                let float_w = if spanning {
+                    let full_tw = eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+                    if full_tw.sp() > 0 { full_tw } else { outer_hsize }
+                } else {
+                    let col_w = eqtb.dimen(DimenReg::COLUMNWIDTH);
+                    if col_w.sp() > 0 { col_w } else { outer_hsize }
+                };
+                eqtb.set_dimen(DimenReg::HSIZE, float_w, false);
+                eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, float_w, false);
+                set_space_factor(eqtb, 1000);
+                self.float_stack
+                    .push((placement_spec, spanning, float_w, outer_sf, saved));
                 if top_rule {
-                    let w = eqtb.dimen(DimenReg::HSIZE);
                     self.carryover.pending_vitems.push(VItem::Rule {
-                        width: w,
+                        width: float_w,
                         height: Scaled::from_pt_f64(0.85),
                         left_offset: Scaled::ZERO,
                         color_rgba: eqtb.color_rgba(),
@@ -992,18 +1013,27 @@ impl StomachBuilder {
                 bottom_rule,
                 span,
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
+                if let Some(&(_, _, float_w, _, _)) = self.float_stack.last() {
+                    if !self.hlist.is_empty() || !self.char_run.is_empty() {
+                        let cur_hs = eqtb.dimen(DimenReg::HSIZE);
+                        eqtb.set_dimen(DimenReg::HSIZE, float_w, false);
+                        self.flush_paragraph(eqtb, fonts, hyphen);
+                        eqtb.set_dimen(DimenReg::HSIZE, cur_hs, false);
+                    }
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                }
                 self.carryover.centering = false;
-                if let Some((spec_str, spanning, saved)) = self.float_stack.pop() {
+                if let Some((spec_str, spanning, float_w, outer_sf, saved)) = self.float_stack.pop()
+                {
                     if bottom_rule {
                         self.push_vertical_glue(
                             GlueSpec::fixed(Scaled::from_pt_f64(3.0)),
                             false,
                             span,
                         );
-                        let w = eqtb.dimen(DimenReg::HSIZE);
                         self.carryover.pending_vitems.push(VItem::Rule {
-                            width: w,
+                            width: float_w,
                             height: Scaled::from_pt_f64(0.85),
                             left_offset: Scaled::ZERO,
                             color_rgba: eqtb.color_rgba(),
@@ -1028,14 +1058,23 @@ impl StomachBuilder {
                     }
                     let float_h = vlist_natural_height(&float_vitems);
                     self.restore_vlist_context(saved);
-                    self.enqueue_or_place_float(
-                        &spec_str,
-                        spanning,
-                        float_vitems,
-                        float_h,
-                        eqtb,
-                    );
-                    self.try_ship_pages(eqtb, fonts, false);
+                    set_space_factor(eqtb, outer_sf);
+                    let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+                    let is_here = (spec_str.contains('H') || spec_str.contains('h'))
+                        && !(spanning && is_twocol);
+                    if is_here && !self.hlist.is_empty() {
+                        self.pending_after_par_floats
+                            .push((spec_str, float_vitems, float_h));
+                    } else {
+                        self.enqueue_or_place_float(
+                            &spec_str,
+                            spanning,
+                            float_vitems,
+                            float_h,
+                            eqtb,
+                        );
+                        self.try_ship_pages(eqtb, fonts, false);
+                    }
                 } else {
                     self.push_vertical_glue(glue, true, span);
                 }

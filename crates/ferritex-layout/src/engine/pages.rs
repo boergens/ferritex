@@ -67,6 +67,7 @@ impl StomachBuilder {
         if spanning && is_twocol {
             if self.carryover.active_column == 0
                 && !self.carryover.has_boxes_on_page
+                && self.hlist.is_empty()
                 && self.carryover.pending_spanning_floats.is_empty()
                 && self.carryover.top_spanning_height + float_h
                     <= Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32)

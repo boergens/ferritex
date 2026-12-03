@@ -253,6 +253,20 @@ impl StomachBuilder {
         eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
     }
 
+    fn drain_pending_after_par_floats(&mut self, eqtb: &mut Eqtb) {
+        if self.pending_after_par_floats.is_empty()
+            || !self.float_stack.is_empty()
+            || !self.subfig_stack.is_empty()
+            || self.in_hbox()
+        {
+            return;
+        }
+        let deferred = core::mem::take(&mut self.pending_after_par_floats);
+        for (spec_str, vitems, fh) in deferred {
+            self.enqueue_or_place_float(&spec_str, false, vitems, fh, eqtb);
+        }
+    }
+
     pub(in crate::engine) fn flush_paragraph(
         &mut self,
         eqtb: &mut Eqtb,
@@ -267,6 +281,10 @@ impl StomachBuilder {
         // The next paragraph starts with space factor 1000 (§1091).
         set_space_factor(eqtb, 1000);
         if self.hlist.is_empty() {
+            if !self.pending_after_par_floats.is_empty() {
+                self.drain_pending_after_par_floats(eqtb);
+                self.try_ship_pages(eqtb, fonts, false);
+            }
             return;
         }
         let indent = if self.carryover.suppress_next_indent || self.carryover.centering {
@@ -344,6 +362,7 @@ impl StomachBuilder {
             self.carryover.left_margin_extra = Scaled::ZERO;
         }
 
+        self.drain_pending_after_par_floats(eqtb);
         self.try_ship_pages(eqtb, fonts, false);
     }
 

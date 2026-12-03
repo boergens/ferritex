@@ -840,14 +840,11 @@ impl<'a> TexVm<'a> {
                         }
                     });
                 let spanning = env.ends_with('*');
-                self.open_group();
-                if spanning {
-                    let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
-                    if full_tw.sp() > 0 {
-                        self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
-                        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, full_tw, false);
-                    }
+                if self.in_hmode_hint && !placement_spec.contains('H') {
+                    self.env_stack.push(String::from("__ftx_float_hmode"));
                 }
+                self.in_hmode_hint = false;
+                self.open_group();
                 self.eqtb.set_count(CountReg::ENUM_I, 0, true); // reset subfigure a,b,c counter
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginFloat {
@@ -1160,6 +1157,16 @@ impl<'a> TexVm<'a> {
             | "floatingfigure" | "floatingtable"
             | "SCfigure" | "SCfigure*" | "SCtable" | "SCtable*" | "listing"
             | "listing*" => {
+                if self
+                    .env_stack
+                    .last()
+                    .is_some_and(|e| e == "__ftx_float_hmode")
+                {
+                    self.env_stack.pop();
+                    self.in_hmode_hint = true;
+                } else {
+                    self.in_hmode_hint = false;
+                }
                 Some(StomachCommand::EndFloat {
                     glue: GlueSpec::fixed(Scaled::from_pt_f64(6.0)),
                     bottom_rule: env.starts_with("algorithm"),

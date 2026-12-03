@@ -2381,7 +2381,10 @@ impl<'a> TexVm<'a> {
                     if self.in_document {
                         self.push_tokens(toks);
                     } else {
-                        self.at_begin_document_hooks.push(toks);
+                        let mut hook_toks = toks;
+                        let sf_id = self.interner.intern("selectfont");
+                        hook_toks.push(Token::new(TokenKind::ControlSeq(sf_id), span));
+                        self.at_begin_document_hooks.push(hook_toks);
                     }
                 } else if matches!(name, "AtEndOfClass" | "AtEndOfPackage") {
                     self.push_tokens(toks);

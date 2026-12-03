@@ -18,9 +18,11 @@ pub(in crate::vm) const LAYOUT_FLAG_CUSTOM_GEOM: i32 = 1 << 12;
 pub(in crate::vm) const LAYOUT_FLAG_TWOSIDE: i32 = 1 << 13;
 pub(in crate::vm) const LAYOUT_FLAG_LATEX_DOC: i32 = 1 << 14;
 pub(in crate::vm) const LAYOUT_FLAG_ZERO_ORIGIN: i32 = 1 << 15;
+pub(in crate::vm) const LAYOUT_FLAG_IEEE_COMPSOC: i32 = 1 << 16;
 
 const GEOM_STATE_MACRO: &str = "__ftx_geom_state";
-const NORM_BLS_MACRO: &str = "ftxNormBls";
+pub(in crate::vm) const NORM_BLS_MACRO: &str = "ftxNormBls";
+pub(in crate::vm) const NORM_FSIZE_MACRO: &str = "ftxNormFsize";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperKind {
@@ -30,6 +32,7 @@ pub enum PaperKind {
     B5,
     Legal,
     Executive,
+    CsPaper,
     Acmsmall,
     Mnras,
 }
@@ -43,6 +46,7 @@ impl PaperKind {
             Self::B5 => (500.76479, 708.47737),
             Self::Legal => (614.295, 1011.78),
             Self::Executive => (524.0725, 758.835),
+            Self::CsPaper => (569.12624, 776.9025),
             Self::Acmsmall => (487.8225, 722.7),
             Self::Mnras => (597.50787, 785.29605),
         }
@@ -106,6 +110,8 @@ pub enum LayoutRule {
     StandardClo { book_margins: bool },
     /// KOMA-Script `scrartcl`/`scrreprt` typearea DIV calculation.
     KomaScript,
+    /// `IEEEtran.cls` (`journal`/`conference`, `compsoc`, `cspaper`, `draft`/`draftcls`/`draftclsnofoot`).
+    IeeeTran,
     /// Fixed class dimensions measured from `pdflatex`.
     Measured(MeasuredGeometry),
 }
@@ -265,62 +271,6 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
     // --- IEEE (`IEEEtran`, `ieeeconf`, `ieeecolor`, `ieeetran4pscc`) ---
     ClassProfile {
         names: &["ieeetran", "ieeecolor", "ieeetran4pscc"],
-        required_opt: Some("compsoc"),
-        required_pt: None,
-        cls_kind: 1,
-        standard: false,
-        default_pt: 10,
-        default_paper: PaperKind::Letter,
-        col_mode: ColMode::TwoColDefault,
-        default_twoside: false,
-        flush_bottom: Some(true),
-        times_font: true,
-        extra_flags: LAYOUT_FLAG_TIMES_FONT,
-        layout: LayoutRule::Measured(MeasuredGeometry {
-            textwidth: 517.935,
-            textheight: 706.5793,
-            columnsep: 12.045,
-            margin_h: MarginH::Centered,
-            topmargin: -50.58076,
-            headheight: 12.0,
-            headsep: 6.69788,
-            footskip: 19.1765,
-            parindent: 14.30342,
-            baselineskip: BlsSpec::Fixed(11.58327),
-            topskip: 11.58327,
-            parskip: 0.0,
-        }),
-    },
-    ClassProfile {
-        names: &["ieeetran", "ieeecolor", "ieeetran4pscc"],
-        required_opt: Some("conference"),
-        required_pt: None,
-        cls_kind: 1,
-        standard: false,
-        default_pt: 10,
-        default_paper: PaperKind::Letter,
-        col_mode: ColMode::TwoColDefault,
-        default_twoside: false,
-        flush_bottom: Some(true),
-        times_font: true,
-        extra_flags: LAYOUT_FLAG_TIMES_FONT,
-        layout: LayoutRule::Measured(MeasuredGeometry {
-            textwidth: 516.0,
-            textheight: 672.0,
-            columnsep: 12.0,
-            margin_h: MarginH::Centered,
-            topmargin: -55.70636,
-            headheight: 12.0,
-            headsep: 18.56761,
-            footskip: 40.5821,
-            parindent: 10.0,
-            baselineskip: BlsSpec::Fixed(12.0),
-            topskip: 12.0,
-            parskip: 0.0,
-        }),
-    },
-    ClassProfile {
-        names: &["ieeetran", "ieeecolor", "ieeetran4pscc"],
         required_opt: None,
         required_pt: None,
         cls_kind: 1,
@@ -329,23 +279,10 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         default_paper: PaperKind::Letter,
         col_mode: ColMode::TwoColDefault,
         default_twoside: false,
-        flush_bottom: Some(true),
+        flush_bottom: None,
         times_font: true,
         extra_flags: LAYOUT_FLAG_TIMES_FONT,
-        layout: LayoutRule::Measured(MeasuredGeometry {
-            textwidth: 516.0,
-            textheight: 696.0,
-            columnsep: 12.0,
-            margin_h: MarginH::Centered,
-            topmargin: -52.93199,
-            headheight: 12.0,
-            headsep: 21.342,
-            footskip: 25.80774,
-            parindent: 10.0,
-            baselineskip: BlsSpec::Fixed(12.0),
-            topskip: 12.0,
-            parskip: 0.0,
-        }),
+        layout: LayoutRule::IeeeTran,
     },
     ClassProfile {
         names: &["ieeeconf"],
@@ -1565,13 +1502,29 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_cs(id, CsBinding::Primitive(prim as u16), true);
     }
 
+    pub(in crate::vm) fn record_class_normal_metrics(
+        &mut self,
+        norm_fsize: Scaled,
+        norm_bls: Scaled,
+        span: SourceSpan,
+    ) {
+        self.set_other_str_macro(
+            NORM_FSIZE_MACRO,
+            &format!("{}sp", norm_fsize.sp()),
+            true,
+            span,
+        );
+        self.set_other_str_macro(NORM_BLS_MACRO, &format!("{}sp", norm_bls.sp()), true, span);
+        self.install_setspace_macros(norm_bls, span);
+    }
+
     fn install_setspace_macros(&mut self, norm_bls: Scaled, span: SourceSpan) {
         let bls_str = format!("{}sp", norm_bls.sp());
-        self.define_simple_macro(NORM_BLS_MACRO, 0, &bls_str, span);
+        self.set_other_str_macro(NORM_BLS_MACRO, &bls_str, true, span);
         self.define_simple_macro(
             "setstretch",
             1,
-            "\\def\\baselinestretch{#1}\\baselineskip=#1\\dimexpr\\ftxNormBls\\relax",
+            "\\def\\baselinestretch{#1}\\baselineskip=#1\\dimexpr\\ftxNormBls\\relax\\normalbaselineskip=\\baselineskip",
             span,
         );
         self.define_simple_macro("singlespacing", 0, "\\setstretch{1}", span);
@@ -1624,16 +1577,19 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_dimen(DimenReg::PARINDENT, b.pi, true);
         self.eqtb
             .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(b.bls), true);
+        self.eqtb
+            .set_skip(SkipReg::LATEX_NORMALBASELINESKIP, GlueSpec::fixed(b.bls), true);
         let mut ts = self.eqtb.skip(SkipReg::TOPSKIP);
         ts.width = b.ts;
         self.eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
         let parskip_spec = if b.ps.sp() > 0 {
             GlueSpec::fixed(b.ps)
-        } else if (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 1 && b.twocol {
+        } else if (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 1 {
+            let fpt = (self.eqtb.font().size_sp.to_pt_f64()).max(8.0);
             GlueSpec::new(
                 Scaled::ZERO,
-                Scaled::from_pt_f64(0.9),
-                Scaled::from_pt_f64(0.45),
+                Scaled::from_pt_f64(0.09 * fpt),
+                Scaled::from_pt_f64(0.045 * fpt),
             )
         } else {
             // `latex.ltx`: `\parskip 0\p@ \@plus \p@`
@@ -1702,6 +1658,8 @@ impl<'a> TexVm<'a> {
             PaperKind::Letter
         } else if has_opt("a4paper") {
             PaperKind::A4
+        } else if has_opt("cspaper") {
+            PaperKind::CsPaper
         } else if has_opt("a5paper") {
             PaperKind::A5
         } else if has_opt("b5paper") {
@@ -1736,9 +1694,12 @@ impl<'a> TexVm<'a> {
             prof.default_twoside
         };
 
-        // Reset any stale geometry macro state and install LaTeX math + normal font size.
-        let geom_cs = self.interner.intern(GEOM_STATE_MACRO);
-        self.eqtb.set_cs(geom_cs, CsBinding::Undefined, true);
+        // Reset any stale geometry/spacing macro state and install LaTeX math + normal font size.
+        for reset_name in [GEOM_STATE_MACRO, NORM_BLS_MACRO, NORM_FSIZE_MACRO] {
+            let cid = self.interner.intern(reset_name);
+            self.eqtb.set_cs(cid, CsBinding::Undefined, true);
+        }
+        self.set_other_str_macro("baselinestretch", "1", true, span);
         self.init_latex_math_parameters();
         self.set_latex_size(LatexSize::Normal);
 
@@ -1748,6 +1709,9 @@ impl<'a> TexVm<'a> {
             | prof.extra_flags;
         if has_opt("nonacm") {
             flags |= LAYOUT_FLAG_NONACM;
+        }
+        if has_opt("compsoc") {
+            flags |= LAYOUT_FLAG_IEEE_COMPSOC;
         }
         if twoside {
             flags |= LAYOUT_FLAG_TWOSIDE;
@@ -1760,28 +1724,61 @@ impl<'a> TexVm<'a> {
         self.eqtb
             .set_count(CountReg::STANDARD_CLASS, i32::from(prof.standard), true);
 
+        let is_ieee_draft = prof.cls_kind == 1
+            && cls_lower != "ieeeconf"
+            && (has_opt("draft") || has_opt("draftcls") || has_opt("draftclsnofoot"));
         self.set_if_bool("if@twoside", twoside);
         self.set_if_bool("ifCLASSOPTIONconference", has_opt("conference"));
         self.set_if_bool("ifCLASSOPTIONcompsoc", has_opt("compsoc"));
         self.set_if_bool("ifCLASSOPTIONpeerreview", has_opt("peerreview"));
         self.set_if_bool("ifCLASSOPTIONcaptionsoff", has_opt("captionsoff"));
+        self.set_if_bool("ifCLASSOPTIONdraft", has_opt("draft"));
+        self.set_if_bool("ifCLASSOPTIONdraftcls", is_ieee_draft);
+        self.set_if_bool("ifCLASSOPTIONdraftclsnofoot", has_opt("draftclsnofoot"));
+        self.set_if_bool("ifCLASSOPTIONfinal", !is_ieee_draft);
+        self.set_if_bool("ifCLASSOPTIONonecolumn", !twocol);
+        self.set_if_bool("ifCLASSOPTIONtwocolumn", twocol);
 
         self.eqtb
             .set_count(CountReg::COLUMN_COUNT, if twocol { 2 } else { 1 }, true);
         self.apply_latex_class_lengths();
 
+        let mut norm_fsize = self.eqtb.font().size_sp;
+        let norm_bls: Scaled;
+
         match prof.layout {
             LayoutRule::StandardClo { book_margins } => {
                 self.apply_standard_clo_geometry(twocol, twoside, book_margins);
+                norm_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
                 if matches!(cls_lower.as_str(), "elsarticle" | "elsart") && has_opt("review") {
-                    let cur_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
-                    let rev_bls = Scaled::from_sp((cur_bls.sp() as i64 * 3 / 2) as i32);
+                    self.set_other_str_macro("baselinestretch", "1.5", true, span);
+                    let rev_bls = self.stretch_baselineskip(norm_bls);
                     self.eqtb
                         .set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(rev_bls), true);
+                    self.eqtb.set_skip(
+                        SkipReg::LATEX_NORMALBASELINESKIP,
+                        GlueSpec::fixed(rev_bls),
+                        true,
+                    );
                 }
             }
             LayoutRule::KomaScript => {
                 self.apply_koma_geometry(eff_pt, twocol, twoside);
+                norm_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+            }
+            LayoutRule::IeeeTran => {
+                let (nf, nb) = self.apply_ieeetran_geometry(
+                    eff_pt,
+                    paper,
+                    twocol,
+                    twoside,
+                    has_opt("compsoc"),
+                    has_opt("conference"),
+                    is_ieee_draft,
+                    span,
+                );
+                norm_fsize = nf;
+                norm_bls = nb;
             }
             LayoutRule::Measured(m) => {
                 let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
@@ -1794,10 +1791,7 @@ impl<'a> TexVm<'a> {
                     }
                     MarginH::Fixed { osm, esm } => (pt(osm), pt(esm)),
                 };
-                let mut fs = pt(m.footskip);
-                if prof.cls_kind == 1 && has_opt("conference") && has_opt("a4paper") && cls_lower != "ieeeconf" {
-                    fs = pt(65.62053);
-                }
+                let fs = pt(m.footskip);
                 let mut pi = pt(m.parindent);
                 if matches!(prof.cls_kind, 7 | 8) && (has_opt("times") || (prof.cls_kind == 7 && twocol)) {
                     pi = pt(9.99756);
@@ -1805,6 +1799,13 @@ impl<'a> TexVm<'a> {
                 let mut bls = pt(m.baselineskip.resolve(eff_pt));
                 if prof.cls_kind == 2 && prof.extra_flags == 0 && has_opt("prl") {
                     bls = pt(12.0);
+                }
+                if (prof.extra_flags & LAYOUT_FLAG_REVTEX_PREPRINT) != 0 {
+                    norm_bls = pt(14.0);
+                    self.set_other_str_macro("baselinestretch", "1.5", true, span);
+                    bls = self.stretch_baselineskip(norm_bls);
+                } else {
+                    norm_bls = bls;
                 }
                 let fb = prof.flush_bottom.unwrap_or(twocol || twoside);
                 self.write_resolved_page_box(&ResolvedPageBox {
@@ -1828,8 +1829,8 @@ impl<'a> TexVm<'a> {
             }
         }
 
-        let norm_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
-        self.install_setspace_macros(norm_bls, span);
+        self.record_class_normal_metrics(norm_fsize, norm_bls, span);
+        self.apply_nfss_size_and_bls(norm_fsize, norm_bls, true);
 
         if twocol {
             Some(StomachCommand::SetColumns {
@@ -1974,6 +1975,187 @@ impl<'a> TexVm<'a> {
         });
     }
 
+    /// Exact `IEEEtran.cls` V1.8b geometry and spacing across `journal`/`conference`, `compsoc`,
+    /// `letterpaper`/`a4paper`/`cspaper`, `onecolumn`/`twocolumn`, `9pt..12pt`, and
+    /// `draft`/`draftcls`/`draftclsnofoot` (`\def\baselinestretch{1.5}` + 1in margins).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ieeetran_geometry(
+        &mut self,
+        eff_pt: u8,
+        paper: PaperKind,
+        twocol: bool,
+        twoside: bool,
+        compsoc: bool,
+        conference: bool,
+        is_draft: bool,
+        span: SourceSpan,
+    ) -> (Scaled, Scaled) {
+        let pt = Scaled::from_pt_f64;
+        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+        let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+
+        let (norm_fsize_pt, unity_bls_pt, pi_pt) = if compsoc && conference {
+            match eff_pt {
+                9 => (9.03374, 10.8405, 13.5506),
+                11 => (11.04124, 13.2495, 16.56186),
+                12 => (12.045, 14.45398, 18.06749),
+                _ => (10.03749, 11.24199, 15.05623),
+            }
+        } else if compsoc {
+            match eff_pt {
+                9 => (9.03374, 10.8405, 13.5506),
+                11 => (11.04124, 13.2495, 16.56186),
+                12 => (12.045, 14.45398, 18.06749),
+                _ => (9.53561, 11.58327, 14.30342),
+            }
+        } else {
+            match eff_pt {
+                9 => (9.0, 11.0476, 9.0),
+                11 => (11.0, 13.3846, 11.0),
+                12 => (12.0, 13.92, 12.0),
+                _ => (10.0, 12.0, 10.0),
+            }
+        };
+
+        let norm_fsize = pt(norm_fsize_pt);
+        let norm_bls = pt(unity_bls_pt);
+        let mut fk = self.eqtb.font();
+        fk.size_sp = norm_fsize;
+        self.eqtb.set_font(fk, true);
+
+        if is_draft {
+            self.set_other_str_macro("baselinestretch", "1.5", true, span);
+        }
+        let eff_bls = self.stretch_baselineskip(norm_bls);
+        let ts = norm_bls;
+        let hh = pt(12.0);
+        let cs = if compsoc && conference {
+            pt(18.06749)
+        } else if compsoc {
+            pt(12.045)
+        } else {
+            pt(12.0)
+        };
+
+        let (tw, osm, esm, th, tm, hs, fs) = if is_draft {
+            // `IEEEtran.cls` `\ifCLASSOPTIONdraftcls`: 1in margins all around on any paper,
+            // quantized to an integer number of lines at `1.5 * unity_bls`.
+            let one_in = Scaled::from_sp(4_736_286);
+            let tw_d = (pw - one_in - one_in).max(pt(72.0));
+            let (th_pt, tm_pt, hs_pt, fs_pt) = if compsoc {
+                match eff_pt {
+                    11 => (649.22508, -23.48055, 7.75482, 21.96794),
+                    12 => (643.20209, -21.56313, 8.45543, 23.45547),
+                    _ => (654.45432, -24.51826, 6.69788, 19.1765),
+                }
+            } else {
+                match (paper, eff_pt) {
+                    (PaperKind::A4, 11) => (695.99883, -43.42218, 29.4672, 42.36324),
+                    (PaperKind::A4, 12) => (702.95966, -45.24966, 27.77231, 40.75226),
+                    (PaperKind::A4, _) => (696.0, -43.8815, 30.39247, 41.79567),
+                    (PaperKind::CsPaper, 12) => (640.31969, -46.62576, 26.39622, 39.37616),
+                    (PaperKind::CsPaper, _) => (642.0, -47.41759, 26.85638, 38.25958),
+                    (_, 9) => (657.33264, -46.75085, 27.80753, 38.70982),
+                    (_, 11) => (655.84505, -45.90295, 26.98643, 39.88246),
+                    (_, 12) => (661.19968, -47.32889, 25.6931, 38.67303),
+                    _ => {
+                        if (ph.to_pt_f64() - 794.97).abs() > 1.0 {
+                            let target = (ph - one_in - one_in).sp().max(65_536) as i64;
+                            let lines = ((target - ts.sp() as i64) / eff_bls.sp().max(1) as i64).max(1);
+                            let q_th = lines * eff_bls.sp() as i64 + ts.sp() as i64;
+                            (q_th as f64 / 65_536.0, -47.40071, 26.87326, 38.27646)
+                        } else {
+                            (660.0, -47.40071, 26.87326, 38.27646)
+                        }
+                    }
+                }
+            };
+            (tw_d, Scaled::ZERO, Scaled::ZERO, pt(th_pt), pt(tm_pt), pt(hs_pt), pt(fs_pt))
+        } else if compsoc && conference {
+            // 0.75in side margins (`osm = esm = -0.25in = -18.06749pt`), 1in top/bottom margins.
+            let margin_075 = pt(54.2025);
+            let tw_c = (pw - margin_075 - margin_075).max(pt(72.0));
+            let osm_c = pt(-18.06749);
+            let (th_pt, tm_pt, hs_pt, fs_pt) = match (paper, eff_pt) {
+                (PaperKind::CsPaper, _) => (629.55139, -44.49448, 30.54504, 41.18797),
+                (PaperKind::A4, _) => (708.24532, -47.13187, 27.90765, 38.55058),
+                (_, 9) => (650.43, -45.07567, 29.69482, 40.38948),
+                (_, 11) => (649.22533, -44.2809, 28.75108, 41.51021),
+                (_, 12) => (650.42908, -44.50267, 27.99535, 41.50574),
+                _ => (652.03537, -45.59859, 29.44092, 40.08385),
+            };
+            (tw_c, osm_c, osm_c, pt(th_pt), pt(tm_pt), pt(hs_pt), pt(fs_pt))
+        } else if compsoc {
+            // `compsoc` journal: `7in + 12bp = 517.935pt` centered horizontally; `9.75in` height
+            // (`0.5in` top margin on `cspaper`, `24.675mm` on `a4paper`, `0.625in` on `letterpaper`).
+            let tw_j = pt(517.935);
+            let c = Scaled::from_sp((pw.sp() - tw_j.sp()) / 2) - pt(72.27);
+            let (th_pt, tm_letter, hs_pt, fs_pt) = match eff_pt {
+                9 => (704.63249, -48.99005, 6.34756, 18.2922),
+                11 => (702.22331, -49.97966, 7.75482, 21.96794),
+                12 => (708.245, -54.08456, 8.45543, 23.45547),
+                _ => (706.5793, -50.58076, 6.69788, 19.1765),
+            };
+            let tm_adj = match paper {
+                PaperKind::CsPaper => -9.03375,
+                PaperKind::A4 => 25.03843,
+                _ => 0.0,
+            };
+            (tw_j, c, c, pt(th_pt), pt(tm_letter + tm_adj), pt(hs_pt), pt(fs_pt))
+        } else if conference {
+            let tw_c = pt(516.0);
+            let c = Scaled::from_sp((pw.sp() - tw_c.sp()) / 2) - pt(72.27);
+            let (th_pt, tm_pt, hs_pt, mut fs_pt) = match eff_pt {
+                9 => (673.90405, -56.18237, 18.37599, 39.85565),
+                11 => (669.22989, -54.67984, 18.20955, 41.96693),
+                12 => (668.15991, -54.41234, 18.60963, 42.27637),
+                _ => (672.0, -55.70636, 18.56761, 40.5821),
+            };
+            if paper == PaperKind::A4 {
+                fs_pt = 65.62053;
+            } else if paper == PaperKind::CsPaper {
+                fs_pt -= 9.03375;
+            }
+            (tw_c, c, c, pt(th_pt), pt(tm_pt), pt(hs_pt), pt(fs_pt))
+        } else {
+            let tw_j = pt(516.0);
+            let c = Scaled::from_sp((pw.sp() - tw_j.sp()) / 2) - pt(72.27);
+            let (th_pt, tm_pt, hs_pt, mut fs_pt) = match eff_pt {
+                9 => (695.99927, -52.93181, 21.62657, 25.55748),
+                11 => (695.99908, -52.59776, 20.29163, 26.50026),
+                12 => (695.99991, -52.59796, 20.42401, 26.542),
+                _ => (696.0, -52.93199, 21.342, 25.80774),
+            };
+            if paper == PaperKind::A4 {
+                fs_pt += 25.03842;
+            } else if paper == PaperKind::CsPaper {
+                fs_pt -= 9.03375;
+            }
+            (tw_j, c, c, pt(th_pt), pt(tm_pt), pt(hs_pt), pt(fs_pt))
+        };
+
+        self.write_resolved_page_box(&ResolvedPageBox {
+            tw,
+            th,
+            cs,
+            osm,
+            esm,
+            tm,
+            hh,
+            hs,
+            fs,
+            pi: pt(pi_pt),
+            bls: eff_bls,
+            ts,
+            ps: Scaled::ZERO,
+            twocol,
+            flush_bottom: twocol || twoside,
+            zero_origin: false,
+        });
+
+        (norm_fsize, norm_bls)
+    }
+
     fn parse_geom_dimen(&self, raw: &str) -> Option<Scaled> {
         let s = raw.trim().trim_matches(|c| c == '{' || c == '}').trim();
         if s.is_empty() || s == "*" || !s.bytes().any(|b| b.is_ascii_digit() || b == b'\\') {
@@ -2047,6 +2229,7 @@ impl<'a> TexVm<'a> {
                         let pk = match inner.to_ascii_lowercase().as_str() {
                             "a4paper" => Some(PaperKind::A4),
                             "letterpaper" => Some(PaperKind::Letter),
+                            "cspaper" => Some(PaperKind::CsPaper),
                             "a5paper" => Some(PaperKind::A5),
                             "b5paper" => Some(PaperKind::B5),
                             "legalpaper" => Some(PaperKind::Legal),
@@ -2082,6 +2265,10 @@ impl<'a> TexVm<'a> {
                     }
                     "letterpaper" => {
                         let (w, h) = PaperKind::Letter.dimensions_pt();
+                        explicit_paper = Some((Scaled::from_pt_f64(w), Scaled::from_pt_f64(h)));
+                    }
+                    "cspaper" => {
+                        let (w, h) = PaperKind::CsPaper.dimensions_pt();
                         explicit_paper = Some((Scaled::from_pt_f64(w), Scaled::from_pt_f64(h)));
                     }
                     "a5paper" => {
@@ -2542,7 +2729,7 @@ impl<'a> TexVm<'a> {
         self.define_simple_macro(GEOM_STATE_MACRO, 0, &encoded, span);
     }
 
-    fn scale_dimen_by_decimal(&self, base: Scaled, factor_str: &str) -> Scaled {
+    pub(in crate::vm) fn scale_dimen_by_decimal(&self, base: Scaled, factor_str: &str) -> Scaled {
         let bytes = factor_str.trim().as_bytes();
         let mut idx = 0usize;
         let mut neg = false;
@@ -2689,7 +2876,7 @@ impl<'a> TexVm<'a> {
             }
         };
 
-        match pkg_lower {
+        let handled = match pkg_lower {
             "geometry" => {
                 self.apply_geometry_options(opts_str, true, span);
                 true
@@ -2758,7 +2945,7 @@ impl<'a> TexVm<'a> {
                 true
             }
             "setspace" => {
-                let norm_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+                let (_, norm_bls) = self.nominal_normal_size_and_bls();
                 self.install_setspace_macros(norm_bls, span);
                 if has_opt("doublespacing") {
                     self.push_tex_snippet("\\doublespacing", span);
@@ -3144,7 +3331,19 @@ impl<'a> TexVm<'a> {
                 true
             }
             _ => false,
+        };
+        if handled
+            && !matches!(
+                pkg_lower,
+                "geometry" | "fullpage" | "a4wide" | "setspace"
+            )
+        {
+            let pkg_fsize = self.eqtb.font().size_sp;
+            let pkg_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
+            self.record_class_normal_metrics(pkg_fsize, pkg_bls, span);
+            self.apply_nfss_size_and_bls(pkg_fsize, pkg_bls, true);
         }
+        handled
     }
 }
 
