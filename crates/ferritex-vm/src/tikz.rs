@@ -151,6 +151,16 @@ pub fn compile_tikzpicture(
     palette: &ColorPalette,
     base_color: u32,
 ) -> CompiledTikzDiagram {
+    compile_tikzpicture_checked(pic_opts, raw_body, palette, base_color).0
+}
+
+pub fn compile_tikzpicture_checked(
+    pic_opts: Option<&str>,
+    raw_body: &str,
+    palette: &ColorPalette,
+    base_color: u32,
+) -> (CompiledTikzDiagram, Vec<&'static str>) {
+    let mut approx: Vec<&'static str> = Vec::new();
     // 1cm = 28.4527559 TeX pt
     let mut unit_x_pt = 28.4527559f64;
     let mut unit_y_pt = 28.4527559f64;
@@ -245,9 +255,24 @@ pub fn compile_tikzpicture(
                 &mut nodes,
                 &mut ops,
                 &mut labels,
+                &mut approx,
             );
+        } else if s.contains("\\begin{axis}")
+            || s.contains("\\begin{semilogxaxis}")
+            || s.contains("\\begin{semilogyaxis}")
+            || s.contains("\\begin{loglogaxis}")
+            || s.contains("\\begin{groupplot}")
+            || s.starts_with("\\addplot")
+        {
+            approx.push("tikzpicture: pgfplots axis/plot dropped");
+        } else if s.starts_with("\\matrix") {
+            approx.push("tikzpicture: \\matrix dropped");
+        } else if s.starts_with('\\') {
+            approx.push("tikzpicture: unsupported command dropped");
         }
     }
+    approx.sort_unstable();
+    approx.dedup();
 
     // Compute tight bounding box in mathematical `(x_pt, y_pt)` (+y UP)
     let mut min_x = f64::INFINITY;
@@ -306,12 +331,15 @@ pub fn compile_tikzpicture(
     }
 
     if !min_x.is_finite() || !min_y.is_finite() {
-        return CompiledTikzDiagram {
-            width: Scaled::from_pt_int(36),
-            height: Scaled::from_pt_int(18),
-            ops: Vec::new(),
-            labels: Vec::new(),
-        };
+        return (
+            CompiledTikzDiagram {
+                width: Scaled::from_pt_int(36),
+                height: Scaled::from_pt_int(18),
+                ops: Vec::new(),
+                labels: Vec::new(),
+            },
+            approx,
+        );
     }
 
     let margin_pt = 4.0;
@@ -438,12 +466,15 @@ pub fn compile_tikzpicture(
         });
     }
 
-    CompiledTikzDiagram {
-        width: Scaled::from_pt_f64(width_pt),
-        height: Scaled::from_pt_f64(height_pt),
-        ops: out_ops,
-        labels: out_labels,
-    }
+    (
+        CompiledTikzDiagram {
+            width: Scaled::from_pt_f64(width_pt),
+            height: Scaled::from_pt_f64(height_pt),
+            ops: out_ops,
+            labels: out_labels,
+        },
+        approx,
+    )
 }
 
 fn strip_tex_comments(s: &str) -> String {
@@ -1126,6 +1157,7 @@ fn parse_path_stmt(
     nodes: &mut HashMap<String, NodeGeom>,
     ops: &mut Vec<RawGraphicOp>,
     labels: &mut Vec<RawLabel>,
+    approx: &mut Vec<&'static str>,
 ) {
     let (default_draw, default_fill, mut cur) = if let Some(r) = stmt.strip_prefix("\\filldraw") {
         (true, true, r)
@@ -1638,6 +1670,9 @@ fn parse_path_stmt(
                 cur = next_cur;
             }
         } else {
+            if cur.starts_with("arc") || cur.starts_with("plot") || cur.starts_with("parabola") {
+                approx.push("tikzpicture: arc/plot path operation dropped");
+            }
             // Advance past unrecognized token safely to avoid infinite loops
             let ch = cur.chars().next().unwrap();
             cur = &cur[ch.len_utf8()..];

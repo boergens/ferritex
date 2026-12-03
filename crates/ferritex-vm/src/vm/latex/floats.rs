@@ -217,6 +217,7 @@ impl<'a> TexVm<'a> {
         seq.extend(body);
         if let Some(cap_toks) = subcap {
             if !cap_toks.is_empty() {
+                self.approximate(span, "\\subfloat: caption set inline instead of below");
                 seq.extend(Self::str_to_other_tokens(&format!(" ({letter}) "), span));
                 seq.extend(cap_toks);
             }
@@ -241,6 +242,9 @@ impl<'a> TexVm<'a> {
         match name.as_str() {
             "hdashline" | "svhline" | "botrule" | "colrule" | "topline" | "midline"
             | "bottomline" | "firsthline" | "lasthline" => {
+                if name == "hdashline" {
+                    self.approximate(span, "\\hdashline: drawn as solid rule");
+                }
                 self.in_hmode_hint = false;
                 return Some(StomachCommand::HRule {
                     height: Scaled::from_pt_f64(0.45),
@@ -252,6 +256,7 @@ impl<'a> TexVm<'a> {
             }
             "Xhline" | "@xhline" | "heavyrule" | "hlineB" => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\specialrule/\\Xhline: rule thickness approximated");
                 self.in_hmode_hint = false;
                 return Some(StomachCommand::HRule {
                     height: Scaled::from_pt_f64(0.8),
@@ -264,6 +269,7 @@ impl<'a> TexVm<'a> {
             "clineB" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\cline/\\cmidrule: partial rule drawn across the table");
                 self.in_hmode_hint = false;
                 return Some(StomachCommand::HRule {
                     height: Scaled::from_pt_f64(0.4),
@@ -286,10 +292,12 @@ impl<'a> TexVm<'a> {
             "tabincell" => {
                 let _align = self.read_macro_arg();
                 let body = self.read_macro_arg();
+                let mut had_break = false;
                 let mut filtered = Vec::with_capacity(body.len());
                 for t in body {
                     if let TokenKind::ControlSeq(cid) = t.kind {
                         if matches!(self.interner.resolve(cid), "\\" | "newline" | "cr") {
+                            had_break = true;
                             filtered.push(Token::new(
                                 TokenKind::Char {
                                     ch: ' ',
@@ -302,6 +310,9 @@ impl<'a> TexVm<'a> {
                     }
                     filtered.push(t);
                 }
+                if had_break {
+                    self.approximate(span, "\\tabincell: line breaks flattened to spaces");
+                }
                 self.push_tokens(filtered);
             }
             "thead" => {
@@ -313,12 +324,14 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _w = self.read_macro_arg();
                 let body = self.read_macro_arg();
+                self.approximate(span, "\\pbox: width and line breaks ignored");
                 self.push_tokens(body);
             }
             "backslashbox" | "diagbox" | "slashbox" => {
                 let _ = self.try_read_bracket_tokens();
                 let a = self.read_macro_arg();
                 let b = self.read_macro_arg();
+                self.approximate(span, "\\diagbox/\\slashbox: diagonal split set as 'a / b'");
                 let mut out = a;
                 out.extend(Self::str_to_other_tokens(" / ", span));
                 out.extend(b);
@@ -329,6 +342,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\rowcolors: alternating row colours ignored");
             }
             "hiderowcolors" | "showrowcolors" => {}
             "tablefootnote" => {
@@ -461,9 +475,12 @@ impl<'a> TexVm<'a> {
                 }
             }
             "ffigbox" | "ttabbox" => {
-                let _ = self.try_read_bracket_tokens();
-                let _ = self.try_read_bracket_tokens();
-                let _ = self.try_read_bracket_tokens();
+                let o1 = self.try_read_bracket_tokens();
+                let o2 = self.try_read_bracket_tokens();
+                let o3 = self.try_read_bracket_tokens();
+                if o1.is_some() || o2.is_some() || o3.is_some() {
+                    self.approximate(span, "\\ffigbox/\\ttabbox: box dimensions ignored");
+                }
                 let cap = self.read_macro_arg();
                 let obj = self.read_macro_arg();
                 let mut out = obj;
@@ -472,6 +489,7 @@ impl<'a> TexVm<'a> {
             }
             "afterpage" => {
                 let body = self.read_macro_arg();
+                self.approximate(span, "\\afterpage: material set immediately");
                 self.push_tokens(body);
             }
             _ => {

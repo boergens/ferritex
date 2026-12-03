@@ -1300,6 +1300,12 @@ impl<'a> TexVm<'a> {
                     .bytes()
                     .filter(|b| matches!(b, b'l' | b'c' | b'r'))
                     .collect();
+                if expanded_spec.contains('|') {
+                    self.approximate(span, "math array: vertical rules dropped");
+                }
+                if expanded_spec.contains(['@', '!', 'p', 'm', 'b', '>', '<']) {
+                    self.approximate(span, "math array: column spec beyond l/c/r ignored");
+                }
                 if env == "subarray" {
                     (ArrayKind::Substack, cols, None, None, false)
                 } else {
@@ -1408,9 +1414,11 @@ impl<'a> TexVm<'a> {
     }
 
     /// `\\` in an alignment: skip `*` and `[<dimen>]`.
-    fn skip_cr_options(&mut self) {
+    fn skip_cr_options(&mut self, span: SourceSpan) {
         let _ = self.consume_optional_star();
-        let _ = self.try_read_bracket_tokens();
+        if self.try_read_bracket_tokens().is_some() {
+            self.approximate(span, "math alignment: extra row space \\\\[...] dropped");
+        }
     }
 
     /// amsmath's `\dots` (`\mdots@`): `\cdots` before a binary operator or relation,
@@ -1562,13 +1570,13 @@ impl<'a> TexVm<'a> {
             "]" if end.bracket => return Some(MathStop::CloseBracket),
             "\\" | "cr" | "crcr" | "newline" if end.align => {
                 if name == "\\" {
-                    self.skip_cr_options();
+                    self.skip_cr_options(span);
                 }
                 return Some(MathStop::Cr);
             }
             "\\" | "cr" | "crcr" | "newline" => {
                 if name == "\\" {
-                    self.skip_cr_options();
+                    self.skip_cr_options(span);
                 }
             }
             "endaligned" | "endgathered" | "endlgathered" | "endrgathered" | "endsplit" => {
@@ -2170,12 +2178,16 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "math: \\raisebox shift dropped");
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
             "makebox" | "framebox" => {
+                let w = self.try_read_bracket_tokens();
                 let _ = self.try_read_bracket_tokens();
-                let _ = self.try_read_bracket_tokens();
+                if w.is_some() || name == "framebox" {
+                    self.approximate(span, format!("math: \\{name} width/frame dropped"));
+                }
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
@@ -2184,12 +2196,14 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "math: \\parbox set as one line");
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
             "scalebox" => {
                 let _ = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\scalebox: scaling dropped");
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
@@ -2197,16 +2211,19 @@ impl<'a> TexVm<'a> {
                 let _ = self.consume_optional_star();
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "math: \\resizebox scaling dropped");
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
             "rotatebox" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\rotatebox: rotation dropped");
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
             "llap" | "rlap" => {
+                self.approximate(span, format!("math: \\{name} width not zeroed"));
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
@@ -2229,6 +2246,7 @@ impl<'a> TexVm<'a> {
             "scalerel" | "stretchrel" | "scaleto" | "stretchto" | "hstretch" | "vstretch" => {
                 let _ = self.consume_optional_star();
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, format!("math: \\{name} scaling dropped"));
                 let a = self.scan_math_field(st);
                 if matches!(name.as_str(), "scaleto" | "stretchto" | "hstretch" | "vstretch") {
                     let _ = self.read_macro_arg();
@@ -2280,6 +2298,7 @@ impl<'a> TexVm<'a> {
             }
             "cancelto" => {
                 let _v = self.read_macro_arg();
+                self.approximate(span, "math: \\cancel strike-out dropped");
                 let x = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, x, span);
             }
@@ -2780,6 +2799,7 @@ impl<'a> TexVm<'a> {
             "nonumber" | "notag" => st.tag = RowTag::NoTag,
             "raisetag" => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\raisetag: tag shift ignored");
             }
             "stackMath" | "stackText" => {}
             "ensurestackMath" => {
@@ -2840,24 +2860,34 @@ impl<'a> TexVm<'a> {
             "textcolor" | "colorbox" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("math: \\{name} colour dropped"));
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
             "color" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "math: \\color colour dropped");
             }
             "boxed" | "Aboxed" | "mathclap" | "mathllap" | "mathrlap" | "smashoperator"
             | "cancel" | "bcancel" | "xcancel" | "slashed" => {
                 if name == "smashoperator" {
                     let _ = self.try_read_bracket_tokens();
                 }
+                let what = match name.as_str() {
+                    "boxed" | "Aboxed" => "frame dropped",
+                    "cancel" | "bcancel" | "xcancel" => "strike-out dropped",
+                    "slashed" => "slash dropped",
+                    _ => "width not zeroed",
+                };
+                self.approximate(span, format!("math: \\{name} {what}"));
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
             "multicolumn" => {
                 let _n = self.read_macro_arg();
                 let _al = self.read_macro_arg();
+                self.approximate(span, "math array: \\multicolumn span ignored");
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
@@ -2873,7 +2903,9 @@ impl<'a> TexVm<'a> {
             }
             // siunitx's `\qty` unless physics (which has its own) is loaded.
             "SI" | "qty" if name == "SI" || self.math_packages() & MATH_PKG_PHYSICS == 0 => {
-                let _ = self.try_read_bracket_tokens();
+                if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "siunitx: local [...] options ignored");
+                }
                 let v = self.read_macro_arg();
                 let u = self.read_macro_arg();
                 let s = self.tokens_to_plain_text(&v);
@@ -2906,13 +2938,17 @@ impl<'a> TexVm<'a> {
             }
             // ---- siunitx ----
             "num" => {
-                let _ = self.try_read_bracket_tokens();
+                if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "siunitx: local [...] options ignored");
+                }
                 let v = self.read_macro_arg();
                 let s = self.tokens_to_plain_text(&v);
                 self.push_si_number(&s, l, span);
             }
             "si" | "unit" => {
-                let _ = self.try_read_bracket_tokens();
+                if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "siunitx: local [...] options ignored");
+                }
                 let u = self.read_macro_arg();
                 if let Some((src, _)) = si_unit_source(self, &u) {
                     self.push_scantokens_str(&format!("{src}}}"), span);
@@ -2925,7 +2961,9 @@ impl<'a> TexVm<'a> {
                 }
             }
             "ang" => {
-                let _ = self.try_read_bracket_tokens();
+                if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "siunitx: local [...] options ignored");
+                }
                 let a = self.read_macro_arg();
                 let text = Self::format_si_angle(&self.tokens_to_plain_text(&a));
                 l.push(self.text_item_from(text, span));

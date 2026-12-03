@@ -822,7 +822,11 @@ impl<'a> TexVm<'a> {
                             }
                             self.maybe_collect_macros();
                         }
-                        CsBinding::Primitive(_) | CsBinding::Undefined => {
+                        CsBinding::Primitive(_) => {
+                            self.approximate(span, "\\patchcmd: patch on native command ignored");
+                            patched = true;
+                        }
+                        CsBinding::Undefined => {
                             patched = true;
                         }
                         _ => {}
@@ -853,7 +857,11 @@ impl<'a> TexVm<'a> {
                             self.maybe_collect_macros();
                             ok = true;
                         }
-                        CsBinding::Primitive(_) | CsBinding::Undefined => {
+                        CsBinding::Primitive(_) => {
+                            self.approximate(span, format!("\\{name}: patch on native command ignored"));
+                            ok = true;
+                        }
+                        CsBinding::Undefined => {
                             ok = true;
                         }
                         _ => {}
@@ -1074,6 +1082,11 @@ impl<'a> TexVm<'a> {
             "DeclareUnicodeCharacter" | "@addtoreset" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                if name == "DeclareUnicodeCharacter" {
+                    self.approximate(span, "\\DeclareUnicodeCharacter: mapping ignored");
+                } else {
+                    self.approximate(span, "\\@addtoreset: counter reset ignored");
+                }
             }
             "newcommandtwoopt" => {
                 let _ = self.consume_optional_star();
@@ -1083,7 +1096,10 @@ impl<'a> TexVm<'a> {
                     .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<u8>().ok())
                     .unwrap_or(0);
                 let opt1 = self.try_read_bracket_tokens();
-                let _opt2 = self.try_read_bracket_tokens();
+                let opt2 = self.try_read_bracket_tokens();
+                if opt2.is_some() {
+                    self.approximate(span, "\\newcommandtwoopt: second optional default ignored");
+                }
                 let raw_body = self.read_macro_arg();
                 if let Some(tid) = target_opt {
                     let mid = self.macros.alloc(MacroDef {
@@ -1302,6 +1318,7 @@ impl<'a> TexVm<'a> {
             "Xcline" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\cline/\\cmidrule: partial rule drawn across the table");
                 self.in_hmode_hint = false;
                 return Some(StomachCommand::HRule {
                     height: Scaled::from_pt_f64(0.5),
@@ -1315,6 +1332,7 @@ impl<'a> TexVm<'a> {
                 let env_name = self.read_braced_or_word_text();
                 let _base = self.read_macro_arg();
                 let _opts = self.read_macro_arg();
+                self.approximate(span, "\\DefineVerbatimEnvironment: verbatim catcodes not applied");
                 let clean = env_name.trim();
                 if !clean.is_empty() {
                     self.define_simple_macro(clean, 0, "\\ttfamily", span);
@@ -1330,6 +1348,7 @@ impl<'a> TexVm<'a> {
                 return self.dispatch_primitive(PrimId::CiteAuthor, ca_id, span);
             }
             "nameref" | "Nameref" => {
+                self.approximate(span, format!("\\{name}: resolved as number instead of title"));
                 let ar_id = self.interner.intern("autoref");
                 return self.dispatch_primitive(PrimId::AutoRef, ar_id, span);
             }
@@ -1340,11 +1359,15 @@ impl<'a> TexVm<'a> {
             "Hy@raisedlink" | "reflectbox" | "object" | "ensurestackMath" => {
                 let _ = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
+                if name == "reflectbox" {
+                    self.approximate(span, "\\reflectbox: reflection dropped");
+                }
                 self.push_tokens(body);
             }
             "Centerstack" | "Vectorstack" | "Shortstack" => {
                 let _ = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: line breaks flattened instead of stacked"));
                 let mut filtered = Vec::with_capacity(body.len());
                 for t in body {
                     if let TokenKind::ControlSeq(cid) = t.kind {
@@ -1367,6 +1390,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let base = self.read_macro_arg();
                 let _other = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: stacked argument dropped"));
                 self.push_tokens(base);
             }
             "authorblockN" | "authorblockA" | "authorrefmark" => {
@@ -1400,10 +1424,12 @@ impl<'a> TexVm<'a> {
                 let _kw = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
                 let _txt = self.read_macro_arg();
+                self.approximate(span, "\\algrenewtext: algorithmic text customization ignored");
             }
             "algnotext" => {
                 let _ = self.try_read_bracket_tokens();
                 let _kw = self.read_macro_arg();
+                self.approximate(span, "\\algnotext: algorithmic text customization ignored");
             }
             "savesymbol" => {
                 let sname = self.read_braced_or_word_text();
@@ -1428,6 +1454,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _sz = self.read_macro_arg();
                 let content = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: bytefield box approximated"));
                 let mut out = content;
                 out.extend(Self::str_to_other_tokens(" ", span));
                 self.push_tokens(out);
@@ -1435,6 +1462,7 @@ impl<'a> TexVm<'a> {
             "bitheader" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\bitheader: bytefield header dropped");
             }
             "textonehalf" | "textonequarter" | "textthreequarters" | "textdegree" | "degree"
             | "textmu" | "textcelsius" => {
@@ -1781,6 +1809,7 @@ impl<'a> TexVm<'a> {
                 for _ in 0..4 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\@startsection: custom spacing/style approximated");
                 let lvl = lvl_s.trim().parse::<u8>().unwrap_or(3).clamp(1, 5);
                 let star = self.consume_optional_star();
                 let _toc = self.try_read_bracket_tokens();
@@ -1853,8 +1882,11 @@ impl<'a> TexVm<'a> {
             "endthebibliography" | "endsloppypar" | "endtrivlist" => {}
             "minipage" => {
                 let _pos = self.try_read_bracket_tokens();
-                let _ht = self.try_read_bracket_tokens();
+                let ht = self.try_read_bracket_tokens();
                 let _inner = self.try_read_bracket_tokens();
+                if ht.is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, "minipage: fixed height ignored");
+                }
                 let w_toks = self.read_macro_arg();
                 let w_str = self.tokens_to_serialized_tex(&w_toks);
                 let sub_w = self.parse_dimen_from_str(&w_str);
@@ -1892,6 +1924,9 @@ impl<'a> TexVm<'a> {
             | "singlespace" => {}
             "pushQED" | "spacing" => {
                 let _ = self.read_macro_arg();
+                if name == "spacing" {
+                    self.approximate(span, "\\spacing: line spacing not changed");
+                }
             }
             "appendixpage" => {
                 let (safe_offset, line) = self.current_safe_main_cursor();
@@ -1906,19 +1941,23 @@ impl<'a> TexVm<'a> {
             }
             "cline" => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\cline/\\cmidrule: dropped outside alignment");
             }
             "cmidrule" | "tabucline" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.try_read_paren_text();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\cline/\\cmidrule: dropped outside alignment");
             }
             "addlinespace" => {
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\addlinespace: space dropped");
             }
             "specialrule" => {
                 for _ in 0..3 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\specialrule/\\Xhline: dropped outside alignment");
             }
             _ => {}
         }
@@ -2096,6 +2135,7 @@ impl<'a> TexVm<'a> {
                         self.define_simple_macro(&format!("end{clean}"), 0, "", span);
                     } else {
                         // Replace `\BODY` with empty and let the environment body stream naturally
+                        self.approximate(span, format!("\\{name}: \\BODY streaming approximated"));
                         self.define_simple_macro("BODY", 0, "", span);
                         let id = self.interner.intern(clean);
                         let filtered: Vec<Token> = wrap_code
@@ -2201,6 +2241,7 @@ impl<'a> TexVm<'a> {
                 if !star && self.peek_is_begin_group() {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\algtext: algorithmic text customization ignored");
             }
             "nllabel" => {
                 let lbl_id = self.interner.intern("label");
@@ -2208,6 +2249,9 @@ impl<'a> TexVm<'a> {
             }
             "KwSty" | "underbar" => {
                 let body = self.read_macro_arg();
+                if name == "underbar" {
+                    self.approximate(span, "\\underbar: underline dropped");
+                }
                 self.push_tokens(body);
             }
             "textproc" => {
@@ -2243,6 +2287,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _deg = self.read_macro_arg();
                 let body = self.read_macro_arg();
+                self.approximate(span, "\\rotatebox: rotation dropped");
                 self.push_tokens(body);
             }
             "resume" => {
@@ -2487,6 +2532,7 @@ impl<'a> TexVm<'a> {
                 let _w = self.read_macro_arg();
                 let _h = self.read_macro_arg();
                 let _f = self.read_macro_arg();
+                self.approximate(span, "\\includemovie: media placeholder dropped");
             }
             "black" => {
                 self.eqtb.set_color_rgba(0x0000_00ff, false);

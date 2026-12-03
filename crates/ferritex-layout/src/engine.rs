@@ -390,7 +390,7 @@ $$
 \bye
 "#;
         let upd = engine.compile_cold(plain_doc_v1, &vfs);
-        assert!(upd.diagnostics.is_empty(), "plain doc diags: {:?}", upd.diagnostics);
+        assert!(upd.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation), "plain doc diags: {:?}", upd.diagnostics);
         assert_eq!(engine.pages().len(), 1);
         assert!(engine.pages()[0].elements.len() > 20);
 
@@ -430,7 +430,7 @@ $$
         let mut engine = IncrementalEngine::from_format(snap.clone(), &vfs);
         let upd = engine.compile_cold(paper_src.as_bytes(), &vfs);
         assert!(
-            upd.diagnostics.is_empty(),
+            upd.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation),
             "unexpected arxiv_math_paper diagnostics: {:?}",
             upd.diagnostics
         );
@@ -505,7 +505,7 @@ $$
         let mut engine = IncrementalEngine::new(&vfs);
         let upd = engine.compile_cold(paper_src.as_bytes(), &vfs);
         assert!(
-            upd.diagnostics.is_empty(),
+            upd.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation),
             "unexpected arxiv_ml_twocol diagnostics: {:?}",
             upd.diagnostics
         );
@@ -639,7 +639,7 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
         let mut engine = IncrementalEngine::new(&vfs);
         let cold = engine.compile_cold(src.as_bytes(), &vfs);
         assert!(
-            cold.diagnostics.is_empty(),
+            cold.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation),
             "unexpected VM diagnostics: {:?}",
             cold.diagnostics
         );
@@ -749,7 +749,7 @@ User environments expand cleanly across checkpoints.
             .collect();
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         assert!(
-            cold.diagnostics.is_empty(),
+            cold.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation),
             "unexpected warnings: {:?}",
             cold.diagnostics
         );
@@ -828,7 +828,7 @@ User environments expand cleanly across checkpoints.
 "#;
         let cold = engine.compile_cold(src.as_bytes(), &vfs);
         assert!(
-            cold.diagnostics.is_empty(),
+            cold.diagnostics.iter().all(|d| d.severity == ferritex_vm::Severity::Approximation),
             "expected zero errors/warnings, got: {:?}",
             cold.diagnostics
         );

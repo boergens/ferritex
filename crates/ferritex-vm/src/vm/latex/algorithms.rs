@@ -7,7 +7,8 @@ impl<'a> TexVm<'a> {
     pub(in crate::vm) fn prim_algo2e_block(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
         let _ = self.consume_optional_star();
-        let _c1 = self.try_read_paren_text();
+        let c1 = self.try_read_paren_text();
+        let mut had_cmt = c1.as_ref().is_some_and(|s| !s.trim().is_empty());
         match name.as_str() {
             "Else" | "uElse" | "lElse" | "Other" | "lOther" | "Begin" => {
                 let body = self.read_macro_arg();
@@ -26,9 +27,11 @@ impl<'a> TexVm<'a> {
             }
             "eIf" | "leIf" => {
                 let cond = self.read_macro_arg();
-                let _c2 = self.try_read_paren_text();
+                let c2 = self.try_read_paren_text();
                 let then_b = self.read_macro_arg();
-                let _c3 = self.try_read_paren_text();
+                let c3 = self.try_read_paren_text();
+                had_cmt |= c2.as_ref().is_some_and(|s| !s.trim().is_empty())
+                    || c3.as_ref().is_some_and(|s| !s.trim().is_empty());
                 let else_b = self.read_macro_arg();
                 let mut out = self.tokenize_tex_snippet("\\par\\noindent\\textbf{if} ", span);
                 out.extend(cond);
@@ -41,7 +44,8 @@ impl<'a> TexVm<'a> {
             }
             "Repeat" => {
                 let body = self.read_macro_arg();
-                let _c2 = self.try_read_paren_text();
+                let c2 = self.try_read_paren_text();
+                had_cmt |= c2.as_ref().is_some_and(|s| !s.trim().is_empty());
                 let cond = self.read_macro_arg();
                 let mut out = self.tokenize_tex_snippet("\\par\\noindent\\textbf{repeat}\\par ", span);
                 out.extend(body);
@@ -52,7 +56,8 @@ impl<'a> TexVm<'a> {
             }
             _ => {
                 let cond = self.read_macro_arg();
-                let _c2 = self.try_read_paren_text();
+                let c2 = self.try_read_paren_text();
+                had_cmt |= c2.as_ref().is_some_and(|s| !s.trim().is_empty());
                 let body = self.read_macro_arg();
                 let (kw1, kw2) = match name.as_str() {
                     "For" | "lFor" => ("for", "do"),
@@ -80,6 +85,9 @@ impl<'a> TexVm<'a> {
                 out.extend(self.tokenize_tex_snippet("\\par", span));
                 self.push_tokens(out);
             }
+        }
+        if had_cmt {
+            self.approximate(span, "algorithm2e: block comment (...) dropped");
         }
         None
     }
@@ -143,6 +151,7 @@ impl<'a> TexVm<'a> {
             }
             "RestyleAlgo" | "IncMargin" | "DecMargin" => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: algorithm2e layout/margin ignored"));
             }
             _ => {}
         }
@@ -196,8 +205,11 @@ impl<'a> TexVm<'a> {
             "SetKwBlock" | "SetKwRepeat" => {
                 let cmd = self.read_braced_or_word_text();
                 let kw1 = self.read_braced_or_word_text();
-                let _kw2 = self.read_braced_or_word_text();
+                let kw2 = self.read_braced_or_word_text();
                 let c = cmd.trim().trim_start_matches('\\');
+                if !kw2.trim().is_empty() || name == "SetKwRepeat" {
+                    self.approximate(span, format!("\\{name}: closing keyword dropped"));
+                }
                 if !c.is_empty() {
                     let pcnt = if name == "SetKwRepeat" { 2 } else { 1 };
                     self.define_simple_macro(
@@ -212,7 +224,10 @@ impl<'a> TexVm<'a> {
                 let cmd = self.read_braced_or_word_text();
                 let kw1 = self.read_braced_or_word_text();
                 let kw2 = self.read_braced_or_word_text();
-                let _kw3 = self.read_braced_or_word_text();
+                let kw3 = self.read_braced_or_word_text();
+                if !kw3.trim().is_empty() {
+                    self.approximate(span, "\\SetKwFor: closing keyword dropped");
+                }
                 let c = cmd.trim().trim_start_matches('\\');
                 if !c.is_empty() {
                     self.define_simple_macro(
@@ -253,6 +268,7 @@ impl<'a> TexVm<'a> {
                 for _ in 0..9 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\SetKwSwitch: switch macros not defined");
             }
             _ => {}
         }
@@ -268,9 +284,14 @@ impl<'a> TexVm<'a> {
             | "abovespace"
             | "belowspace"
             | "makeglossaries"
-            | "printglossaries" => {}
+            | "printglossaries" => {
+                if name == "printglossaries" {
+                    self.approximate(span, "\\printglossary: glossary list not generated");
+                }
+            }
             "printglossary" => {
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\printglossary: glossary list not generated");
             }
             "newglossaryentry" => {
                 let key = self.read_braced_or_word_text();
@@ -297,6 +318,7 @@ impl<'a> TexVm<'a> {
             "SetInd" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\SetInd: algorithm2e indentation ignored");
             }
             "Fn" => {
                 let _ = self.try_read_paren_text();
@@ -332,6 +354,7 @@ impl<'a> TexVm<'a> {
                     .unwrap_or(0);
                 let _ = self.try_read_bracket_tokens();
                 let _s_txt = self.read_macro_arg();
+                self.approximate(span, "\\algblockdefx: custom format template approximated");
                 if self.try_read_bracket_tokens().is_some() {
                     let _ = self.try_read_bracket_tokens();
                 }
@@ -386,6 +409,7 @@ impl<'a> TexVm<'a> {
                     }
                     break;
                 }
+                self.approximate(span, "\\algdef: custom algorithmic command not defined");
             }
             "State" | "STATE" => {
                 self.push_tex_snippet("\\par\\noindent ", span);

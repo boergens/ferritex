@@ -45,6 +45,7 @@ impl<'a> TexVm<'a> {
             let kv_toks = self.read_macro_arg();
             let kv_s = self.tokens_to_serialized_tex(&kv_toks);
             let body = self.read_macro_arg();
+            self.approximate(span, "\\adjustbox: content not scaled (width becomes \\hsize)");
             let mut w_dim = Scaled::ZERO;
             let mut is_max_w = false;
             for item in kv_s.split(',') {
@@ -84,6 +85,7 @@ impl<'a> TexVm<'a> {
         let w_s = self.tokens_to_serialized_tex(&w_toks);
         let _h_s = self.read_braced_or_word_text();
         let body = self.read_macro_arg();
+        self.approximate(span, "\\resizebox: content not scaled (width becomes \\hsize)");
         let w_dim = if w_s.trim() == "!" {
             Scaled::ZERO
         } else {
@@ -406,6 +408,7 @@ impl<'a> TexVm<'a> {
             "pgfplotstableread" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\pgfplotstableread: table data not loaded");
                 let mut skipped = Vec::new();
                 while let Some(t) = self.next_raw_token() {
                     match t.kind {
@@ -428,6 +431,7 @@ impl<'a> TexVm<'a> {
             }
             "pgfmathparse" => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, "\\pgfmathparse: expression not evaluated");
                 self.define_simple_macro("pgfmathresult", 0, "0", span);
             }
             "pgfmathsetmacro" | "pgfmathtruncatemacro" => {
@@ -435,17 +439,19 @@ impl<'a> TexVm<'a> {
                 let expr_toks = self.read_macro_arg();
                 let exp = self.expand_token_vec(expr_toks);
                 let val_s = self.tokens_to_plain_text(&exp);
-                let out = val_s
-                    .trim()
-                    .parse::<f64>()
-                    .map(|v| {
+                let out = match val_s.trim().parse::<f64>() {
+                    Ok(v) => {
                         if name == "pgfmathtruncatemacro" {
                             (v as i64).to_string()
                         } else {
                             v.to_string()
                         }
-                    })
-                    .unwrap_or_else(|_| String::from("0"));
+                    }
+                    Err(_) => {
+                        self.approximate(span, format!("\\{name}: expression not evaluated"));
+                        String::from("0")
+                    }
+                };
                 if let Some(tid) = target_opt {
                     let cname = self.interner.resolve(tid).to_string();
                     self.define_simple_macro(&cname, 0, &out, span);
@@ -609,6 +615,7 @@ impl<'a> TexVm<'a> {
                 ));
             }
             "epsscale" => {
+                self.approximate(span, "\\epsscale: plot scale ignored");
                 let _ = self.read_macro_arg();
             }
             "epsfbox" | "epsffile" => {
@@ -703,6 +710,18 @@ impl<'a> TexVm<'a> {
             | "EventAcronym" | "supplement" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                // Pure metadata for most classes; these print text or change the title block.
+                let approx = match name.as_str() {
+                    "software" | "facilities" | "facility" | "keyword" | "abbreviations"
+                    | "authorcontributions" | "conflictsofinterest" | "supplement"
+                    | "IEEEaftertitletext" | "reftitle" => "text dropped",
+                    "pretitle" | "posttitle" | "preauthor" | "postauthor" | "predate"
+                    | "postdate" => "title format hook ignored",
+                    _ => "",
+                };
+                if !approx.is_empty() {
+                    self.approximate(span, format!("\\{name}: {approx}"));
+                }
             }
             _ => {}
         }
@@ -721,11 +740,16 @@ impl<'a> TexVm<'a> {
         let mut angle_deg = 0.0f64;
         let mut page_num = 1u32;
         let mut keep_aspect = false;
+        let mut had_crop = false;
 
         for item in opt_s.split(',') {
             let trimmed = item.trim();
             if trimmed == "keepaspectratio" {
                 keep_aspect = true;
+                continue;
+            }
+            if trimmed == "clip" {
+                had_crop = true;
                 continue;
             }
             if let Some((k_raw, v_raw)) = trimmed.split_once('=') {
@@ -738,9 +762,14 @@ impl<'a> TexVm<'a> {
                     "angle" => angle_deg = v.parse::<f64>().unwrap_or(0.0),
                     "page" => page_num = v.parse::<u32>().unwrap_or(1).max(1),
                     "keepaspectratio" => keep_aspect = v != "false",
+                    "trim" | "viewport" | "bb" => had_crop = true,
+                    "clip" if v != "false" => had_crop = true,
                     _ => {}
                 }
             }
+        }
+        if had_crop {
+            self.approximate(span, "\\includegraphics: trim/clip/viewport ignored");
         }
 
         let (resolved_path, nat_w, nat_h, _, is_eps) =
@@ -1180,7 +1209,12 @@ impl<'a> TexVm<'a> {
         span: SourceSpan,
     ) -> StomachCommand {
         let base_color = self.eqtb.color_rgba();
-        let diagram = compile_tikzpicture(pic_opts, body_str, &self.color_palette, base_color);
+        let _ = compile_tikzpicture;
+        let (diagram, tikz_approx) =
+            crate::tikz::compile_tikzpicture_checked(pic_opts, body_str, &self.color_palette, base_color);
+        for what in tikz_approx {
+            self.approximate(span, what);
+        }
         let mut evaluated_labels = Vec::with_capacity(diagram.labels.len());
 
         for lb in &diagram.labels {

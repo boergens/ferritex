@@ -217,6 +217,7 @@ impl<'a> TexVm<'a> {
 
     pub(in crate::vm) fn parse_latex_tabular(&mut self, col_spec: &str, target_env: &str) -> (Vec<ColAlign>, Vec<TableRow>) {
         let expanded_spec = Self::expand_repeat_col_spec(col_spec);
+        let mut spec_approx: Vec<&'static str> = Vec::new();
         let mut col_aligns = Vec::new();
         let mut col_templates: Vec<(Vec<Token>, Vec<Token>, ColAlign)> = Vec::new();
         let mut has_template_tokens = false;
@@ -275,6 +276,9 @@ impl<'a> TexVm<'a> {
                     if matches!(ch, 'p' | 'm' | 'b') {
                         let _ = read_braced_str(&mut chars);
                     }
+                    if matches!(ch, 'p' | 'm' | 'b' | 'X' | 'L' | 'J' | 'C' | 'R') {
+                        spec_approx.push("tabular: paragraph column (p/m/b/X) not wrapped");
+                    }
                     let align = match ch {
                         'c' | 'C' => ColAlign::Center,
                         'r' | 'R' => ColAlign::Right,
@@ -284,8 +288,16 @@ impl<'a> TexVm<'a> {
                     col_templates.push((core::mem::take(&mut pending_pre), Vec::new(), align));
                 }
                 '@' | '!' | 'w' | 'W' | 'D' | 'S' => {
-                    let _ = read_braced_str(&mut chars);
+                    let arg = read_braced_str(&mut chars);
+                    spec_approx.push(match ch {
+                        '@' if arg.as_deref().is_some_and(|a| a.trim().is_empty()) => {
+                            "tabular: @{} column padding removal ignored"
+                        }
+                        '@' | '!' => "tabular: @{...}/!{...} inter-column material dropped",
+                        _ => "tabular: w/W/D/S column dropped from the spec",
+                    });
                 }
+                '|' => spec_approx.push("tabular: vertical rules dropped"),
                 '{' => {
                     let mut d = 1i32;
                     while let Some(c2) = chars.next() {
@@ -378,6 +390,12 @@ impl<'a> TexVm<'a> {
                 }
             }
             body_tokens.push(tok);
+        }
+        spec_approx.sort_unstable();
+        spec_approx.dedup();
+        let body_span = body_tokens.first().map(|t| t.span).unwrap_or_default();
+        for what in spec_approx {
+            self.approximate(body_span, what);
         }
         let rows = self.parse_alignment_rows(
             &body_tokens,
@@ -529,6 +547,7 @@ impl<'a> TexVm<'a> {
                             if i < tokens.len()
                                 && matches!(tokens[i].kind, TokenKind::Char { ch: '[', .. })
                             {
+                                self.approximate(tok.span, "tabular: extra row space \\\\[...] dropped");
                                 while i < tokens.len() {
                                     let t2 = tokens[i];
                                     i += 1;
@@ -621,6 +640,14 @@ impl<'a> TexVm<'a> {
                                     }
                                 }
                             };
+                            let what = match name.as_str() {
+                                "addlinespace" => "\\addlinespace: space dropped",
+                                "cline" | "cmidrule" | "cdashline" | "Xcline" | "clineB" => {
+                                    "\\cline/\\cmidrule: partial rule drawn across the table"
+                                }
+                                _ => "\\specialrule/\\Xhline: rule thickness approximated",
+                            };
+                            self.approximate(tok.span, what);
                             if name != "addlinespace" {
                                 skip_brace(self, tokens, &mut i);
                                 if name == "clineB" || name == "Xcline" {
@@ -686,6 +713,7 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn eval_table_cell(&mut self, raw_tokens: Vec<Token>) -> TableCell {
+        let cell_span = raw_tokens.first().map(|t| t.span).unwrap_or_default();
         // In restricted horizontal mode (table cells), `$$$` is an empty `$ $` plus `$`.
         let mut norm_tokens = Vec::with_capacity(raw_tokens.len());
         let mut ti = 0usize;
@@ -769,6 +797,7 @@ impl<'a> TexVm<'a> {
         let mut cur_text = String::new();
         let mut cur_bold = false;
         let mut seen_content = false;
+        let mut italic_reported = false;
         let mut safety = 0usize;
 
         while !self.input_stack.is_empty() && safety < 4_096 {
@@ -777,8 +806,14 @@ impl<'a> TexVm<'a> {
                 break;
             };
             match cmd {
-                StomachCommand::Char { ch, font, .. } => {
+                StomachCommand::Char { ch, font, span, .. } => {
                     let is_bold = matches!(font.style, FontStyle::Bold | FontStyle::BoldItalic);
+                    if !italic_reported
+                        && !matches!(font.style, FontStyle::Roman | FontStyle::Bold)
+                    {
+                        italic_reported = true;
+                        self.approximate(span, "table cell: font shape set upright");
+                    }
                     if !cur_text.is_empty() && cur_bold != is_bold {
                         segments.push(TableCellSegment::Text {
                             text: core::mem::take(&mut cur_text),
@@ -830,6 +865,42 @@ impl<'a> TexVm<'a> {
                 StomachCommand::CodeInline { text, .. } => {
                     cur_text.push_str(&text);
                     seen_content = true;
+                }
+                // A cell holds only text runs (roman or bold) and formulas; anything else that
+                // LaTeX would show is lost (\hfil/\hfill alignment glue is handled by ColAlign).
+                StomachCommand::HSkip { glue, span } => {
+                    if glue.width != Scaled::ZERO {
+                        self.approximate(span, "table cell: horizontal space dropped");
+                    }
+                }
+                StomachCommand::HKern { .. } => {
+                    self.approximate(cell_span, "table cell: horizontal space dropped");
+                }
+                StomachCommand::IncludeImage { span, .. } => {
+                    self.approximate(span, "table cell: image dropped");
+                }
+                StomachCommand::TikzDiagram { span, .. } => {
+                    self.approximate(span, "table cell: TikZ picture dropped");
+                }
+                StomachCommand::ColoredBox { span, .. } => {
+                    self.approximate(span, "table cell: coloured box dropped");
+                }
+                StomachCommand::AlignmentTable { span, .. } => {
+                    self.approximate(span, "table cell: nested tabular dropped");
+                }
+                StomachCommand::Footnote { span, .. } => {
+                    self.approximate(span, "table cell: footnote dropped");
+                }
+                StomachCommand::ListItem { span, .. } => {
+                    self.approximate(span, "table cell: list dropped");
+                }
+                StomachCommand::HRule { span, .. } | StomachCommand::InlineRule { span, .. } => {
+                    self.approximate(span, "table cell: rule dropped");
+                }
+                StomachCommand::ForceLineBreak { span, .. } | StomachCommand::EndParagraph { span, .. }
+                    if seen_content =>
+                {
+                    self.approximate(span, "table cell: line break dropped");
                 }
                 _ => {}
             }

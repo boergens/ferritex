@@ -311,7 +311,10 @@ impl<'a> TexVm<'a> {
             }
             PrimId::VfilNeg | PrimId::HfilNeg | PrimId::Unskip | PrimId::Unkern => None,
             PrimId::Hspace => {
-                let _ = self.consume_optional_star();
+                let star = self.consume_optional_star();
+                if star {
+                    self.approximate(span, "\\hspace*: non-discardable star ignored");
+                }
                 let arg = self.read_braced_or_word_text();
                 let glue = self.parse_glue_from_str(&arg);
                 self.in_hmode_hint = true;
@@ -461,6 +464,7 @@ impl<'a> TexVm<'a> {
                 // Consume box or rule spec + glue (`\leaders\hrule\hfill`)
                 let _ = self.next_expanded_token();
                 let g = self.read_stream_glue();
+                self.approximate(span, "\\leaders: leader rule/box dropped");
                 Some(StomachCommand::HSkip { glue: g, span })
             }
             PrimId::SetBox => {
@@ -493,7 +497,10 @@ impl<'a> TexVm<'a> {
                 }
                 self.box_end(data, BoxContext::Append, unwrap, span)
             }
-            PrimId::LastBox => None,
+            PrimId::LastBox => {
+                self.approximate(span, "\\lastbox: not removed (returns void)");
+                None
+            }
             PrimId::Wd | PrimId::Ht | PrimId::Dp => {
                 // §1247: the dimension is changed in the box itself (no assignment, so no
                 // save stack entry); a void register stays void.
@@ -550,15 +557,19 @@ impl<'a> TexVm<'a> {
                 })
             }
             PrimId::Discretionary => {
-                let _pre = self.read_general_box_group();
-                let _post = self.read_general_box_group();
+                let pre = self.read_general_box_group();
+                let post = self.read_general_box_group();
                 let nobrk = self.read_general_box_group();
+                if !pre.is_empty() || !post.is_empty() {
+                    self.approximate(span, "\\discretionary: only the no-break text is set");
+                }
                 self.push_tokens(nobrk);
                 None
             }
             PrimId::Halign => {
                 if self.try_consume_keyword("to") || self.try_consume_keyword("spread") {
                     let _ = self.read_stream_dimen();
+                    self.approximate(span, "\\halign to/spread: target width ignored");
                 }
                 self.in_hmode_hint = false;
                 let (col_aligns, rows) = self.parse_halign_body();
@@ -585,10 +596,15 @@ impl<'a> TexVm<'a> {
                         span,
                     });
                 }
+                if !txt.is_empty() {
+                    self.approximate(span, "\\insert: non-footnote insertion dropped");
+                }
                 None
             }
             PrimId::Footnote => {
-                let _ = self.try_read_bracket_tokens();
+                if self.try_read_bracket_tokens().is_some() {
+                    self.approximate(span, "\\footnote: optional number ignored");
+                }
                 let txt = self.read_braced_or_word_text();
                 let n = self.eqtb.count(CountReg::FOOTNOTE_NO) + 1;
                 self.eqtb.set_count(CountReg::FOOTNOTE_NO, n, true);
@@ -619,6 +635,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Special => {
+                // pdfTeX ignores non-PDF \special's too ("Non-PDF special ignored!").
                 let _ = self.read_expanded_general_string();
                 None
             }
@@ -1059,21 +1076,28 @@ impl<'a> TexVm<'a> {
             }
             PrimId::RotateBox => {
                 let _ = self.try_read_bracket_tokens();
-                let _deg = self.read_braced_or_word_text();
+                let deg = self.read_braced_or_word_text();
                 let body = self.read_macro_arg();
+                if deg.trim().parse::<f64>().map_or(true, |d| d % 360.0 != 0.0) {
+                    self.approximate(span, "\\rotatebox: rotation dropped");
+                }
                 self.push_tokens(body);
                 None
             }
             PrimId::ScaleBox => {
-                let _sx = self.read_braced_or_word_text();
-                let _ = self.try_read_bracket_tokens();
+                let sx = self.read_braced_or_word_text();
+                let sy = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
+                if sx.trim().parse::<f64>().map_or(true, |s| s != 1.0) || sy.is_some() {
+                    self.approximate(span, "\\scalebox: scaling dropped");
+                }
                 self.push_tokens(body);
                 None
             }
             PrimId::ResizeBox => self.prim_resize_box(cs_id, span),
             PrimId::UseTikzLibrary => {
                 // `\usetikzlibrary{positioning,calc}` / `\pgfplotsset{...}`: read raw macro arg so `#1` inside `.code` / `.style` is not expanded.
+                // No visible output of its own; TikZ pictures are approximated where drawn.
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
                 None
@@ -1353,6 +1377,9 @@ impl<'a> TexVm<'a> {
             }
             PrimId::Vadjust => {
                 let grp = self.read_general_box_group();
+                if !grp.is_empty() {
+                    self.approximate(span, "\\vadjust: material set inline");
+                }
                 self.push_tokens(grp);
                 None
             }
@@ -1360,6 +1387,7 @@ impl<'a> TexVm<'a> {
                 let _idx = self.read_integer();
                 let _ = self.try_consume_keyword("to");
                 let _ = self.read_stream_dimen();
+                self.approximate(span, "\\vsplit: not implemented (box stays empty)");
                 None
             }
             PrimId::ParShape => {
@@ -1373,6 +1401,9 @@ impl<'a> TexVm<'a> {
                 }
                 for _ in 0..(n * 2) {
                     let _ = self.read_stream_dimen();
+                }
+                if n > 0 {
+                    self.approximate(span, "\\parshape: ignored");
                 }
                 self.flush_after_assignment();
                 None
@@ -1437,6 +1468,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::NewTheorem => self.prim_new_theorem(),
             PrimId::BibStyle => {
+                // The style only matters to BibTeX; the .bbl is already formatted.
                 let _ = self.read_braced_or_word_text();
                 None
             }
@@ -1655,6 +1687,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::EndTextLsInternal => None,
             PrimId::MicrotypeConfigNoop => {
+                // Fine-tuning of protrusion/expansion sets; the defaults are kept.
                 let cname = self.interner.resolve(cs_id).to_string();
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
@@ -1675,10 +1708,17 @@ impl<'a> TexVm<'a> {
                 Some(StomachCommand::CodeInline { text, span })
             }
             PrimId::LstSet => {
+                let name = self.bound_prim_name(cs_id);
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
                 if self.peek_is_begin_group() {
                     let _ = self.read_macro_arg();
+                }
+                // \lstdefinelanguage/\lstdefinestyle only define; \lstset and \sisetup change
+                // how later listings and quantities look.
+                if matches!(name, "lstset" | "sisetup") {
+                    let what = format!("\\{name}: settings ignored");
+                    self.approximate(span, what);
                 }
                 None
             }
@@ -1690,6 +1730,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::IncludeOnly => {
+                // Every \include'd file is typeset (as when all are listed).
                 let _ = self.read_macro_arg();
                 None
             }
@@ -1784,6 +1825,7 @@ impl<'a> TexVm<'a> {
             }
             PrimId::TextSc => {
                 let txt = self.read_braced_or_word_text();
+                self.approximate(span, "\\textsc: uppercase instead of small capitals");
                 self.push_tokens(Self::str_to_other_tokens(&txt.to_ascii_uppercase(), span));
                 None
             }
@@ -1841,8 +1883,11 @@ impl<'a> TexVm<'a> {
                 let _ = self.consume_optional_star();
                 if name == "newcounter" {
                     let cname = self.read_braced_or_word_text();
-                    let _within = self.try_read_bracket_tokens();
+                    let within = self.try_read_bracket_tokens();
                     let _ = self.ensure_latex_counter(cname.trim());
+                    if within.is_some() {
+                        self.approximate(span, "\\newcounter: reset-within ignored");
+                    }
                 } else {
                     let _ = self.try_read_bracket_tokens();
                     let _c1 = self.read_braced_or_word_text();
@@ -1851,6 +1896,8 @@ impl<'a> TexVm<'a> {
                     } else if self.peek_is_begin_group() {
                         let _c2 = self.read_braced_or_word_text();
                     }
+                    let what = format!("\\{name}: ignored");
+                    self.approximate(span, what);
                 }
                 None
             }
@@ -1893,17 +1940,65 @@ impl<'a> TexVm<'a> {
                     self.in_hmode_hint = true;
                     self.push_tokens(Self::str_to_other_tokens("URL ", span));
                 }
+                // The rest have no visible effect here (defaults, IEEEtran/ulem switches) or are
+                // approximations:
+                let approx = match name {
+                    "tableofcontents" | "listoffigures" | "listoftables" => "list not generated",
+                    "strut" | "mathstrut" => "strut dropped",
+                    "null" => "empty box dropped",
+                    "doublespacing" | "onehalfspacing" => "line spacing not changed",
+                    "sloppy" => "line-breaking tolerance not changed",
+                    "linenumbers" => "line numbers not printed",
+                    "balance" | "flushend" => "last-page columns not balanced",
+                    "frontmatter" | "mainmatter" | "backmatter" => "page numbering/clearing ignored",
+                    "restoregeometry" => "ignored",
+                    "ContinuedFloat" => "float counter still stepped",
+                    "LinesNumbered" | "SetAlgoLined" => "algorithm2e style ignored",
+                    "leavevmode" if !self.in_hmode_hint => "paragraph not started",
+                    _ => "",
+                };
+                if !approx.is_empty() {
+                    let what = format!("\\{name}: {approx}");
+                    self.approximate(span, what);
+                }
                 None
             }
             PrimId::LatexNoopOptOneArg => {
                 let name = self.bound_prim_name(cs_id);
                 let _ = self.consume_optional_star();
                 let _ = self.try_read_bracket_tokens();
+                let mut arg = String::new();
                 if !matches!(
                     name,
                     "allowdisplaybreaks" | "displaybreak" | "linebreak" | "nolinebreak" | "nopagebreak"
                 ) {
-                    let _ = self.read_macro_arg();
+                    let toks = self.read_macro_arg();
+                    arg = self.tokens_to_plain_text(&toks).trim().to_string();
+                }
+                // Legitimately invisible: \nocite (the .bbl lists the entries),
+                // \DeclareGraphicsExtensions, TikZ/pgfplots style sets (pictures are approximated
+                // where drawn), \selectlanguage{english}.
+                let approx = match name {
+                    "pagestyle" | "thispagestyle" if arg != "plain" => "page style ignored",
+                    "pagenumbering" if arg != "arabic" => "numbering style ignored",
+                    "fancyhf" | "fancyhead" | "fancyfoot" | "lhead" | "chead" | "rhead"
+                    | "lfoot" | "cfoot" | "rfoot" | "markright" => "running header/footer dropped",
+                    "captionsetup" | "subcaptionsetup" => "caption format ignored",
+                    "setlist" => "list layout ignored",
+                    "setstretch" if arg != "1" => "line spacing not changed",
+                    "todo" => "note dropped",
+                    "linebreak" => "line break not forced",
+                    "allowdisplaybreaks" | "displaybreak" => "display page breaks not allowed",
+                    "enlargethispage" => "page not enlarged",
+                    "floatstyle" | "restylefloat" | "RestyleAlgo" => "float style ignored",
+                    "urlstyle" => "URL font not changed",
+                    "mathtoolsset" => "settings ignored",
+                    "selectlanguage" if !arg.contains("english") => "language not switched",
+                    _ => "",
+                };
+                if !approx.is_empty() {
+                    let what = format!("\\{name}: {approx}");
+                    self.approximate(span, what);
                 }
                 None
             }
@@ -1913,7 +2008,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.try_read_bracket_tokens();
-                let _ = self.read_macro_arg();
+                let second = self.read_macro_arg();
                 if matches!(
                     name,
                     "DeclareGraphicsRule" | "addcontentsline" | "newfloat" | "crefname" | "Crefname"
@@ -1922,6 +2017,20 @@ impl<'a> TexVm<'a> {
                     if name == "newfloat" {
                         let _ = self.try_read_bracket_tokens();
                     }
+                }
+                // Invisible: \PassOptionsTo*, \DeclareGraphicsRule, \addcontentsline (no ToC).
+                let approx = match name {
+                    "foreignlanguage" if !second.is_empty() => "text dropped",
+                    "crefname" | "Crefname" => "reference name ignored",
+                    "markboth" => "running header dropped",
+                    "newcolumntype" => "column type not defined",
+                    "newfloat" => "float type not defined",
+                    n if n.starts_with("SetKw") => "algorithm2e keyword not defined",
+                    _ => "",
+                };
+                if !approx.is_empty() {
+                    let what = format!("\\{name}: {approx}");
+                    self.approximate(span, what);
                 }
                 None
             }
@@ -1938,6 +2047,7 @@ impl<'a> TexVm<'a> {
                     let _n = self.read_macro_arg();
                     let _align = self.read_macro_arg();
                     let body = self.read_macro_arg();
+                    self.approximate(span, "\\multicolumn: outside an alignment, set as text");
                     self.push_tokens(body);
                 } else {
                     // `\multirow[vpos]{nrows}[bigstruts]{width}[vmove]{text}`
@@ -1947,6 +2057,7 @@ impl<'a> TexVm<'a> {
                     let _width = self.read_macro_arg();
                     let _ = self.try_read_bracket_tokens();
                     let body = self.read_macro_arg();
+                    self.approximate(span, "\\multirow: row span ignored");
                     self.push_tokens(body);
                 }
                 None
@@ -2111,6 +2222,7 @@ impl<'a> TexVm<'a> {
                     }
                     "algrenewcomment" => {
                         let _ = self.read_macro_arg();
+                        self.approximate(span, "\\algrenewcomment: comment format ignored");
                     }
                     "BState" | "Statex" => {
                         self.push_tex_snippet("\\par\\noindent ", span);
@@ -2118,6 +2230,7 @@ impl<'a> TexVm<'a> {
                     "floatname" => {
                         let _ = self.read_braced_or_word_text();
                         let _ = self.read_braced_or_word_text();
+                        self.approximate(span, "\\floatname: float name ignored");
                     }
                     _ => {}
                 }
@@ -2145,6 +2258,8 @@ impl<'a> TexVm<'a> {
                     _ => {
                         let _ = self.try_read_bracket_tokens();
                         let _ = self.read_macro_arg();
+                        let what = format!("\\{name}: table colour/rule dropped");
+                        self.approximate(span, what);
                     }
                 }
                 None

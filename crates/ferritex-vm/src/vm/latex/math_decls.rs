@@ -185,6 +185,7 @@ impl<'a> TexVm<'a> {
             "shortstack" => {
                 let _ = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
+                self.approximate(span, "\\shortstack: set inline instead of stacked box");
                 self.push_tokens(body);
             }
             "ding" => {
@@ -280,11 +281,13 @@ impl<'a> TexVm<'a> {
                 for _ in 0..9 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\newtheoremstyle: custom theorem style ignored");
             }
             "declaretheoremstyle" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\declaretheoremstyle: custom theorem style ignored");
             }
             "declaretheorem" => {
                 let opts1 = self
@@ -348,6 +351,7 @@ impl<'a> TexVm<'a> {
             }
             "newmdtheoremenv" | "newframedtheorem" => {
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, format!("\\{name}: frame/shading options ignored"));
                 let nt_id = self.interner.intern("newtheorem");
                 return self.dispatch_primitive(PrimId::NewTheorem, nt_id, span);
             }
@@ -380,7 +384,10 @@ impl<'a> TexVm<'a> {
             "spnewtheorem" => {
                 let star = self.consume_optional_star();
                 let env_name = self.read_braced_or_word_text().trim().to_string();
-                let _shared = self.try_read_bracket_tokens();
+                let shared = self.try_read_bracket_tokens();
+                if shared.is_some() {
+                    self.approximate(span, "\\spnewtheorem: shared counter ignored");
+                }
                 let title = self.read_braced_or_word_text().trim().to_string();
                 let within_opt = self
                     .try_read_bracket_tokens()
@@ -426,6 +433,7 @@ impl<'a> TexVm<'a> {
             }
             _ => {
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: theorem setting ignored"));
             }
         }
         None

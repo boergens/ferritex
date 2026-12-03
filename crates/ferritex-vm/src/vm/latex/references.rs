@@ -57,6 +57,11 @@ impl<'a> TexVm<'a> {
         let opt2 = self
             .try_read_bracket_tokens()
             .map(|t| self.tokens_to_plain_text(&t));
+        if opt1.as_ref().is_some_and(|s| !s.trim().is_empty())
+            && opt2.as_ref().is_some_and(|s| !s.trim().is_empty())
+        {
+            self.approximate(span, "\\citet/\\citep: pre-note [...] dropped");
+        }
         let post_note = opt2.or(opt1);
         let keys = self.read_braced_or_word_text();
         let mut parts = Vec::new();
@@ -107,7 +112,9 @@ impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::SiQty`.
     pub(in crate::vm) fn prim_si_qty(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
         let cname = self.interner.resolve(cs_id).to_string();
-        let _ = self.try_read_bracket_tokens();
+        if self.try_read_bracket_tokens().is_some_and(|t| !t.is_empty()) {
+            self.approximate(span, "siunitx: local [...] options ignored");
+        }
         if cname.ends_with("range") {
             let a1 = self.read_macro_arg();
             let a2 = self.read_macro_arg();
@@ -149,6 +156,7 @@ impl<'a> TexVm<'a> {
                 for _ in 0..6 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\bibpunct: citation punctuation settings ignored");
             }
             "urldef" => {
                 let cmd_toks = self.read_macro_arg();
@@ -170,6 +178,7 @@ impl<'a> TexVm<'a> {
             "fancypagestyle" | "newrefformat" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: ignored"));
             }
             "titleformat" => {
                 let _ = self.consume_optional_star();
@@ -190,6 +199,7 @@ impl<'a> TexVm<'a> {
                     }
                     let _after = self.try_read_bracket_tokens();
                 }
+                self.approximate(span, "\\titleformat: heading format ignored");
             }
             "titlespacing" => {
                 let _ = self.consume_optional_star();
@@ -199,12 +209,19 @@ impl<'a> TexVm<'a> {
                     }
                 }
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\titlespacing: heading spacing ignored");
             }
             "printbibliography" => {
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\printbibliography: biblatex bibliography not generated");
             }
             "makeindex" | "printindex" | "linenumbers" | "nolinenumbers" => {
                 let _ = self.try_read_bracket_tokens();
+                match name.as_str() {
+                    "printindex" => self.approximate(span, "\\printindex: index not generated"),
+                    "linenumbers" => self.approximate(span, "\\linenumbers: line numbers not printed"),
+                    _ => {}
+                }
             }
             "modulolinenumbers" => {
                 let _ = self.try_read_bracket_tokens();
@@ -215,10 +232,14 @@ impl<'a> TexVm<'a> {
                 if self.try_read_bracket_tokens().is_none() {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\tikzstyle: preamble style ignored");
             }
             _ => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                if name == "setcitestyle" {
+                    self.approximate(span, "\\setcitestyle: citation style ignored");
+                }
             }
         }
         None
@@ -240,6 +261,9 @@ impl<'a> TexVm<'a> {
             | "mcitedefaultseppunct"
             | "mcitedefaultendpunct" => {
                 let _ = self.read_macro_arg();
+                if matches!(name.as_str(), "biboptions" | "citestyle") {
+                    self.approximate(span, format!("\\{name}: citation style ignored"));
+                }
             }
             "mciteSetBstMidEndSepPunct" => {
                 let _ = self.read_macro_arg();
@@ -529,11 +553,13 @@ impl<'a> TexVm<'a> {
             | "labelformat" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: reference format ignored"));
             }
             "crefmultiformat" | "Crefmultiformat" => {
                 for _ in 0..5 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, format!("\\{name}: reference format ignored"));
             }
             "pdfstringdefDisableCommands" => {
                 let _ = self.read_macro_arg();
@@ -680,6 +706,8 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
                 if name == "mcitemaxwidthsubitemform" {
                     let _ = self.read_macro_arg();
+                } else if name == "teaser" {
+                    self.approximate(span, "\\teaser: spanning teaser figure dropped");
                 }
             }
             "copyrightinfo" | "slugger" => {

@@ -85,11 +85,14 @@ impl<'a> TexVm<'a> {
             | "longtabu" => {
                 if matches!(env.as_str(), "tabular*" | "tabularx" | "tabulary") {
                     let _ = self.read_braced_or_word_text();
+                    self.approximate(span, format!("{env}: target width ignored"));
                 } else if matches!(env.as_str(), "tabu" | "longtabu") {
                     if self.try_consume_keyword("to") || self.try_consume_keyword("spread") {
                         let _ = self.read_stream_dimen();
+                        self.approximate(span, format!("{env}: target width ignored"));
                     }
                 }
+                // [t]/[b] only moves the table relative to the surrounding baseline.
                 let _ = self.try_read_bracket_tokens();
                 let col_spec = self.read_braced_or_word_text();
                 let (col_aligns, rows) = self.parse_latex_tabular(&col_spec, &env);
@@ -122,6 +125,12 @@ impl<'a> TexVm<'a> {
             | "tikzonimage" | "fmffile" | "tocentry" | "anonsuppress"
             | "sequencediagram" => {
                 let _ = self.read_raw_verbatim_env(&env);
+                if !matches!(
+                    env.as_str(),
+                    "comment" | "filecontents" | "filecontents*" | "CCSXML" | "anonsuppress"
+                ) {
+                    self.approximate(span, format!("{env} environment: picture dropped"));
+                }
                 return None;
             }
             "equation" | "equation*" | "displaymath" | "align" | "align*" | "gather"
@@ -271,8 +280,11 @@ impl<'a> TexVm<'a> {
                 return None;
             }
             "list" => {
-                let _default_lbl = self.read_macro_arg();
+                let default_lbl = self.read_macro_arg();
                 let decls = self.read_macro_arg();
+                if !default_lbl.is_empty() {
+                    self.approximate(span, "list environment: default label ignored");
+                }
                 self.open_group();
                 let depth = self.eqtb.count(CountReg::ITEM_DEPTH) + 1;
                 self.eqtb.set_count(CountReg::ITEM_DEPTH, depth, false);
@@ -289,6 +301,7 @@ impl<'a> TexVm<'a> {
                 let w_toks = self.read_macro_arg();
                 let w_str = self.tokens_to_serialized_tex(&w_toks);
                 let sub_w = self.parse_dimen_from_str(&w_str);
+                self.approximate(span, format!("{env}: text not wrapped (set as a here-float)"));
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
@@ -302,13 +315,19 @@ impl<'a> TexVm<'a> {
                 });
             }
             "multicols" | "multicols*" => {
-                let cols = self
+                let requested = self
                     .read_braced_or_word_text()
                     .trim()
                     .parse::<u8>()
-                    .unwrap_or(2)
-                    .clamp(1, 2);
-                let _pre = self.try_read_bracket_tokens();
+                    .unwrap_or(2);
+                let cols = requested.clamp(1, 2);
+                if cols != requested {
+                    self.approximate(span, "multicols: more than two columns set as two");
+                }
+                let pre = self.try_read_bracket_tokens();
+                if pre.is_some() {
+                    self.approximate(span, "multicols: spanning preamble text dropped");
+                }
                 self.open_group();
                 self.env_stack.push(env);
                 return Some(StomachCommand::SetColumns {
@@ -318,6 +337,7 @@ impl<'a> TexVm<'a> {
             }
             "adjustbox" => {
                 let _cfg = self.read_macro_arg();
+                self.approximate(span, "adjustbox: options ignored");
                 self.open_group();
                 self.env_stack.push(env);
                 return None;
@@ -469,6 +489,37 @@ impl<'a> TexVm<'a> {
                     let _ = self.try_read_bracket_tokens();
                     let _ = self.try_read_paren_text();
                 }
+                // These environments are passed through: the body is typeset as ordinary text.
+                // The rest (titlepage, keywords, savenotes, NoHyper, threeparttable, ...) look
+                // the same in LaTeX or are handled by their hooks.
+                let approx = match env.as_str() {
+                    "quote" | "quotation" | "verse" | "displayquote" | "blockquote" => {
+                        "margins not indented"
+                    }
+                    "addmargin" | "adjustwidth" | "adjustwidth*" | "indented" | "hangparas" => {
+                        "margins not changed"
+                    }
+                    "framed" | "shaded" | "tcolorbox" | "mdframed" | "codebox" => {
+                        "frame/shading dropped"
+                    }
+                    "landscape" | "sideways" | "turn" | "rotate" | "turnpage" | "longrotatetable" => {
+                        "rotation dropped"
+                    }
+                    "spacing" | "onehalfspace" | "doublespace" => "line spacing not changed",
+                    "widetext" => "not set across both columns",
+                    "ruledtabular" => "rules dropped",
+                    "tabbing" => "tab stops ignored",
+                    "alltt" => "typewriter font not applied",
+                    "textblock" | "textblock*" => "absolute position ignored",
+                    "subequations" => "sub-numbering (1a, 1b) not applied",
+                    "sloppypar" => "line-breaking tolerance not changed",
+                    "fleqn" => "equations not set flush left",
+                    "mathpar" | "bytefield" | "program" | "floatrow" => "layout not emulated",
+                    _ => "",
+                };
+                if !approx.is_empty() {
+                    self.approximate(span, format!("{env} environment: {approx}"));
+                }
                 self.open_group();
                 self.env_stack.push(env.clone());
                 if matches!(
@@ -513,6 +564,8 @@ impl<'a> TexVm<'a> {
             "picture" => {
                 let _ = self.try_read_paren_text();
                 let _ = self.try_read_paren_text();
+                // \put contents are set as text; lines, circles, ovals and vectors are dropped.
+                self.approximate(span, "picture environment: drawing approximated");
                 self.open_group();
                 self.env_stack.push(env);
                 return None;
@@ -581,11 +634,14 @@ impl<'a> TexVm<'a> {
             }
             "subfigure" | "subtable" | "minipage" | "boxedminipage" | "varwidth" => {
                 let _pos = self.try_read_bracket_tokens();
-                let _ht = self.try_read_bracket_tokens();
+                let ht = self.try_read_bracket_tokens();
                 let _inner = self.try_read_bracket_tokens();
                 let w_toks = self.read_macro_arg();
                 let w_str = self.tokens_to_serialized_tex(&w_toks);
                 let sub_w = self.parse_dimen_from_str(&w_str);
+                if ht.is_some_and(|t| !t.is_empty()) {
+                    self.approximate(span, format!("{env}: fixed height ignored"));
+                }
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
@@ -1072,8 +1128,10 @@ impl<'a> TexVm<'a> {
             "setitemize" | "setenumerate" | "setdescription" => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
+                self.approximate(span, format!("\\{name}: list layout ignored"));
             }
             "SetEnumitemKey" | "SetLabelAlign" => {
+                // Definitions only; their use shows up as an ignored list layout.
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
             }
@@ -1081,6 +1139,9 @@ impl<'a> TexVm<'a> {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+                if name == "renewlist" {
+                    self.approximate(span, "\\renewlist: ignored");
+                }
             }
             "newlist" => {
                 let lname = self.read_braced_or_word_text();
@@ -1108,15 +1169,20 @@ impl<'a> TexVm<'a> {
                 for _ in 0..6 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, "\\setdefaultleftmargin: ignored");
             }
             "setdefaultitem" | "setdefaultenum" => {
                 for _ in 0..4 {
                     let _ = self.read_macro_arg();
                 }
+                self.approximate(span, format!("\\{name}: labels ignored"));
             }
             "list" => {
-                let _lbl = self.read_macro_arg();
+                let lbl = self.read_macro_arg();
                 let decls = self.read_macro_arg();
+                if !lbl.is_empty() {
+                    self.approximate(span, "list environment: default label ignored");
+                }
                 let depth = self.eqtb.count(CountReg::ITEM_DEPTH) + 1;
                 self.eqtb.set_count(CountReg::ITEM_DEPTH, depth, false);
                 self.push_tokens(decls);
@@ -1141,6 +1207,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
                 let _ = self.try_read_bracket_tokens();
+                self.approximate(span, "\\marginnote: note dropped");
             }
             _ => {}
         }
