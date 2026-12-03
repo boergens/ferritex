@@ -446,7 +446,7 @@ impl<'a> TexVm<'a> {
                         prefix_tokens: Vec::new(),
                         param_delimiters: vec![Vec::new(); pcount as usize],
                         optional_default: None,
-                        long: true,
+                        long: !matches!(mname, "@empty" | "empty"),
                         outer: false,
                         protected: false,
                         body: mbody,
@@ -702,10 +702,10 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_count(CountReg::LATEX_DBLTOPNUMBER, 2, true);
     }
 
-    /// Idempotently applies `size10.clo` / `size11.clo` / `size12.clo` + `article.cls` lengths
-    /// and skips according to `CountReg::CLASS_PT` (and `CountReg::COLUMN_COUNT`), using exact
-    /// scaled-point values measured from `pdflatex`, and syncs `\linewidth` / `\headwidth` / `\FBwidth`.
-    #[allow(dead_code)]
+    /// Idempotently applies `size10.clo` / `size11.clo` / `size12.clo` + `article.cls` list,
+    /// float, footnote, and rule lengths/skips according to `CountReg::CLASS_PT` (and
+    /// `CountReg::COLUMN_COUNT`), using exact scaled-point values measured from `pdflatex`,
+    /// without overwriting `ClassProfile` page margins (`\oddsidemargin`, `\topmargin`, etc.).
     pub(in crate::vm) fn apply_latex_class_lengths(&mut self) {
         let sp = Scaled::from_sp;
         let pt = Scaled::from_pt_int;

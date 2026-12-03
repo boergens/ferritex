@@ -39,10 +39,6 @@ pub(in crate::engine) fn activate_class_fonts(
     }
 }
 
-/// Deprecated hook retained as a no-op for `incremental.rs` compatibility; class and package
-/// geometry are now executed exclusively through the TeX VM.
-pub(in crate::engine) fn configure_preamble_layout(_source: &[u8], _eqtb: &mut Eqtb) {}
-
 /// Perform `latex.ltx`'s `\begin{document}` synchronization: derive `\columnwidth` and `\hsize`
 /// from `\textwidth` (so preamble `\setlength{\textwidth}{...}` / `\addtolength` take effect)
 /// and sync physical page offsets (`HOFFSET`, `VOFFSET`) from `\oddsidemargin` / `\topmargin`.
@@ -58,8 +54,12 @@ pub(in crate::engine) fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
         } else {
             cur_full_tw
         };
+        let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
         eqtb.set_dimen(DimenReg::HSIZE, target_hsize, true);
         eqtb.set_dimen(DimenReg::COLUMNWIDTH, target_hsize, true);
+        if (target_hsize - prev_hsize).sp().abs() > 4 {
+            eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, target_hsize, true);
+        }
     }
 
     if (cls_flags & LAYOUT_FLAG_LATEX_DOC) != 0 {

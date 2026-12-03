@@ -26,6 +26,7 @@ impl<'a> TexVm<'a> {
                             let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
                             self.eqtb.set_dimen(DimenReg::HSIZE, next, false);
                             self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, next, false);
+                            self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, next, false);
                             if pw > next {
                                 self.eqtb.set_dimen(
                                     DimenReg::HOFFSET,
@@ -1900,6 +1901,7 @@ impl<'a> TexVm<'a> {
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
                 self.env_stack.push(String::from("__cmd_minipage"));
                 return Some(StomachCommand::BeginSubfigure { width: sub_w, span });

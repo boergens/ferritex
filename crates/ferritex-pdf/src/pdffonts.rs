@@ -741,6 +741,7 @@ impl<'a> PdfFonts<'a> {
 
     /// Pre-resolve a `FontKey`'s TFM mapping and embedded font slot in deterministic page order
     /// so Phase-2 workers can borrow `PdfFonts` immutably.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn ensure_key_loaded(&mut self, key: FontKey) {
         if key.size_sp.to_bp_f64() <= 0.0 {
             return;
@@ -754,6 +755,7 @@ impl<'a> PdfFonts<'a> {
     /// Pre-resolve `(key, ch)` in deterministic page `0..N` first-occurrence order so glyph codes
     /// (`/Differences`), fallback TFMs, and `ToUnicode` mappings match single-threaded emission
     /// bit-for-bit.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn ensure_glyph_resolved(&mut self, key: FontKey, ch: char) {
         let size = key.size_sp.to_bp_f64();
         if size <= 0.0 || ch == ' ' {

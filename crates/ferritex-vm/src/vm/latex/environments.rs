@@ -309,6 +309,7 @@ impl<'a> TexVm<'a> {
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginFloat {
@@ -807,6 +808,7 @@ impl<'a> TexVm<'a> {
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
@@ -836,6 +838,7 @@ impl<'a> TexVm<'a> {
                     let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
                     if full_tw.sp() > 0 {
                         self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
+                        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, full_tw, false);
                     }
                 }
                 self.eqtb.set_count(CountReg::ENUM_I, 0, true); // reset subfigure a,b,c counter

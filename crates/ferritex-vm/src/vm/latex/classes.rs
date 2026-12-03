@@ -1608,6 +1608,10 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_dimen(DimenReg::COLUMN_SEP, b.cs, true);
         self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
         self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, col_w, true);
+        self.eqtb
+            .set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(b.tw), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, b.tw, true);
         self.eqtb.set_dimen(DimenReg::VSIZE, b.th, true);
         self.eqtb.set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, b.osm, true);
         self.eqtb.set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, b.esm, true);
@@ -1762,6 +1766,10 @@ impl<'a> TexVm<'a> {
         self.set_if_bool("ifCLASSOPTIONpeerreview", has_opt("peerreview"));
         self.set_if_bool("ifCLASSOPTIONcaptionsoff", has_opt("captionsoff"));
 
+        self.eqtb
+            .set_count(CountReg::COLUMN_COUNT, if twocol { 2 } else { 1 }, true);
+        self.apply_latex_class_lengths();
+
         match prof.layout {
             LayoutRule::StandardClo { book_margins } => {
                 self.apply_standard_clo_geometry(twocol, twoside, book_margins);
@@ -1822,8 +1830,6 @@ impl<'a> TexVm<'a> {
 
         let norm_bls = self.eqtb.skip(SkipReg::BASELINESKIP).width;
         self.install_setspace_macros(norm_bls, span);
-
-        // TRACK-A-HOOK: self.apply_latex_class_lengths();
 
         if twocol {
             Some(StomachCommand::SetColumns {
@@ -2484,6 +2490,10 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, textwidth, true);
         self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
         self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, col_w, true);
+        self.eqtb
+            .set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(textwidth), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, textwidth, true);
         self.eqtb.set_dimen(DimenReg::VSIZE, textheight, true);
         self.eqtb
             .set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, oddsidemargin, true);

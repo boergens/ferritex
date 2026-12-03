@@ -97,9 +97,26 @@ pub(crate) fn text_box(ctx: &MathCtx<'_>, t: &MathText, style: u8) -> PBox {
         }
         let Some(code) = ot1_code(ch).filter(|&c| tfm.char_exists(c)) else {
             flush_run(&mut run_codes, &mut run_chars, &mut list);
-            // A character the font lacks: drawn by the PDF writer's fallback fonts with the
-            // font's question-mark width.
-            let mut c = char_node(fonts, key, b'?', ctx.span);
+            let base_slot = match ch {
+                'À'..='Å' => b'A',
+                'Ç' => b'C',
+                'È'..='Ë' => b'E',
+                'Ì'..='Ï' => b'I',
+                'Ñ' => b'N',
+                'Ò'..='Ö' => b'O',
+                'Ù'..='Ü' => b'U',
+                'Ý' => b'Y',
+                'à'..='å' => b'a',
+                'ç' => b'c',
+                'è'..='ë' => b'e',
+                'ì'..='ï' => b'i',
+                'ñ' => b'n',
+                'ò'..='ö' => b'o',
+                'ù'..='ü' => b'u',
+                'ý' | 'ÿ' => b'y',
+                _ => b'?',
+            };
+            let mut c = char_node(fonts, key, base_slot, ctx.span);
             c.text = ch;
             list.push(Node::Char(c));
             continue;

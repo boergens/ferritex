@@ -16,12 +16,17 @@
 //!      equivalence with single-threaded Pass 2.
 
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::incremental::{
     mount_source_with_scanner_state, snapshot_carryover, start_job, top_level_cursor,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use ferritex_core::{CatCode, CsBinding, MacroDef};
 use ferritex_vm::vm::TheoremStyleKind;
+#[cfg(not(target_arch = "wasm32"))]
 use ferritex_vm::{PrimId, Selector, Severity, XImageRecord};
+#[cfg(target_arch = "wasm32")]
+use ferritex_vm::XImageRecord;
 
 /// Minimum number of Pass-1 shipped pages required before activating parallel Pass 2.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -680,7 +685,6 @@ struct ShardOutput {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct SharedPass2Ctx<'a> {
-    source: &'a [u8],
     src_arc: Arc<[u8]>,
     vfs: &'a dyn VirtualFileSystem,
     base_eqtb: Option<&'a Eqtb>,
@@ -834,7 +838,6 @@ fn run_shard_worker(
         let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
         if is_begin_doc {
             in_document_now = true;
-            configure_preamble_layout(ctx.source, &mut vm.eqtb);
             activate_class_fonts(&mut vm.eqtb, vm.fonts, ctx.vfs);
         }
         let hyph_ref: &HyphenationDict = if share_hyph_readonly {
@@ -1246,7 +1249,6 @@ impl IncrementalEngine {
             };
 
         let ctx = SharedPass2Ctx {
-            source,
             src_arc: Arc::clone(&src_arc),
             vfs,
             base_eqtb: self.base_eqtb.as_ref(),
@@ -1579,7 +1581,6 @@ impl IncrementalEngine {
                 let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
                 if is_begin_doc {
                     in_doc_repair = true;
-                    configure_preamble_layout(source, &mut vm.eqtb);
                     activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
                 }
                 let hyph_ref: &HyphenationDict = if source_mutates_hyphenation {

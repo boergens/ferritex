@@ -595,7 +595,7 @@ fn encode_samples(pixels: &[u8], width: u32, height: u32, colors: u8, bpc: u8) -
     PdfImageData {
         bits_per_component: bpc,
         colors,
-        zlib: crate::zlib::zlib_compress(&filtered),
+        zlib: crate::zlib::zlib_compress_large(&filtered),
         png_predictor: true,
     }
 }
@@ -690,17 +690,36 @@ fn decode_alpha_png_direct(p: &ParsedPng) -> Result<(PdfImageData, PdfImageData)
     }
     raw.truncate(color_dst);
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let (color_zlib, alpha_zlib) = if raw.len() + filtered_alpha.len() >= (1 << 20) {
+        std::thread::scope(|sc| {
+            let alpha_h = sc.spawn(|| crate::zlib::zlib_compress_large(&filtered_alpha));
+            let c_z = crate::zlib::zlib_compress_large(&raw);
+            let a_z = alpha_h.join().expect("alpha smask compress");
+            (c_z, a_z)
+        })
+    } else {
+        (
+            crate::zlib::zlib_compress(&raw),
+            crate::zlib::zlib_compress(&filtered_alpha),
+        )
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (color_zlib, alpha_zlib) = (
+        crate::zlib::zlib_compress(&raw),
+        crate::zlib::zlib_compress(&filtered_alpha),
+    );
+    drop(filtered_alpha);
     let smask = PdfImageData {
         bits_per_component: bd,
         colors: 1,
-        zlib: crate::zlib::zlib_compress(&filtered_alpha),
+        zlib: alpha_zlib,
         png_predictor: true,
     };
-    drop(filtered_alpha);
     let color = PdfImageData {
         bits_per_component: bd,
         colors: colors as u8,
-        zlib: crate::zlib::zlib_compress(&raw),
+        zlib: color_zlib,
         png_predictor: true,
     };
     Ok((color, smask))

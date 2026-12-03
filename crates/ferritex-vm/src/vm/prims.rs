@@ -932,6 +932,7 @@ pub(in crate::vm) static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("subsubsection", PrimId::Subsubsection),
     ("paragraph", PrimId::ParagraphHeading),
     ("documentclass", PrimId::DocumentClass),
+    ("documentstyle", PrimId::DocumentClass),
     ("usepackage", PrimId::UsePackage),
     ("title", PrimId::Title),
     ("author", PrimId::Author),

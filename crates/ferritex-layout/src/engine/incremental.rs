@@ -244,7 +244,6 @@ impl IncrementalEngine {
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
             if is_begin_doc {
                 in_document_seen = true;
-                configure_preamble_layout(source, &mut vm.eqtb);
                 activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
                 post_begin_doc_slots_len = vm.fonts.slots().len();
             }
@@ -467,7 +466,6 @@ impl IncrementalEngine {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
             if is_begin_doc {
-                configure_preamble_layout(source, &mut vm.eqtb);
                 activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
             }
             stomach.process_command(
@@ -691,7 +689,6 @@ impl IncrementalEngine {
         while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             if matches!(cmd, StomachCommand::BeginDocument { .. }) {
-                configure_preamble_layout(new_source, &mut vm.eqtb);
                 activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
             }
             stomach.process_command(

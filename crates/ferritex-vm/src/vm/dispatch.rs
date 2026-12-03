@@ -1217,6 +1217,7 @@ impl<'a> TexVm<'a> {
                     self.open_group();
                     let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
                     self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, full_tw, false);
                     let end_id = self.interner.intern("__ferritex_endspanhdr");
                     let mut seq = hdr_toks;
                     seq.push(Token::new(TokenKind::ControlSeq(end_id), span));
@@ -1241,6 +1242,7 @@ impl<'a> TexVm<'a> {
                 if full_tw.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, full_tw, true);
                 }
                 Some(StomachCommand::SetColumns {
                     columns: 1,

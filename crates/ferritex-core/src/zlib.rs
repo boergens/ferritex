@@ -765,6 +765,86 @@ pub fn zlib_wrap_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Combine `adler32(a)` and `adler32(b)` (`len_b = b.len()`) into `adler32(a || b)` in O(1).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+fn adler32_combine(adler_a: u32, adler_b: u32, len_b: usize) -> u32 {
+    const M: u64 = 65_521;
+    let s1_a = (adler_a & 0xFFFF) as u64;
+    let s2_a = (adler_a >> 16) as u64;
+    let s1_b = (adler_b & 0xFFFF) as u64;
+    let s2_b = (adler_b >> 16) as u64;
+    let rem = (len_b as u64) % M;
+    let s1 = (s1_a + s1_b + M - 1) % M;
+    let s2 = (s2_a + s2_b + (rem * ((s1_a + M - 1) % M)) % M) % M;
+    ((s2 as u32) << 16) | (s1 as u32)
+}
+
+/// Compress `data` into a standard RFC 1950/1951 zlib stream, splitting multi-megabyte buffers
+/// (`>= 2 MiB` on non-Wasm targets) across up to 16 worker threads using byte-aligned
+/// `Z_SYNC_FLUSH` empty stored blocks (`BFINAL=0, BTYPE=00, LEN=0`) between chunks.
+pub fn zlib_compress_large(data: &[u8]) -> Vec<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const MIN_PARALLEL_BYTES: usize = 2 << 20;
+        const TARGET_CHUNK_BYTES: usize = 2 << 20;
+        if data.len() >= MIN_PARALLEL_BYTES {
+            let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let n_chunks = data.len().div_ceil(TARGET_CHUNK_BYTES).min(avail.clamp(1, 16));
+            if n_chunks >= 2 {
+                let chunk_sz = data.len().div_ceil(n_chunks);
+                let slices: Vec<&[u8]> = data.chunks(chunk_sz).collect();
+                let last_idx = slices.len() - 1;
+                let parts: Vec<(Vec<u8>, u32, usize)> = std::thread::scope(|sc| {
+                    let handles: Vec<_> = slices
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &chunk)| {
+                            sc.spawn(move || {
+                                let adler = adler32(chunk);
+                                let w = BitWriter::new(Vec::with_capacity(chunk.len() / 8 + 64));
+                                let mut enc = Encoder::new(chunk, w);
+                                let is_last = idx == last_idx;
+                                enc.run(is_last);
+                                if !is_last {
+                                    // Byte-align this chunk with a 0-length non-final stored block
+                                    // (`Z_SYNC_FLUSH`), so the next worker's deflate blocks start on
+                                    // an exact byte boundary.
+                                    write_stored(&mut enc.w, &[], false);
+                                }
+                                (enc.w.finish(), adler, chunk.len())
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("zlib_compress_large worker"))
+                        .collect()
+                });
+
+                let body_len: usize = parts.iter().map(|(b, _, _)| b.len()).sum();
+                let mut out = Vec::with_capacity(2 + body_len + 4);
+                out.push(0x78);
+                out.push(0x9c);
+                let mut combined_adler = 1u32;
+                let mut first = true;
+                for (bytes, part_adler, part_len) in parts {
+                    out.extend_from_slice(&bytes);
+                    combined_adler = if first {
+                        first = false;
+                        part_adler
+                    } else {
+                        adler32_combine(combined_adler, part_adler, part_len)
+                    };
+                }
+                out.extend_from_slice(&combined_adler.to_be_bytes());
+                return out;
+            }
+        }
+    }
+    zlib_compress(data)
+}
+
 /// Compress `data` into a zlib stream (LZ77 + per-block choice of stored, fixed or dynamic
 /// Huffman coding).
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
@@ -1651,5 +1731,18 @@ mod tests {
         for len in [0usize, 1, 15, 16, 17, 5551, 5552, 5553, 11104, 19999] {
             assert_eq!(adler32(&max_bytes[..len]), adler32_update_scalar(1, &max_bytes[..len]));
         }
+    }
+
+    #[test]
+    fn parallel_large_zlib_roundtrips_and_combines_adler32() {
+        let mut buf = Vec::with_capacity(5 << 20);
+        for i in 0..(5 << 20) {
+            buf.push(((i * 31 + (i >> 7) * 17) & 0xFF) as u8);
+        }
+        let z = zlib_compress_large(&buf);
+        let tail_adler = u32::from_be_bytes(z[z.len() - 4..].try_into().unwrap());
+        assert_eq!(tail_adler, adler32(&buf));
+        let dec = zlib_decompress_limited(&z, 6 << 20).expect("valid RFC 1950/1951 stream");
+        assert_eq!(dec, buf);
     }
 }
