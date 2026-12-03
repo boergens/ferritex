@@ -631,8 +631,11 @@ impl<'a> TexVm<'a> {
         self.in_math = true;
         let mut st = MathState::new(false);
         let mut l = MList::default();
-        let tok = Token::new(TokenKind::ControlSeq(cs), span);
-        let _ = self.math_control_sequence(cs, tok, &mut l, &MathEnd::default(), &mut st);
+        if self.enter_math_nesting() {
+            let tok = Token::new(TokenKind::ControlSeq(cs), span);
+            let _ = self.math_control_sequence(cs, tok, &mut l, &MathEnd::default(), &mut st);
+            self.guard.math_depth -= 1;
+        }
         self.in_math = prev;
         MathFormula {
             list: l.finish(),
@@ -999,7 +1002,16 @@ impl<'a> TexVm<'a> {
                     return Delimiter::NULL;
                 }
                 TokenKind::ControlSeq(id) => {
-                    let name = self.interner.resolve(id).to_string();
+                    // If `id` was `\let`-aliased to a registered primitive (e.g. `\let\euclnorm\norm`),
+        // resolve the primitive's canonical name so math dispatch handles it directly rather
+        // than falling through to `dispatch_primitive` -> `math_command_as_formula` recursion.
+        let raw_name = self.interner.resolve(id).to_string();
+        let name = match self.eqtb.cs(id) {
+            CsBinding::Primitive(p) => super::prim_name(p)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw_name.clone()),
+            _ => raw_name.clone(),
+        };
                     if name == "relax" {
                         continue;
                     }
@@ -1405,7 +1417,16 @@ impl<'a> TexVm<'a> {
             CsBinding::FontDef(_) => return None,
             _ => {}
         }
-        let name = self.interner.resolve(id).to_string();
+        // If `id` was `\let`-aliased to a registered primitive (e.g. `\let\euclnorm\norm`),
+        // resolve the primitive's canonical name so math dispatch handles it directly rather
+        // than falling through to `dispatch_primitive` -> `math_command_as_formula` recursion.
+        let raw_name = self.interner.resolve(id).to_string();
+        let name = match self.eqtb.cs(id) {
+            CsBinding::Primitive(p) => super::prim_name(p)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw_name.clone()),
+            _ => raw_name.clone(),
+        };
         let ams = self.math_packages() & MATH_PKG_AMSMATH != 0;
         let amsfonts = self.math_packages() & MATH_PKG_AMSFONTS != 0;
         let mu_glue = |g: GlueSpec| MathItem::Glue {
@@ -1662,9 +1683,11 @@ impl<'a> TexVm<'a> {
             }
             "relax" | "protect" | "m@th" | "nolinebreak" | "displaybreak" | "ignorespaces"
             | "leavevmode" | "unskip" | "noindent" | "par" | "limits@" | "DOTSB" | "DOTSI"
-            | "DOTSX" | "mathversion" | "boldmath" | "unboldmath" => {
+            | "DOTSX" | "mathversion" | "boldmath" | "unboldmath" | "xspace" | "allowdisplaybreaks" => {
                 if matches!(name.as_str(), "mathversion") {
                     let _ = self.read_braced_or_word_text();
+                } else if matches!(name.as_str(), "displaybreak" | "allowdisplaybreaks") {
+                    let _ = self.try_read_bracket_tokens();
                 }
             }
             // ---- spaces (latex.ltx `\tmspace`, plain) ----
@@ -1918,18 +1941,18 @@ impl<'a> TexVm<'a> {
             "mathrm" => self.math_alphabet(fam::RM as i32, l, st, span),
             "mathnormal" => self.math_alphabet(fam::MI as i32, l, st, span),
             "mathcal" => self.math_alphabet(fam::SY as i32, l, st, span),
-            "mathbb" => self.math_alphabet(fam::AMSB as i32, l, st, span),
+            "mathbb" | "mathbbm" | "mathds" | "bbold" => self.math_alphabet(fam::AMSB as i32, l, st, span),
             "mathbf" => self.math_alphabet(fam::BF as i32, l, st, span),
             "mathit" => self.math_alphabet(fam::IT as i32, l, st, span),
             "mathsf" => self.math_alphabet(fam::SF as i32, l, st, span),
             "mathtt" => self.math_alphabet(fam::TT as i32, l, st, span),
             "mathfrak" => self.math_alphabet(fam::FRAK as i32, l, st, span),
             "mathscr" => self.math_alphabet(fam::SCR as i32, l, st, span),
-            "rm" => st.fam = fam::RM as i32,
-            "bf" => st.fam = fam::BF as i32,
-            "it" => st.fam = fam::IT as i32,
-            "sf" => st.fam = fam::SF as i32,
-            "tt" => st.fam = fam::TT as i32,
+            "rm" | "rmfamily" | "upshape" | "normalfont" | "mdseries" => st.fam = fam::RM as i32,
+            "bf" | "bfseries" => st.fam = fam::BF as i32,
+            "it" | "itshape" | "sl" | "slshape" | "em" => st.fam = fam::IT as i32,
+            "sf" | "sffamily" => st.fam = fam::SF as i32,
+            "tt" | "ttfamily" => st.fam = fam::TT as i32,
             "cal" => st.fam = fam::SY as i32,
             "mit" => st.fam = fam::MI as i32,
             "boldsymbol" | "bm" | "pmb" => {
@@ -1946,7 +1969,7 @@ impl<'a> TexVm<'a> {
                 }
             }
             // ---- text ----
-            "text" | "textrm" | "textup" | "textnormal" | "intertext" => {
+            "text" | "textrm" | "textup" | "textnormal" | "textmd" | "intertext" | "shortintertext" => {
                 let item = self.math_text_item(ams, None, span);
                 l.push(item);
             }
@@ -2219,7 +2242,17 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
             }
-            "boxed" => {
+            "boxed" | "Aboxed" | "mathclap" | "mathllap" | "mathrlap" | "smashoperator"
+            | "cancel" | "bcancel" | "xcancel" | "slashed" => {
+                if name == "smashoperator" {
+                    let _ = self.try_read_bracket_tokens();
+                }
+                let f = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, f, span);
+            }
+            "multicolumn" => {
+                let _n = self.read_macro_arg();
+                let _al = self.read_macro_arg();
                 let f = self.scan_math_field(st);
                 l.noad(NoadKind::Ord, f, span);
             }
@@ -2339,8 +2372,16 @@ impl<'a> TexVm<'a> {
                         Some(PrimId::MathOnly) => self.report(
                             Severity::Warning,
                             span,
-                            format!("\\{name} is not supported in math yet; ignored"),
+                            format!("\\{raw_name} is not supported in math yet; ignored"),
                         ),
+                        Some(
+                            PrimId::PhysicsMathMacro
+                            | PrimId::SiNum
+                            | PrimId::SiUnit
+                            | PrimId::SiQty,
+                        ) => {
+                            // Never re-enter `math_command_as_formula` from inside math mode.
+                        }
                         Some(prim) => {
                             // An assignment or other command with no math meaning: carry it
                             // out and drop whatever it would typeset.

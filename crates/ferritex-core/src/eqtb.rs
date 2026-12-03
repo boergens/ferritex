@@ -456,6 +456,7 @@ impl CountReg {
     pub const PAGE_BG_RGBA: usize = 4199;
     // Dynamic custom LaTeX counters (`\newcounter` / `\newtheorem`) slots `4200..4224`
     pub const CUSTOM_COUNTER_BASE: usize = 4200;
+    pub const CUSTOM_COUNTER_LIMIT: usize = 4224;
     // Milestone 5: `microtype` font expansion, letterspacing, algorithms, listings, & appendix
     pub const FONT_EXPAND_STRETCH: usize = 4224;
     pub const FONT_EXPAND_SHRINK: usize = 4225;
@@ -474,6 +475,11 @@ impl CountReg {
     /// Math packages the document loaded (bits: 1 amsmath, 2 amsfonts, 4 physics), for math
     /// layout.
     pub const MATH_PACKAGES: usize = 4234;
+    /// Active enumerate label style (0 = default `1.`, 1 = `(1)`, 2 = `1)`, 3 = `(a)`, 4 = `a)`,
+    /// 5 = `(i)`, 6 = `i)`, 7 = `(A)`, 8 = `(I)`).
+    pub const ENUM_LABEL_STYLE: usize = 4235;
+    /// Next user `\dimen` slot allocated by `\newlength` (`3900..4090`).
+    pub const NEXT_CUSTOM_DIMEN: usize = 4236;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
     /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
     pub const PDF_INT_PARAMS_BASE: usize = 4240;
@@ -529,6 +535,19 @@ impl DimenReg {
     pub const PDF_EACH_LINE_DEPTH: usize = 4137;
     pub const PDF_FIRST_LINE_HEIGHT: usize = 4138;
     pub const PDF_LAST_LINE_DEPTH: usize = 4139;
+    /// Standard LaTeX scratch/layout dimension registers (`\oddsidemargin`, `\topmargin`,
+    /// `\tabcolsep`, `\fboxsep`, `\fboxrule`, etc.) below `TOTAL_SLOTS`.
+    pub const LATEX_ODDSIDEMARGIN: usize = 4140;
+    pub const LATEX_EVENSIDEMARGIN: usize = 4141;
+    pub const LATEX_TOPMARGIN: usize = 4142;
+    pub const LATEX_HEADHEIGHT: usize = 4143;
+    pub const LATEX_HEADSEP: usize = 4144;
+    pub const LATEX_FOOTSKIP: usize = 4145;
+    pub const LATEX_TABCOLSEP: usize = 4146;
+    pub const LATEX_ARRAYCOLSEP: usize = 4147;
+    pub const LATEX_FBOXSEP: usize = 4148;
+    pub const LATEX_FBOXRULE: usize = 4149;
+    pub const LATEX_MISC_DIMEN: usize = 4150;
     pub const TOTAL_SLOTS: usize = 4160;
 }
 
@@ -552,6 +571,14 @@ impl SkipReg {
     pub const XSPACE_SKIP: usize = 4109;
     pub const PARFILL_SKIP: usize = 4110;
     pub const LAST_SKIP: usize = 4111;
+    pub const LATEX_FLOATSEP: usize = 4112;
+    pub const LATEX_TEXTFLOATSEP: usize = 4113;
+    pub const LATEX_INTEXTSEP: usize = 4114;
+    pub const LATEX_ABOVECAPTIONSKIP: usize = 4115;
+    pub const LATEX_BELOWCAPTIONSKIP: usize = 4116;
+    pub const LATEX_ITEMSEP: usize = 4117;
+    pub const LATEX_TOPSEP: usize = 4118;
+    pub const LATEX_MISC_SKIP: usize = 4119;
     pub const TOTAL_SLOTS: usize = 4128;
 }
 
@@ -903,6 +930,7 @@ impl Eqtb {
         counts.set(CountReg::INTERACTION_MODE, 2);
         counts.set(CountReg::LAST_NODE_TYPE, -1);
         counts.set(CountReg::COLUMN_COUNT, 1);
+        counts.set(CountReg::NEXT_CUSTOM_DIMEN, 3900);
         counts.set(CountReg::CLASS_PT, 10);
 
         let mut dimens = CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
@@ -926,6 +954,10 @@ impl Eqtb {
         dimens.set(DimenReg::PDF_HORIGIN, Scaled::from_pt_f64(72.27));
         dimens.set(DimenReg::PDF_VORIGIN, Scaled::from_pt_f64(72.27));
         dimens.set(DimenReg::PDF_PX_DIMEN, Scaled::from_pt_f64(1.00375));
+        dimens.set(DimenReg::LATEX_TABCOLSEP, Scaled::from_pt_f64(6.0));
+        dimens.set(DimenReg::LATEX_ARRAYCOLSEP, Scaled::from_pt_f64(5.0));
+        dimens.set(DimenReg::LATEX_FBOXSEP, Scaled::from_pt_f64(3.0));
+        dimens.set(DimenReg::LATEX_FBOXRULE, Scaled::from_pt_f64(0.4));
 
         let mut skips = CowPageTable::new(GlueSpec::ZERO, SkipReg::TOTAL_SLOTS);
         skips.set(

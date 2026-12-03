@@ -2527,7 +2527,7 @@ impl StomachBuilder {
         let max_cols = rows
             .iter()
             .map(|r| match r {
-                TableRow::Cells(c) => c.len(),
+                TableRow::Cells(c) => c.iter().map(|cell| cell.col_span.max(1)).sum(),
                 TableRow::Rule { .. } => 0,
             })
             .max()
@@ -2555,14 +2555,17 @@ impl StomachBuilder {
                     let mut mcells = Vec::with_capacity(cells.len());
                     let mut max_h = Scaled::from_pt_f64(8.0);
                     let mut max_d = Scaled::from_pt_f64(2.8);
-                    for (c_idx, cell) in cells.iter().enumerate() {
+                    let mut col_cursor = 0usize;
+                    for cell in cells.iter() {
+                        let span_n = cell.col_span.max(1);
                         let cbox = self.measure_table_cell(cell, base_size, color, fonts, span);
-                        if c_idx < max_cols {
-                            col_widths[c_idx] = col_widths[c_idx].max(cbox.width);
+                        if span_n == 1 && col_cursor < max_cols {
+                            col_widths[col_cursor] = col_widths[col_cursor].max(cbox.width);
                         }
                         max_h = max_h.max(cbox.height);
                         max_d = max_d.max(cbox.depth);
-                        mcells.push((cbox, cell.align_override));
+                        mcells.push((cbox, cell.align_override, span_n));
+                        col_cursor += span_n;
                     }
                     measured_rows.push(MeasuredTableRow::Cells {
                         cells: mcells,
@@ -2573,6 +2576,35 @@ impl StomachBuilder {
             }
         }
 
+        let default_gap = Scaled::from_pt_f64(11.0);
+        // Second pass: ensure any multi-column cell (`span_n > 1`) fits across its spanned columns.
+        for mrow in &measured_rows {
+            if let MeasuredTableRow::Cells { cells, .. } = mrow {
+                let mut col_cursor = 0usize;
+                for (cbox, _, span_n) in cells {
+                    let span_n = (*span_n).max(1);
+                    if span_n > 1 && col_cursor < max_cols {
+                        let end_col = (col_cursor + span_n).min(max_cols);
+                        let actual_span = end_col - col_cursor;
+                        if actual_span > 0 {
+                            let cur_sum: Scaled = col_widths[col_cursor..end_col]
+                                .iter()
+                                .copied()
+                                .fold(Scaled::ZERO, |a, b| a + b);
+                            let inner_gaps = Scaled::from_sp(default_gap.sp() * (actual_span.saturating_sub(1) as i32));
+                            let deficit = (cbox.width - cur_sum - inner_gaps).sp();
+                            if deficit > 0 {
+                                let each = Scaled::from_sp((deficit + actual_span as i32 - 1) / (actual_span as i32));
+                                for w in &mut col_widths[col_cursor..end_col] {
+                                    *w += each;
+                                }
+                            }
+                        }
+                    }
+                    col_cursor += span_n;
+                }
+            }
+        }
         let hsize = eqtb.dimen(DimenReg::HSIZE);
         let sum_cols: Scaled = col_widths
             .iter()
@@ -2580,7 +2612,6 @@ impl StomachBuilder {
             .fold(Scaled::ZERO, |a, b| a + b);
         let pad_lr = Scaled::from_pt_f64(3.0);
         let gaps_n = max_cols.saturating_sub(1) as i32;
-        let default_gap = Scaled::from_pt_f64(11.0);
         let col_gap = if gaps_n > 0 && sum_cols + pad_lr + pad_lr + Scaled::from_sp(default_gap.sp() * gaps_n) > hsize {
             Scaled::from_sp(((hsize - sum_cols - pad_lr - pad_lr).sp() / gaps_n).max(Scaled::from_pt_f64(4.5).sp()))
         } else {
@@ -2621,8 +2652,21 @@ impl StomachBuilder {
                 } => {
                     let mut elems = Vec::new();
                     let mut col_x = pad_lr;
-                    for (c_idx, (cbox, align_ovr)) in cells.into_iter().enumerate() {
-                        let cw = col_widths.get(c_idx).copied().unwrap_or(cbox.width);
+                    let mut c_idx = 0usize;
+                    for (cbox, align_ovr, span_n) in cells {
+                        let span_n = span_n.max(1);
+                        let end_col = (c_idx + span_n).min(max_cols);
+                        let cw = if span_n == 1 {
+                            col_widths.get(c_idx).copied().unwrap_or(cbox.width)
+                        } else if c_idx < end_col {
+                            let spanned_w: Scaled = col_widths[c_idx..end_col]
+                                .iter()
+                                .copied()
+                                .fold(Scaled::ZERO, |a, b| a + b);
+                            spanned_w + Scaled::from_sp(col_gap.sp() * ((end_col - c_idx).saturating_sub(1) as i32))
+                        } else {
+                            cbox.width
+                        };
                         let align = align_ovr
                             .or_else(|| col_aligns.get(c_idx).copied())
                             .unwrap_or(ColAlign::Left);
@@ -2635,6 +2679,7 @@ impl StomachBuilder {
                         };
                         blit_box(&mut elems, &cbox, dx, Scaled::ZERO);
                         col_x += cw + col_gap;
+                        c_idx += span_n;
                     }
                     let line = BrokenLine {
                         width: table_w,
@@ -4853,7 +4898,7 @@ fn pack_hitems_natural(items: Vec<HItem>, span: SourceSpan) -> LayoutBox {
 enum MeasuredTableRow {
     Rule(Scaled),
     Cells {
-        cells: Vec<(LayoutBox, Option<ColAlign>)>,
+        cells: Vec<(LayoutBox, Option<ColAlign>, usize)>,
         height: Scaled,
         depth: Scaled,
     },
@@ -5875,6 +5920,91 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
 
         // Verify incremental `\vspace` parity against cold oracle!
         let edited = src.replace("\\vspace{2mm}", "\\vspace{8mm}");
+        let inc = engine.compile_incremental(edited.as_bytes(), &vfs);
+        assert!(inc.stats.was_incremental);
+        let mut oracle = IncrementalEngine::new(&vfs);
+        oracle.compile_cold(edited.as_bytes(), &vfs);
+        assert_eq!(engine.pages().len(), oracle.pages().len());
+        for (a, b) in engine.pages().iter().zip(oracle.pages().iter()) {
+            assert_eq!(a.content_hash, b.content_hash);
+        }
+    }
+
+    #[test]
+    fn wave1_arxiv_inlining_url_percent_let_norm_and_incremental_oracle() {
+        let vfs = MemoryVfs::new();
+        let src = r#"\documentclass[twocolumn]{IEEEtran}
+\usepackage{amsmath,amssymb,bm,mathtools,multirow,array,tabularx,xspace,enumitem,comment,url}
+\let\euclnorm\norm
+\renewcommand{\norm}[1]{\ensuremath{\euclnorm{#1}_g}}
+\DeclarePairedDelimiter{\ceil}{\lceil}{\rceil}
+\newcommand{\sysname}{\textsc{Ferritex}\xspace}
+\newenvironment{remarkbox}[1]{\par\noindent\textbf{#1:} }{\par}
+\ifCLASSINFOpdf
+\newcommand{\modecheck}{PDFMODE}
+\else
+\newcommand{\modecheck}{DVIMODE}
+\fi
+\title{High-Speed Native Package Inlining}
+\author{\IEEEauthorblockN{Ada Lovelace\IEEEauthorrefmark{1}}\IEEEauthorblockA{Analytical Lab}}
+\begin{document}
+\maketitle
+\IEEEPARstart{W}{e} evaluate \sysname in {\em italic} and \modecheck.
+Link: \url{https://link.springer.com/article/10.1007%2Fs10732-018-9396-7}.
+Math: $\norm{\bm{x}}^2 + \ceil{y} + \mathbbm{1}$.
+\begin{comment}
+SECRET_DRAFT_COMMENT_MUST_NOT_APPEAR
+\end{comment}
+\vspace{2mm}
+\begin{remarkbox}{Key Observation}
+User environments expand cleanly across checkpoints.
+\end{remarkbox}
+\begin{enumerate}[(a),noitemsep]
+\item First sub-claim.
+\item Second sub-claim.
+\end{enumerate}
+\begin{tabular}{lcc}
+\hline
+\multicolumn{3}{c}{Benchmark Summary} \\
+\cline{1-3}
+\multirow{2}{*}{Engine} & Speed & Recall \\
+ & 9x & 0.90 \\
+\hline
+\end{tabular}
+\end{document}
+"#;
+        let mut engine = IncrementalEngine::new(&vfs);
+        let cold = engine.compile_cold(src.as_bytes(), &vfs);
+        let errs: Vec<_> = cold
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ferritex_vm::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert!(
+            cold.diagnostics.is_empty(),
+            "unexpected warnings: {:?}",
+            cold.diagnostics
+        );
+
+        let mut all_text = String::new();
+        for p in engine.pages() {
+            for el in &p.elements {
+                if let LayoutElement::GlyphRun { text, .. } = el {
+                    all_text.push_str(text);
+                    all_text.push(' ');
+                }
+            }
+        }
+        assert!(all_text.contains("PDFMODE"), "expected \\ifCLASSINFOpdf true branch in: {all_text}");
+        assert!(all_text.contains("%2Fs10732"), "expected percent-encoded URL intact in: {all_text}");
+        assert!(!all_text.contains("SECRET_DRAFT_COMMENT"), "comment env leaked into: {all_text}");
+        assert!(!all_text.contains("noitemsep"), "enumerate options leaked into: {all_text}");
+        assert!(all_text.contains("(a)"), "expected (a) enumerate marker in: {all_text}");
+        assert!(all_text.contains("Benchmark Summary"), "expected \\multicolumn header in: {all_text}");
+        assert!(!all_text.contains("1-3"), "\\cline range leaked into: {all_text}");
+
+        let edited = src.replace("\\vspace{2mm}", "\\vspace{6mm}");
         let inc = engine.compile_incremental(edited.as_bytes(), &vfs);
         assert!(inc.stats.was_incremental);
         let mut oracle = IncrementalEngine::new(&vfs);
