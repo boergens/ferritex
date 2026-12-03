@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::bytes::ByteReader;
 use crate::eqtb::{
-    BoxRegData, CatCode, CountReg, CsBinding, DimenReg, Eqtb, FontKey, FontStyle, MacroArena,
-    MacroDef, MacroId, MuskipReg, SkipReg, Token, TokenKind, ToksReg,
+    BoxReg, BoxRegData, CatCode, CountReg, CsBinding, DimenReg, Eqtb, FontKey, FontStyle,
+    MacroArena, MacroDef, MacroId, MuskipReg, SkipReg, Token, TokenKind, ToksReg,
 };
 use crate::hash::DetHasher;
 use crate::hyphen::{read_str, write_i32, write_str, write_u16, write_u32, HyphenationDict};
@@ -22,8 +22,10 @@ use crate::span::{FileId, SourceSpan};
 ///
 /// Version 5: muskips hold mu units (not sp), registers above 4095 moved to their own slots
 /// (`eqtb::reg_slot`), and dimensions are computed with TeX's exact arithmetic.
-pub const FORMAT_VERSION: u32 = 6;
-const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT06";
+/// Version 7: dedicated engine-private slots above 4096 for all LaTeX lengths, skips,
+/// counters, kernel scratch registers, and `\newdimen`/`\newlength`/`\newbox` allocators.
+pub const FORMAT_VERSION: u32 = 7;
+const FORMAT_MAGIC: &[u8; 8] = b"FTXFMT07";
 const FORMAT_MAGIC_FAMILY: &[u8; 6] = b"FTXFMT";
 /// Magic, `u64` payload length, `u64` payload checksum.
 const FORMAT_HEADER_LEN: usize = 8 + 8 + 8;
@@ -254,7 +256,7 @@ impl FormatSnapshot {
         }
 
         // Registers above 4095 live in slots beyond the parameters (see `eqtb::reg_slot`).
-        let slots = self.eqtb.boxes.capacity().max(4096);
+        let slots = self.eqtb.boxes.capacity().max(BoxReg::TOTAL_SLOTS);
         let nz_boxes: Vec<(u16, &Arc<BoxRegData>)> = (0..slots)
             .filter_map(|idx| self.eqtb.box_reg(idx).map(|b| (idx as u16, b)))
             .collect();
@@ -506,6 +508,8 @@ impl FormatSnapshot {
         eqtb.dimens = crate::cow_table::CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
         eqtb.skips = crate::cow_table::CowPageTable::new(GlueSpec::ZERO, SkipReg::TOTAL_SLOTS);
         eqtb.muskips = crate::cow_table::CowPageTable::new(GlueSpec::ZERO, MuskipReg::TOTAL_SLOTS);
+        eqtb.toks = crate::cow_table::CowPageTable::new(None, ToksReg::TOTAL_SLOTS);
+        eqtb.boxes = crate::cow_table::CowPageTable::new(None, BoxReg::TOTAL_SLOTS);
 
         let cs_limit = r.u32_le()?;
         if cs_limit as usize != name_count {
@@ -636,8 +640,8 @@ fn encode_tokens(out: &mut Vec<u8>, tokens: &[Token]) {
     }
 }
 
-/// `\box0..4095`.
-const BOX_REGISTERS: usize = 4096;
+/// `\box0..4095` plus kernel scratch & `\newbox`/`\newsavebox` private slots.
+const BOX_REGISTERS: usize = BoxReg::TOTAL_SLOTS;
 /// `\textfont`, `\scriptfont`, `\scriptscriptfont` for 16 families.
 const MATH_FAM_SLOTS: usize = 48;
 /// `\mathcode`, `\delcode`, `\sfcode`, `\lccode`, `\uccode` (256 entries each).

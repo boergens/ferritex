@@ -1,6 +1,7 @@
 //! Font selection (NFSS), text commands, LaTeX text symbols, colour and boxes.
 
 use crate::vm::*;
+use ferritex_core::eqtb::BoxReg;
 
 impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::TextSymbol`.
@@ -968,6 +969,7 @@ impl<'a> TexVm<'a> {
                 if w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, w, false);
+                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, w, false);
                 }
                 let mut seq = body;
                 seq.push(Token::new(
@@ -1066,8 +1068,9 @@ impl<'a> TexVm<'a> {
                 let target_toks = self.read_macro_arg();
                 for t in target_toks {
                     if let Some(id) = self.token_to_definable_cs(t) {
-                        let slot = self.alloc_general_user_reg();
+                        let slot = self.alloc_box_reg();
                         self.eqtb.set_cs(id, CsBinding::CharDef(slot as u16), true);
+                        self.eqtb.replace_box_reg_in_place(slot, None);
                         break;
                     }
                 }
@@ -1075,43 +1078,91 @@ impl<'a> TexVm<'a> {
             }
             "sbox" | "savebox" => {
                 let box_toks = self.read_macro_arg();
-                if name == "savebox" {
-                    let _ = self.try_read_bracket_tokens();
-                    let _ = self.try_read_bracket_tokens();
-                }
+                let (width_opt, align_opt) = if name == "savebox" {
+                    (self.try_read_bracket_tokens(), self.try_read_bracket_tokens())
+                } else {
+                    (None, None)
+                };
                 let body = self.read_macro_arg();
-                let mut reg = 250u16;
-                for t in box_toks {
-                    if let TokenKind::ControlSeq(id) = t.kind {
-                        if let CsBinding::CharDef(c) = self.eqtb.cs(id) {
-                            reg = (c.clamp(0, 4095)) as u16;
-                        }
-                    }
-                }
-                let mut seq = self.tokenize_tex_snippet(&format!("\\setbox{reg}=\\hbox{{"), span);
-                seq.extend(body);
-                seq.push(Token::new(
+                let setbox_cs = self.interner.intern("setbox");
+                let hbox_cs = self.interner.intern("hbox");
+                let lbrace = Token::new(
+                    TokenKind::Char {
+                        ch: '{',
+                        cat: CatCode::BeginGroup,
+                    },
+                    span,
+                );
+                let rbrace = Token::new(
                     TokenKind::Char {
                         ch: '}',
                         cat: CatCode::EndGroup,
                     },
                     span,
+                );
+                let mut seq = Vec::with_capacity(box_toks.len() + body.len() + 16);
+                seq.push(Token::new(TokenKind::ControlSeq(setbox_cs), span));
+                if box_toks.is_empty() {
+                    seq.extend(Self::str_to_other_tokens(
+                        &BoxReg::LATEX_SBOX_FALLBACK.to_string(),
+                        span,
+                    ));
+                } else {
+                    seq.extend(box_toks);
+                }
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: '=',
+                        cat: CatCode::Other,
+                    },
+                    span,
                 ));
+                if let Some(wt) = width_opt {
+                    let ws = self.tokens_to_serialized_tex(&wt);
+                    let w = self.parse_dimen_from_str(&ws);
+                    let al = align_opt
+                        .map(|t| self.tokens_to_plain_text(&t))
+                        .unwrap_or_else(|| "c".into());
+                    seq.extend(self.tokenize_tex_snippet(&format!("\\hbox to {}sp{{", w.sp()), span));
+                    if !al.contains('l') {
+                        seq.extend(self.tokenize_tex_snippet("\\hss ", span));
+                    }
+                    seq.push(lbrace);
+                    seq.extend(body);
+                    seq.push(rbrace);
+                    if !al.contains('r') {
+                        seq.extend(self.tokenize_tex_snippet("\\hss", span));
+                    }
+                    seq.push(rbrace);
+                } else {
+                    seq.push(Token::new(TokenKind::ControlSeq(hbox_cs), span));
+                    seq.push(lbrace);
+                    seq.push(lbrace);
+                    seq.extend(body);
+                    seq.push(rbrace);
+                    seq.push(rbrace);
+                }
                 self.push_tokens(seq);
                 None
             }
             "usebox" => {
                 let box_toks = self.read_macro_arg();
-                let mut reg = 250usize;
-                for t in box_toks {
-                    if let TokenKind::ControlSeq(id) = t.kind {
-                        if let CsBinding::CharDef(c) = self.eqtb.cs(id) {
-                            reg = c.clamp(0, 4095) as usize;
-                        }
-                    }
+                let copy_cs = self.interner.intern("copy");
+                let relax_cs = self.interner.intern("relax");
+                self.in_hmode_hint = true;
+                let mut seq = Vec::with_capacity(box_toks.len() + 2);
+                seq.push(Token::new(TokenKind::ControlSeq(copy_cs), span));
+                if box_toks.is_empty() {
+                    seq.extend(Self::str_to_other_tokens(
+                        &BoxReg::LATEX_SBOX_FALLBACK.to_string(),
+                        span,
+                    ));
+                } else {
+                    seq.extend(box_toks);
                 }
-                let data = self.eqtb.box_reg(reg).cloned();
-                self.box_end(data, BoxContext::Append, false, span)
+                seq.push(Token::new(TokenKind::ControlSeq(relax_cs), span));
+                self.push_tokens(seq);
+                None
             }
             "smash" => {
                 let _ = self.try_read_bracket_tokens();
@@ -1120,11 +1171,101 @@ impl<'a> TexVm<'a> {
                 None
             }
             "phantom" | "hphantom" | "vphantom" => {
-                let _body = self.read_macro_arg();
-                self.approximate(span, "\\phantom: invisible box dropped (takes no space)");
+                let body = self.read_macro_arg();
+                let keep_w = name != "vphantom";
+                let keep_v = name != "hphantom";
+                self.emit_phantom_box(keep_w, keep_v, body, span);
                 None
             }
             _ => None,
         }
+    }
+
+    /// Implements LaTeX `\phantom`, `\hphantom` and `\vphantom` (`latex.ltx` `\makeph@nt` / `\finph@nt`):
+    /// typesets `body` inside an `\hbox` stored in `BoxReg::LATEX_PHANTOM_MEASURE`, copies the
+    /// requested `(width, height, depth)` onto an empty `\hbox{}` in `BoxReg::LATEX_PHANTOM_OUT`,
+    /// and places that invisible box in horizontal mode inside a group so nested phantoms restore
+    /// the scratch registers cleanly.
+    fn emit_phantom_box(
+        &mut self,
+        keep_w: bool,
+        keep_v: bool,
+        body: Vec<Token>,
+        span: SourceSpan,
+    ) {
+        let setbox_cs = self.interner.intern("setbox");
+        let hbox_cs = self.interner.intern("hbox");
+        let box_cs = self.interner.intern("box");
+        let wd_cs = self.interner.intern("wd");
+        let ht_cs = self.interner.intern("ht");
+        let dp_cs = self.interner.intern("dp");
+        let lbrace = Token::new(
+            TokenKind::Char {
+                ch: '{',
+                cat: CatCode::BeginGroup,
+            },
+            span,
+        );
+        let rbrace = Token::new(
+            TokenKind::Char {
+                ch: '}',
+                cat: CatCode::EndGroup,
+            },
+            span,
+        );
+        let eq_tok = Token::new(
+            TokenKind::Char {
+                ch: '=',
+                cat: CatCode::Other,
+            },
+            span,
+        );
+        let m_num = Self::str_to_other_tokens(&BoxReg::LATEX_PHANTOM_MEASURE.to_string(), span);
+        let o_num = Self::str_to_other_tokens(&BoxReg::LATEX_PHANTOM_OUT.to_string(), span);
+
+        self.in_hmode_hint = true;
+        let mut seq = Vec::with_capacity(body.len() + 48);
+        seq.push(lbrace);
+        // \setbox<M>=\hbox{{body}}
+        seq.push(Token::new(TokenKind::ControlSeq(setbox_cs), span));
+        seq.extend_from_slice(&m_num);
+        seq.push(eq_tok);
+        seq.push(Token::new(TokenKind::ControlSeq(hbox_cs), span));
+        seq.push(lbrace);
+        seq.push(lbrace);
+        seq.extend(body);
+        seq.push(rbrace);
+        seq.push(rbrace);
+        // \setbox<O>=\hbox{}
+        seq.push(Token::new(TokenKind::ControlSeq(setbox_cs), span));
+        seq.extend_from_slice(&o_num);
+        seq.push(eq_tok);
+        seq.push(Token::new(TokenKind::ControlSeq(hbox_cs), span));
+        seq.push(lbrace);
+        seq.push(rbrace);
+        if keep_w {
+            seq.push(Token::new(TokenKind::ControlSeq(wd_cs), span));
+            seq.extend_from_slice(&o_num);
+            seq.push(eq_tok);
+            seq.push(Token::new(TokenKind::ControlSeq(wd_cs), span));
+            seq.extend_from_slice(&m_num);
+        }
+        if keep_v {
+            seq.push(Token::new(TokenKind::ControlSeq(ht_cs), span));
+            seq.extend_from_slice(&o_num);
+            seq.push(eq_tok);
+            seq.push(Token::new(TokenKind::ControlSeq(ht_cs), span));
+            seq.extend_from_slice(&m_num);
+            seq.push(Token::new(TokenKind::ControlSeq(dp_cs), span));
+            seq.extend_from_slice(&o_num);
+            seq.push(eq_tok);
+            seq.push(Token::new(TokenKind::ControlSeq(dp_cs), span));
+            seq.extend_from_slice(&m_num);
+        }
+        // \box<O>}
+        seq.push(Token::new(TokenKind::ControlSeq(box_cs), span));
+        seq.extend(o_num);
+        seq.push(rbrace);
+        self.push_tokens(seq);
     }
 }

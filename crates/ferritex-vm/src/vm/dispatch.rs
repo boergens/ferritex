@@ -1976,23 +1976,7 @@ impl<'a> TexVm<'a> {
                 self.push_tokens(seq);
                 None
             }
-            PrimId::NewLength => {
-                let target_toks = self.read_macro_arg();
-                for t in target_toks {
-                    if let Some(id) = self.token_to_definable_cs(t) {
-                        if matches!(self.eqtb.cs(id), CsBinding::DimenDef(_) | CsBinding::SkipDef(_)) {
-                            break;
-                        }
-                        let cur = self.eqtb.count(CountReg::NEXT_CUSTOM_DIMEN).clamp(3900, 4090);
-                        self.eqtb
-                            .set_count(CountReg::NEXT_CUSTOM_DIMEN, (cur + 1).min(4090), true);
-                        self.eqtb.set_cs(id, CsBinding::DimenDef(cur as u16), true);
-                        self.eqtb.set_dimen(cur as usize, Scaled::ZERO, true);
-                        break;
-                    }
-                }
-                None
-            }
+            PrimId::NewLength => self.handle_newlength(),
             PrimId::TextSuperSub => {
                 let is_sub = self.bound_prim_name(cs_id) == "textsubscript";
                 let body = self.read_macro_arg();

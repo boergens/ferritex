@@ -454,9 +454,9 @@ impl CountReg {
     pub const PDF_LAST_XIMAGE_PAGES: usize = 4197;
     pub const COLUMN_COUNT: usize = 4198;
     pub const PAGE_BG_RGBA: usize = 4199;
-    // Dynamic custom LaTeX counters (`\newcounter` / `\newtheorem`) slots `4200..4224`
-    pub const CUSTOM_COUNTER_BASE: usize = 4200;
-    pub const CUSTOM_COUNTER_LIMIT: usize = 4224;
+    // Legacy custom counter slots `4200..4224` kept unused; widened pool lives at `4300..4428`.
+    pub const CUSTOM_COUNTER_BASE: usize = 4300;
+    pub const CUSTOM_COUNTER_LIMIT: usize = 4428;
     // Milestone 5: `microtype` font expansion, letterspacing, algorithms, listings, & appendix
     pub const FONT_EXPAND_STRETCH: usize = 4224;
     pub const FONT_EXPAND_SHRINK: usize = 4225;
@@ -478,16 +478,50 @@ impl CountReg {
     /// Active enumerate label style (0 = default `1.`, 1 = `(1)`, 2 = `1)`, 3 = `(a)`, 4 = `a)`,
     /// 5 = `(i)`, 6 = `i)`, 7 = `(A)`, 8 = `(I)`).
     pub const ENUM_LABEL_STYLE: usize = 4235;
-    /// Next user `\dimen` slot allocated by `\newlength` (`3900..4090`).
+    /// Legacy custom dimen cursor (superseded by `NEXT_ALLOC_SKIP` / `NEXT_ALLOC_DIMEN`).
     pub const NEXT_CUSTOM_DIMEN: usize = 4236;
-    /// Scratch slot for LaTeX/package integer parameters (`\interdisplaylinepenalty`, etc.).
+    /// Legacy scratch slot (every named LaTeX count/counter now has a dedicated slot below).
     pub const LATEX_MISC_COUNT: usize = 4237;
-    /// Packed allocator state for native `\newcount`, `\newdimen`, `\newskip`, `\newbox`, etc.
+    // Slot 4238 is reserved for LAYOUT_CLASS (Track B).
+    /// Packed allocator state for `\newread`, `\newwrite`, `\newfam`, `\newinsert`.
     pub const NEXT_ALLOC_REG: usize = 4239;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
-    /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS.
+    /// `4240 + i` for the i-th name in the VM's PDF_INT_PARAMS (`4240..4258`).
     pub const PDF_INT_PARAMS_BASE: usize = 4240;
-    pub const TOTAL_SLOTS: usize = 4272;
+    // Dedicated LaTeX integer parameters & standard class counters (`4260..=4275`)
+    pub const LATEX_INTERDISPLAYLINE_PENALTY: usize = 4260;
+    pub const LATEX_INTERFOOTNOTELINE_PENALTY: usize = 4261;
+    pub const LATEX_SECNUMDEPTH: usize = 4262;
+    pub const LATEX_TOCDEPTH: usize = 4263;
+    pub const LATEX_BOTTOMNUMBER: usize = 4264;
+    pub const LATEX_TOPNUMBER: usize = 4265;
+    pub const LATEX_TOTALNUMBER: usize = 4266;
+    pub const LATEX_DBLTOPNUMBER: usize = 4267;
+    pub const PART_NO: usize = 4268;
+    pub const CHAPTER_NO: usize = 4269;
+    pub const PARAGRAPH_NO: usize = 4270;
+    pub const SUBPARAGRAPH_NO: usize = 4271;
+    pub const ENUM_II: usize = 4272;
+    pub const ENUM_III: usize = 4273;
+    pub const ENUM_IV: usize = 4274;
+    pub const MPFOOTNOTE_NO: usize = 4275;
+    // Kernel scratch integer registers (`4276..=4280`)
+    pub const LATEX_COUNT_AT: usize = 4276;
+    pub const LATEX_TEMPCNT_A: usize = 4277;
+    pub const LATEX_TEMPCNT_B: usize = 4278;
+    pub const LATEX_TEMPCNT_C: usize = 4279;
+    pub const LATEX_MSCOUNT: usize = 4280;
+    // Per-type register allocator cursors (`4284..=4289`)
+    pub const NEXT_ALLOC_COUNT: usize = 4284;
+    pub const NEXT_ALLOC_DIMEN: usize = 4285;
+    pub const NEXT_ALLOC_SKIP: usize = 4286;
+    pub const NEXT_ALLOC_MUSKIP: usize = 4287;
+    pub const NEXT_ALLOC_TOKS: usize = 4288;
+    pub const NEXT_ALLOC_BOX: usize = 4289;
+    // Native `\newcount` allocator pool (`4428..4608`), above `CUSTOM_COUNTER_BASE..CUSTOM_COUNTER_LIMIT`
+    pub const ALLOC_BASE: usize = 4428;
+    pub const ALLOC_LIMIT: usize = 4608;
+    pub const TOTAL_SLOTS: usize = 4608;
 }
 
 /// Well-known dimension register slots (`0..4096` e-TeX user `\dimen0..4095`, `4096..` internal parameters).
@@ -558,7 +592,66 @@ impl DimenReg {
     pub const LATEX_ONE_PT: usize = 4157;
     pub const LATEX_JOT: usize = 4158;
     pub const LATEX_ARRAYRULEWIDTH: usize = 4159;
-    pub const TOTAL_SLOTS: usize = 4160;
+    // Dedicated LaTeX & package dimension registers (`4160..=4201`)
+    pub const LATEX_LINEWIDTH: usize = 4160;
+    pub const LATEX_DOUBLERULESEP: usize = 4161;
+    pub const LATEX_EXTRAROWHEIGHT: usize = 4162;
+    pub const LATEX_MARGINPARWIDTH: usize = 4163;
+    pub const LATEX_MARGINPARSEP: usize = 4164;
+    pub const LATEX_MARGINPARPUSH: usize = 4165;
+    pub const LATEX_UNITLENGTH: usize = 4166;
+    pub const LATEX_LABELWIDTH: usize = 4167;
+    pub const LATEX_LABELSEP: usize = 4168;
+    pub const LATEX_LEFTMARGIN: usize = 4169;
+    pub const LATEX_LEFTMARGINI: usize = 4170;
+    pub const LATEX_LEFTMARGINII: usize = 4171;
+    pub const LATEX_LEFTMARGINIII: usize = 4172;
+    pub const LATEX_LEFTMARGINIV: usize = 4173;
+    pub const LATEX_LEFTMARGINV: usize = 4174;
+    pub const LATEX_LEFTMARGINVI: usize = 4175;
+    pub const LATEX_RIGHTMARGIN: usize = 4176;
+    pub const LATEX_LISTPARINDENT: usize = 4177;
+    pub const LATEX_ITEMINDENT: usize = 4178;
+    pub const LATEX_FOOTNOTESEP: usize = 4179;
+    pub const LATEX_BIBINDENT: usize = 4180;
+    pub const LATEX_HEAVYRULEWIDTH: usize = 4181;
+    pub const LATEX_LIGHTRULEWIDTH: usize = 4182;
+    pub const LATEX_CMIDRULEWIDTH: usize = 4183;
+    pub const LATEX_ABOVERULESEP: usize = 4184;
+    pub const LATEX_BELOWRULESEP: usize = 4185;
+    pub const LATEX_ABOVETOPSEP: usize = 4186;
+    pub const LATEX_BELOWBOTTOMSEP: usize = 4187;
+    pub const LATEX_DEFAULTADDSPACE: usize = 4188;
+    pub const LATEX_CMIDRULESEP: usize = 4189;
+    pub const LATEX_CMIDRULEKERN: usize = 4190;
+    pub const LATEX_LTCAPWIDTH: usize = 4191;
+    pub const LATEX_ULDEPTH: usize = 4192;
+    pub const LATEX_ALG_THISTLM: usize = 4193;
+    pub const LATEX_XYMATRIXCOLSEP: usize = 4194;
+    pub const LATEX_XYMATRIXROWSEP: usize = 4195;
+    pub const LATEX_NORMALLINESKIPLIMIT: usize = 4196;
+    pub const LATEX_COLRULEWIDTH: usize = 4197;
+    pub const LATEX_FBWIDTH: usize = 4198;
+    pub const LATEX_HEADRULEWIDTH: usize = 4199;
+    pub const LATEX_FOOTRULEWIDTH: usize = 4200;
+    pub const LATEX_PGFPLOTBARWIDTH: usize = 4201;
+    // Kernel & epsf scratch dimension registers (`4202..=4213`)
+    pub const LATEX_DIMEN_AT: usize = 4202;
+    pub const LATEX_DIMEN_AT_I: usize = 4203;
+    pub const LATEX_DIMEN_AT_II: usize = 4204;
+    pub const LATEX_TEMPDIM_A: usize = 4205;
+    pub const LATEX_TEMPDIM_B: usize = 4206;
+    pub const LATEX_TEMPDIM_C: usize = 4207;
+    pub const EPSF_XSIZE: usize = 4208;
+    pub const EPSF_YSIZE: usize = 4209;
+    pub const EPSF_TSIZE: usize = 4210;
+    pub const EPSF_RSIZE: usize = 4211;
+    pub const EPSF_FRAMEMARGIN: usize = 4212;
+    pub const EPSF_FRAMETHICKNESS: usize = 4213;
+    // Native `\newdimen` allocator pool (`4224..4608`)
+    pub const ALLOC_BASE: usize = 4224;
+    pub const ALLOC_LIMIT: usize = 4608;
+    pub const TOTAL_SLOTS: usize = 4608;
 }
 
 /// Well-known glue register slots (`0..4096` e-TeX user `\skip0..4095`, `4096..` internal parameters).
@@ -593,7 +686,27 @@ impl SkipReg {
     pub const LATEX_SMALLSKIP_AMOUNT: usize = 4125;
     pub const LATEX_MEDSKIP_AMOUNT: usize = 4126;
     pub const LATEX_BIGSKIP_AMOUNT: usize = 4127;
-    pub const TOTAL_SLOTS: usize = 4128;
+    // Dedicated LaTeX & package skip registers (`4128..=4138`)
+    pub const LATEX_DBLFLOATSEP: usize = 4128;
+    pub const LATEX_DBLTEXTFLOATSEP: usize = 4129;
+    pub const LATEX_PARTOPSEP: usize = 4130;
+    pub const LATEX_PARSEP: usize = 4131;
+    pub const LATEX_HIDESKIP: usize = 4132;
+    pub const LATEX_NORMALBASELINESKIP: usize = 4133;
+    pub const LATEX_NORMALLINESKIP: usize = 4134;
+    pub const LATEX_BIBSEP: usize = 4135;
+    pub const LATEX_BIBHANG: usize = 4136;
+    pub const LATEX_ALGORITHMICINDENT: usize = 4137;
+    pub const LATEX_HEADWIDTH: usize = 4138;
+    // Kernel scratch skip registers (`4139..=4142`)
+    pub const LATEX_SKIP_AT: usize = 4139;
+    pub const LATEX_TEMPSKIP_A: usize = 4140;
+    pub const LATEX_TEMPSKIP_B: usize = 4141;
+    pub const LATEX_TEMPSKIP_C: usize = 4142;
+    // Native `\newskip` & `\newlength` allocator pool (`4160..4608`)
+    pub const ALLOC_BASE: usize = 4160;
+    pub const ALLOC_LIMIT: usize = 4608;
+    pub const TOTAL_SLOTS: usize = 4608;
 }
 
 /// Math glue register slots (`0..4096` e-TeX user `\muskip0..4095`, `4096..` internal).
@@ -603,7 +716,11 @@ impl MuskipReg {
     pub const THIN_MUSKIP: usize = 4096;
     pub const MED_MUSKIP: usize = 4097;
     pub const THICK_MUSKIP: usize = 4098;
-    pub const TOTAL_SLOTS: usize = 4112;
+    pub const LATEX_MUSKIP_AT: usize = 4099;
+    pub const LATEX_URLMUSKIP: usize = 4100;
+    pub const ALLOC_BASE: usize = 4112;
+    pub const ALLOC_LIMIT: usize = 4352;
+    pub const TOTAL_SLOTS: usize = 4352;
 }
 
 /// Token register slots (`0..4096` e-TeX user `\toks0..4095`, `4096..` internal `\output`, `\everypar`, `\everyeof`, etc.).
@@ -625,7 +742,32 @@ impl ToksReg {
     pub const PDF_PAGE_RESOURCES: usize = 4108;
     pub const PDF_PK_MODE: usize = 4109;
     pub const PDF_MISC_TOKS: usize = 4110;
-    pub const TOTAL_SLOTS: usize = 4128;
+    pub const LATEX_TOKS_AT: usize = 4111;
+    pub const LATEX_TEMPTOKEN_A: usize = 4112;
+    pub const LATEX_TEMPTOKEN_B: usize = 4113;
+    pub const LATEX_HEADLINE: usize = 4114;
+    pub const LATEX_FOOTLINE: usize = 4115;
+    pub const ALLOC_BASE: usize = 4128;
+    pub const ALLOC_LIMIT: usize = 4352;
+    pub const TOTAL_SLOTS: usize = 4352;
+}
+
+/// Box register slots (`0..4096` e-TeX user `\box0..4095`, `4096..` kernel scratch & `\newbox`/`\newsavebox` pool).
+pub struct BoxReg;
+impl BoxReg {
+    pub const USER_LIMIT: usize = 4096;
+    pub const LATEX_VOID_BOX: usize = 4096;
+    pub const LATEX_STRUT_BOX: usize = 4097;
+    pub const LATEX_TEMPBOX_A: usize = 4098;
+    pub const LATEX_TEMPBOX_B: usize = 4099;
+    pub const LATEX_ROOT_BOX: usize = 4100;
+    pub const LATEX_TMP_BOX: usize = 4101;
+    pub const LATEX_PHANTOM_MEASURE: usize = 4102;
+    pub const LATEX_PHANTOM_OUT: usize = 4103;
+    pub const LATEX_SBOX_FALLBACK: usize = 4104;
+    pub const ALLOC_BASE: usize = 4112;
+    pub const ALLOC_LIMIT: usize = 4352;
+    pub const TOTAL_SLOTS: usize = 4352;
 }
 
 /// The largest e-TeX register number (`\count`, `\dimen`, `\skip`, `\muskip`, `\toks`, `\box`).
@@ -633,6 +775,13 @@ pub const MAX_REG_NUM: usize = 32767;
 
 /// First table slot of the registers numbered 4096 and above.
 pub const HIGH_REG_BASE: usize = 8192;
+
+const _: () = assert!(CountReg::TOTAL_SLOTS <= HIGH_REG_BASE);
+const _: () = assert!(DimenReg::TOTAL_SLOTS <= HIGH_REG_BASE);
+const _: () = assert!(SkipReg::TOTAL_SLOTS <= HIGH_REG_BASE);
+const _: () = assert!(MuskipReg::TOTAL_SLOTS <= HIGH_REG_BASE);
+const _: () = assert!(ToksReg::TOTAL_SLOTS <= HIGH_REG_BASE);
+const _: () = assert!(BoxReg::TOTAL_SLOTS <= MAX_REG_NUM);
 
 /// Table slot of register `n` (`0..=MAX_REG_NUM`) in the count, dimen, skip, muskip and toks
 /// tables. Registers below 4096 use their own number; higher ones live above all internal
@@ -804,7 +953,7 @@ impl EqLevels {
             skip: t(SkipReg::TOTAL_SLOTS),
             muskip: t(MuskipReg::TOTAL_SLOTS),
             toks: t(ToksReg::TOTAL_SLOTS),
-            boxes: t(4096),
+            boxes: t(BoxReg::TOTAL_SLOTS),
             math_fam: t(64),
             font: 0,
             color: 0,
@@ -989,6 +1138,12 @@ impl Eqtb {
         counts.set(CountReg::LAST_NODE_TYPE, -1);
         counts.set(CountReg::COLUMN_COUNT, 1);
         counts.set(CountReg::NEXT_CUSTOM_DIMEN, 3900);
+        counts.set(CountReg::NEXT_ALLOC_COUNT, CountReg::ALLOC_BASE as i32);
+        counts.set(CountReg::NEXT_ALLOC_DIMEN, DimenReg::ALLOC_BASE as i32);
+        counts.set(CountReg::NEXT_ALLOC_SKIP, SkipReg::ALLOC_BASE as i32);
+        counts.set(CountReg::NEXT_ALLOC_MUSKIP, MuskipReg::ALLOC_BASE as i32);
+        counts.set(CountReg::NEXT_ALLOC_TOKS, ToksReg::ALLOC_BASE as i32);
+        counts.set(CountReg::NEXT_ALLOC_BOX, BoxReg::ALLOC_BASE as i32);
         counts.set(CountReg::CLASS_PT, 10);
 
         let mut dimens = CowPageTable::new(Scaled::ZERO, DimenReg::TOTAL_SLOTS);
@@ -1093,7 +1248,7 @@ impl Eqtb {
             skips,
             muskips,
             toks: CowPageTable::new(None, ToksReg::TOTAL_SLOTS),
-            boxes: CowPageTable::new(None, 4096),
+            boxes: CowPageTable::new(None, BoxReg::TOTAL_SLOTS),
             math_fams: CowPageTable::new(0u16, 64),
             levels: EqLevels::new(),
             save_stack: Arc::new(Vec::new()),
@@ -1888,5 +2043,23 @@ mod tests {
         b.end_group();
         assert_eq!(a.count(1), 0);
         assert_eq!(b.count(1), 5);
+    }
+
+    #[test]
+    fn private_register_slots_stay_disjoint_from_etex_user_registers() {
+        for n in [0usize, 1, 255, 3500, 3870, 4095, 4096, 5000, MAX_REG_NUM] {
+            let s = reg_slot(n);
+            assert!(s < 4096 || s >= HIGH_REG_BASE, "reg_slot({n}) = {s}");
+            assert_eq!(slot_reg(s), Some(n));
+        }
+        for private in CountReg::USER_LIMIT..CountReg::TOTAL_SLOTS {
+            assert_eq!(slot_reg(private), None);
+        }
+        assert_eq!(CountReg::TOTAL_SLOTS % 256, 0);
+        assert_eq!(DimenReg::TOTAL_SLOTS % 256, 0);
+        assert_eq!(SkipReg::TOTAL_SLOTS % 256, 0);
+        assert_eq!(MuskipReg::TOTAL_SLOTS % 256, 0);
+        assert_eq!(ToksReg::TOTAL_SLOTS % 256, 0);
+        assert_eq!(BoxReg::TOTAL_SLOTS % 256, 0);
     }
 }

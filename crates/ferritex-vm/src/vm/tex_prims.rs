@@ -1,6 +1,7 @@
 //! Larger TeX-primitive commands (`\let`, `\chardef` and friends, `\font`, rules, `\read`/`\write`, pdfTeX images and links) and register allocation.
 
 use super::*;
+use ferritex_core::eqtb::BoxReg;
 
 impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::Let`.
@@ -448,13 +449,85 @@ impl<'a> TexVm<'a> {
         })
     }
 
-    pub(in crate::vm) fn alloc_general_user_reg(&mut self) -> usize {
-        let raw = self.eqtb.count(CountReg::NEXT_ALLOC_REG);
-        let cur = (raw & 0xFFFF).clamp(3500, 3869);
-        let next = (cur + 1).min(3869);
-        let updated = (raw & !0xFFFF) | (next & 0xFFFF);
-        self.eqtb.set_count(CountReg::NEXT_ALLOC_REG, updated, true);
-        cur as usize
+    fn alloc_typed_reg(&mut self, cursor_reg: usize, base: usize, limit: usize) -> usize {
+        let raw = self.eqtb.count(cursor_reg);
+        let cur = (raw as isize).clamp(base as isize, (limit - 1) as isize) as usize;
+        let next = (cur + 1).min(limit - 1);
+        self.eqtb.set_count(cursor_reg, next as i32, true);
+        cur
+    }
+
+    pub(in crate::vm) fn alloc_count_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_COUNT,
+            CountReg::ALLOC_BASE,
+            CountReg::ALLOC_LIMIT,
+        )
+    }
+
+    pub(in crate::vm) fn alloc_dimen_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_DIMEN,
+            DimenReg::ALLOC_BASE,
+            DimenReg::ALLOC_LIMIT,
+        )
+    }
+
+    pub(in crate::vm) fn alloc_skip_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_SKIP,
+            SkipReg::ALLOC_BASE,
+            SkipReg::ALLOC_LIMIT,
+        )
+    }
+
+    pub(in crate::vm) fn alloc_muskip_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_MUSKIP,
+            MuskipReg::ALLOC_BASE,
+            MuskipReg::ALLOC_LIMIT,
+        )
+    }
+
+    pub(in crate::vm) fn alloc_toks_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_TOKS,
+            ToksReg::ALLOC_BASE,
+            ToksReg::ALLOC_LIMIT,
+        )
+    }
+
+    pub(in crate::vm) fn alloc_box_reg(&mut self) -> usize {
+        self.alloc_typed_reg(
+            CountReg::NEXT_ALLOC_BOX,
+            BoxReg::ALLOC_BASE,
+            BoxReg::ALLOC_LIMIT,
+        )
+    }
+
+    /// `dispatch_primitive` for `PrimId::NewLength` (`\def\newlength#1{\@ifdefinable#1{\newskip#1}}`).
+    pub(in crate::vm) fn handle_newlength(&mut self) -> Option<StomachCommand> {
+        let _ = self.take_global_flag();
+        let target_toks = self.read_macro_arg();
+        for t in target_toks {
+            if let Some(id) = self.token_to_definable_cs(t) {
+                match self.eqtb.cs(id) {
+                    CsBinding::DimenDef(idx) => {
+                        self.eqtb.set_dimen(idx as usize, Scaled::ZERO, true);
+                    }
+                    CsBinding::SkipDef(idx) => {
+                        self.eqtb.set_skip(idx as usize, GlueSpec::ZERO, true);
+                    }
+                    _ => {
+                        let slot = self.alloc_skip_reg();
+                        self.eqtb.set_cs(id, CsBinding::SkipDef(slot as u16), true);
+                        self.eqtb.set_skip(slot, GlueSpec::ZERO, true);
+                    }
+                }
+                break;
+            }
+        }
+        None
     }
 
     pub(in crate::vm) fn read_definable_cs_arg(&mut self) -> Option<CsId> {
@@ -476,38 +549,38 @@ impl<'a> TexVm<'a> {
         match name.as_str() {
             "newhelp" => {
                 let help_toks = self.read_macro_arg();
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_toks_reg();
                 self.eqtb.set_cs(target_id, CsBinding::ToksDef(slot as u16), true);
                 self.eqtb
                     .set_toks(slot, Some(Arc::new(help_toks)), true);
             }
             "newcount" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_count_reg();
                 self.eqtb.set_cs(target_id, CsBinding::CountDef(slot as u16), true);
                 self.eqtb.set_count(slot, 0, true);
             }
             "newdimen" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_dimen_reg();
                 self.eqtb.set_cs(target_id, CsBinding::DimenDef(slot as u16), true);
                 self.eqtb.set_dimen(slot, Scaled::ZERO, true);
             }
             "newskip" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_skip_reg();
                 self.eqtb.set_cs(target_id, CsBinding::SkipDef(slot as u16), true);
                 self.eqtb.set_skip(slot, GlueSpec::ZERO, true);
             }
             "newmuskip" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_muskip_reg();
                 self.eqtb.set_cs(target_id, CsBinding::MuskipDef(slot as u16), true);
                 self.eqtb.set_muskip(slot, GlueSpec::ZERO, true);
             }
             "newtoks" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_toks_reg();
                 self.eqtb.set_cs(target_id, CsBinding::ToksDef(slot as u16), true);
                 self.eqtb.set_toks(slot, None, true);
             }
             "newbox" => {
-                let slot = self.alloc_general_user_reg();
+                let slot = self.alloc_box_reg();
                 self.eqtb.set_cs(target_id, CsBinding::CharDef(slot as u16), true);
                 self.eqtb.replace_box_reg_in_place(slot, None);
             }
@@ -675,34 +748,77 @@ impl<'a> TexVm<'a> {
             "settowidth" | "settoheight" | "settodepth" => {
                 let target_toks = self.read_macro_arg();
                 let text_toks = self.read_macro_arg();
-                let exp = self.expand_token_vec(text_toks);
-                let plain = self.tokens_to_plain_text(&exp);
-                let em = self.fonts.em_quad(self.eqtb.font()).sp();
-                let measured = if plain.is_empty() {
-                    Scaled::ZERO
-                } else {
-                    match name.as_str() {
-                        "settowidth" => {
-                            let n_chars = plain.chars().count().min(200) as i32;
-                            Scaled::from_sp((em / 2).saturating_mul(n_chars))
-                        }
-                        "settoheight" => Scaled::from_sp((em * 7) / 10),
-                        _ => Scaled::from_sp(em / 5),
+                let target_cs = target_toks.into_iter().find_map(|t| match t.kind {
+                    TokenKind::ControlSeq(id)
+                        if matches!(
+                            self.eqtb.cs(id),
+                            CsBinding::DimenDef(_) | CsBinding::SkipDef(_)
+                        ) =>
+                    {
+                        Some(id)
                     }
-                };
-                for t in target_toks {
-                    if let TokenKind::ControlSeq(id) = t.kind {
-                        match self.eqtb.cs(id) {
-                            CsBinding::DimenDef(idx) => {
-                                self.eqtb.set_dimen(idx as usize, measured, false);
-                            }
-                            CsBinding::SkipDef(idx) => {
-                                self.eqtb
-                                    .set_skip(idx as usize, GlueSpec::fixed(measured), false);
-                            }
-                            _ => {}
-                        }
-                    }
+                    _ => None,
+                });
+                if let Some(target_id) = target_cs {
+                    let dim_prim = match name.as_str() {
+                        "settowidth" => "wd",
+                        "settoheight" => "ht",
+                        _ => "dp",
+                    };
+                    let setbox_cs = self.interner.intern("setbox");
+                    let hbox_cs = self.interner.intern("hbox");
+                    let box_cs = self.interner.intern("box");
+                    let dim_cs = self.interner.intern(dim_prim);
+                    let relax_cs = self.interner.intern("relax");
+                    let lbrace = Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    );
+                    let rbrace = Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    );
+                    let eq_tok = Token::new(
+                        TokenKind::Char {
+                            ch: '=',
+                            cat: CatCode::Other,
+                        },
+                        span,
+                    );
+                    let temp_num =
+                        Self::str_to_other_tokens(&BoxReg::LATEX_TEMPBOX_A.to_string(), span);
+                    let void_num =
+                        Self::str_to_other_tokens(&BoxReg::LATEX_VOID_BOX.to_string(), span);
+
+                    // latex.ltx `\@settodim`:
+                    // `\setbox\@tempboxa=\hbox{{#3}} #1=\wd\@tempboxa \setbox\@tempboxa=\box\voidb@x\relax`
+                    let mut seq = Vec::with_capacity(text_toks.len() + 28);
+                    seq.push(Token::new(TokenKind::ControlSeq(setbox_cs), span));
+                    seq.extend_from_slice(&temp_num);
+                    seq.push(eq_tok);
+                    seq.push(Token::new(TokenKind::ControlSeq(hbox_cs), span));
+                    seq.push(lbrace);
+                    seq.push(lbrace);
+                    seq.extend(text_toks);
+                    seq.push(rbrace);
+                    seq.push(rbrace);
+                    seq.push(Token::new(TokenKind::ControlSeq(target_id), span));
+                    seq.push(eq_tok);
+                    seq.push(Token::new(TokenKind::ControlSeq(dim_cs), span));
+                    seq.extend_from_slice(&temp_num);
+                    seq.push(Token::new(TokenKind::ControlSeq(setbox_cs), span));
+                    seq.extend_from_slice(&temp_num);
+                    seq.push(eq_tok);
+                    seq.push(Token::new(TokenKind::ControlSeq(box_cs), span));
+                    seq.extend(void_num);
+                    seq.push(Token::new(TokenKind::ControlSeq(relax_cs), span));
+                    self.push_tokens(seq);
                 }
                 None
             }

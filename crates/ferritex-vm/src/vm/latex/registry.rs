@@ -1,6 +1,7 @@
 //! Names of the native LaTeX layer: LaTeX lengths, counters and commands, and the package list.
 
 use crate::vm::*;
+use ferritex_core::eqtb::BoxReg;
 
 impl<'a> TexVm<'a> {
     pub fn register_latex_layer(&mut self) {
@@ -14,7 +15,7 @@ impl<'a> TexVm<'a> {
 
             let latex_dimens = [
                 ("textwidth", DimenReg::FULL_TEXTWIDTH),
-                ("linewidth", DimenReg::HSIZE),
+                ("linewidth", DimenReg::LATEX_LINEWIDTH),
                 ("columnwidth", DimenReg::COLUMNWIDTH),
                 ("columnsep", DimenReg::COLUMN_SEP),
                 ("columnseprule", DimenReg::COLUMN_SEP_RULE),
@@ -31,38 +32,41 @@ impl<'a> TexVm<'a> {
                 ("arraycolsep", DimenReg::LATEX_ARRAYCOLSEP),
                 ("fboxsep", DimenReg::LATEX_FBOXSEP),
                 ("fboxrule", DimenReg::LATEX_FBOXRULE),
-                ("doublerulesep", DimenReg::LATEX_MISC_DIMEN),
-                ("extrarowheight", DimenReg::LATEX_MISC_DIMEN),
-                ("marginparwidth", DimenReg::LATEX_MISC_DIMEN),
-                ("marginparsep", DimenReg::LATEX_MISC_DIMEN),
-                ("marginparpush", DimenReg::LATEX_MISC_DIMEN),
-                ("unitlength", DimenReg::LATEX_MISC_DIMEN),
-                ("bibsep", DimenReg::LATEX_MISC_DIMEN),
-                ("labelwidth", DimenReg::LATEX_MISC_DIMEN),
-                ("labelsep", DimenReg::LATEX_MISC_DIMEN),
-                ("leftmargin", DimenReg::LATEX_MISC_DIMEN),
-                ("rightmargin", DimenReg::LATEX_MISC_DIMEN),
-                ("listparindent", DimenReg::LATEX_MISC_DIMEN),
-                ("itemindent", DimenReg::LATEX_MISC_DIMEN),
-                ("algorithmicindent", DimenReg::LATEX_MISC_DIMEN),
-                ("heavyrulewidth", DimenReg::LATEX_MISC_DIMEN),
-                ("lightrulewidth", DimenReg::LATEX_MISC_DIMEN),
-                ("cmidrulewidth", DimenReg::LATEX_MISC_DIMEN),
-                ("aboverulesep", DimenReg::LATEX_MISC_DIMEN),
-                ("belowrulesep", DimenReg::LATEX_MISC_DIMEN),
-                ("abovetopsep", DimenReg::LATEX_MISC_DIMEN),
-                ("belowbottomsep", DimenReg::LATEX_MISC_DIMEN),
-                ("defaultaddspace", DimenReg::LATEX_MISC_DIMEN),
-                ("cmidrulesep", DimenReg::LATEX_MISC_DIMEN),
-                ("cmidrulekern", DimenReg::LATEX_MISC_DIMEN),
-                ("LTcapwidth", DimenReg::HSIZE),
-                ("ULdepth", DimenReg::LATEX_MISC_DIMEN),
-                ("ALG@thistlm", DimenReg::LATEX_ZERO_DIMEN),
-                ("xymatrixcolsep", DimenReg::LATEX_MISC_DIMEN),
-                ("xymatrixrowsep", DimenReg::LATEX_MISC_DIMEN),
-                ("bibhang", DimenReg::LATEX_MISC_DIMEN),
-                ("bibindent", DimenReg::LATEX_MISC_DIMEN),
-                ("headwidth", DimenReg::HSIZE),
+                ("doublerulesep", DimenReg::LATEX_DOUBLERULESEP),
+                ("extrarowheight", DimenReg::LATEX_EXTRAROWHEIGHT),
+                ("marginparwidth", DimenReg::LATEX_MARGINPARWIDTH),
+                ("marginparsep", DimenReg::LATEX_MARGINPARSEP),
+                ("marginparpush", DimenReg::LATEX_MARGINPARPUSH),
+                ("unitlength", DimenReg::LATEX_UNITLENGTH),
+                ("labelwidth", DimenReg::LATEX_LABELWIDTH),
+                ("labelsep", DimenReg::LATEX_LABELSEP),
+                ("leftmargin", DimenReg::LATEX_LEFTMARGIN),
+                ("leftmargini", DimenReg::LATEX_LEFTMARGINI),
+                ("leftmarginii", DimenReg::LATEX_LEFTMARGINII),
+                ("leftmarginiii", DimenReg::LATEX_LEFTMARGINIII),
+                ("leftmarginiv", DimenReg::LATEX_LEFTMARGINIV),
+                ("leftmarginv", DimenReg::LATEX_LEFTMARGINV),
+                ("leftmarginvi", DimenReg::LATEX_LEFTMARGINVI),
+                ("rightmargin", DimenReg::LATEX_RIGHTMARGIN),
+                ("listparindent", DimenReg::LATEX_LISTPARINDENT),
+                ("itemindent", DimenReg::LATEX_ITEMINDENT),
+                ("footnotesep", DimenReg::LATEX_FOOTNOTESEP),
+                ("heavyrulewidth", DimenReg::LATEX_HEAVYRULEWIDTH),
+                ("lightrulewidth", DimenReg::LATEX_LIGHTRULEWIDTH),
+                ("cmidrulewidth", DimenReg::LATEX_CMIDRULEWIDTH),
+                ("aboverulesep", DimenReg::LATEX_ABOVERULESEP),
+                ("belowrulesep", DimenReg::LATEX_BELOWRULESEP),
+                ("abovetopsep", DimenReg::LATEX_ABOVETOPSEP),
+                ("belowbottomsep", DimenReg::LATEX_BELOWBOTTOMSEP),
+                ("defaultaddspace", DimenReg::LATEX_DEFAULTADDSPACE),
+                ("cmidrulesep", DimenReg::LATEX_CMIDRULESEP),
+                ("cmidrulekern", DimenReg::LATEX_CMIDRULEKERN),
+                ("LTcapwidth", DimenReg::LATEX_LTCAPWIDTH),
+                ("ULdepth", DimenReg::LATEX_ULDEPTH),
+                ("ALG@thistlm", DimenReg::LATEX_ALG_THISTLM),
+                ("xymatrixcolsep", DimenReg::LATEX_XYMATRIXCOLSEP),
+                ("xymatrixrowsep", DimenReg::LATEX_XYMATRIXROWSEP),
+                ("bibindent", DimenReg::LATEX_BIBINDENT),
             ];
             for (name, reg) in latex_dimens {
                 let id = self.interner.intern(name);
@@ -77,20 +81,29 @@ impl<'a> TexVm<'a> {
                 ("floatsep", SkipReg::LATEX_FLOATSEP),
                 ("textfloatsep", SkipReg::LATEX_TEXTFLOATSEP),
                 ("intextsep", SkipReg::LATEX_INTEXTSEP),
-                ("dblfloatsep", SkipReg::LATEX_FLOATSEP),
-                ("dbltextfloatsep", SkipReg::LATEX_TEXTFLOATSEP),
+                ("dblfloatsep", SkipReg::LATEX_DBLFLOATSEP),
+                ("dbltextfloatsep", SkipReg::LATEX_DBLTEXTFLOATSEP),
                 ("abovecaptionskip", SkipReg::LATEX_ABOVECAPTIONSKIP),
                 ("belowcaptionskip", SkipReg::LATEX_BELOWCAPTIONSKIP),
                 ("itemsep", SkipReg::LATEX_ITEMSEP),
                 ("topsep", SkipReg::LATEX_TOPSEP),
-                ("partopsep", SkipReg::LATEX_MISC_SKIP),
-                ("parsep", SkipReg::LATEX_MISC_SKIP),
-                ("Urlmuskip", SkipReg::LATEX_MISC_SKIP),
+                ("partopsep", SkipReg::LATEX_PARTOPSEP),
+                ("parsep", SkipReg::LATEX_PARSEP),
+                ("bibsep", SkipReg::LATEX_BIBSEP),
+                ("bibhang", SkipReg::LATEX_BIBHANG),
+                ("algorithmicindent", SkipReg::LATEX_ALGORITHMICINDENT),
+                ("headwidth", SkipReg::LATEX_HEADWIDTH),
             ];
             for (name, reg) in latex_skips {
                 let id = self.interner.intern(name);
                 self.eqtb.set_cs(id, CsBinding::SkipDef(reg as u16), true);
             }
+            let urlmuskip_id = self.interner.intern("Urlmuskip");
+            self.eqtb.set_cs(
+                urlmuskip_id,
+                CsBinding::MuskipDef(MuskipReg::LATEX_URLMUSKIP as u16),
+                true,
+            );
 
             // Standard engine/class/conference conditionals (`ifpdf.sty`, `IEEEtran.cls`, `cvpr.sty`, `acl.sty`)
             for true_if in [
@@ -122,15 +135,36 @@ impl<'a> TexVm<'a> {
             }
 
             for (cname, creg) in [
-                ("interdisplaylinepenalty", CountReg::LATEX_MISC_COUNT),
-                ("secnumdepth", CountReg::LATEX_MISC_COUNT),
-                ("tocdepth", CountReg::LATEX_MISC_COUNT),
-                ("c@secnumdepth", CountReg::LATEX_MISC_COUNT),
-                ("c@tocdepth", CountReg::LATEX_MISC_COUNT),
-                ("bottomnumber", CountReg::LATEX_MISC_COUNT),
-                ("topnumber", CountReg::LATEX_MISC_COUNT),
-                ("totalnumber", CountReg::LATEX_MISC_COUNT),
-                ("dbltopnumber", CountReg::LATEX_MISC_COUNT),
+                ("interdisplaylinepenalty", CountReg::LATEX_INTERDISPLAYLINE_PENALTY),
+                ("secnumdepth", CountReg::LATEX_SECNUMDEPTH),
+                ("tocdepth", CountReg::LATEX_TOCDEPTH),
+                ("c@secnumdepth", CountReg::LATEX_SECNUMDEPTH),
+                ("c@tocdepth", CountReg::LATEX_TOCDEPTH),
+                ("bottomnumber", CountReg::LATEX_BOTTOMNUMBER),
+                ("topnumber", CountReg::LATEX_TOPNUMBER),
+                ("totalnumber", CountReg::LATEX_TOTALNUMBER),
+                ("dbltopnumber", CountReg::LATEX_DBLTOPNUMBER),
+                ("c@bottomnumber", CountReg::LATEX_BOTTOMNUMBER),
+                ("c@topnumber", CountReg::LATEX_TOPNUMBER),
+                ("c@totalnumber", CountReg::LATEX_TOTALNUMBER),
+                ("c@dbltopnumber", CountReg::LATEX_DBLTOPNUMBER),
+                ("c@page", CountReg::PAGE_NO),
+                ("c@section", CountReg::SECTION_NO),
+                ("c@subsection", CountReg::SUBSECTION_NO),
+                ("c@subsubsection", CountReg::SUBSUBSECTION_NO),
+                ("c@paragraph", CountReg::PARAGRAPH_NO),
+                ("c@subparagraph", CountReg::SUBPARAGRAPH_NO),
+                ("c@part", CountReg::PART_NO),
+                ("c@chapter", CountReg::CHAPTER_NO),
+                ("c@equation", CountReg::EQUATION_NO),
+                ("c@figure", CountReg::FIGURE_NO),
+                ("c@table", CountReg::TABLE_NO),
+                ("c@footnote", CountReg::FOOTNOTE_NO),
+                ("c@mpfootnote", CountReg::MPFOOTNOTE_NO),
+                ("c@enumi", CountReg::ENUM_I),
+                ("c@enumii", CountReg::ENUM_II),
+                ("c@enumiii", CountReg::ENUM_III),
+                ("c@enumiv", CountReg::ENUM_IV),
             ] {
                 let id = self.interner.intern(cname);
                 if matches!(self.eqtb.cs(id), CsBinding::Undefined) {
@@ -296,12 +330,19 @@ impl<'a> TexVm<'a> {
                 ("labelitemiii", 0u8, Self::str_to_other_tokens("*", SourceSpan::default())),
                 ("labelitemiv", 0u8, Self::str_to_other_tokens("\u{00b7}", SourceSpan::default())),
                 ("theequation", 0u8, self.tokenize_tex_snippet("\\arabic{equation}", SourceSpan::default())),
+                ("thepart", 0u8, self.tokenize_tex_snippet("\\Roman{part}", SourceSpan::default())),
                 ("thesection", 0u8, self.tokenize_tex_snippet("\\arabic{section}", SourceSpan::default())),
                 ("thesubsection", 0u8, self.tokenize_tex_snippet("\\arabic{section}.\\arabic{subsection}", SourceSpan::default())),
+                ("thesubsubsection", 0u8, self.tokenize_tex_snippet("\\arabic{section}.\\arabic{subsection}.\\arabic{subsubsection}", SourceSpan::default())),
                 ("thefigure", 0u8, self.tokenize_tex_snippet("\\arabic{figure}", SourceSpan::default())),
                 ("thetable", 0u8, self.tokenize_tex_snippet("\\arabic{table}", SourceSpan::default())),
                 ("thepage", 0u8, self.tokenize_tex_snippet("\\arabic{page}", SourceSpan::default())),
                 ("thefootnote", 0u8, self.tokenize_tex_snippet("\\arabic{footnote}", SourceSpan::default())),
+                ("thempfootnote", 0u8, self.tokenize_tex_snippet("\\alph{mpfootnote}", SourceSpan::default())),
+                ("theenumi", 0u8, self.tokenize_tex_snippet("\\arabic{enumi}", SourceSpan::default())),
+                ("theenumii", 0u8, self.tokenize_tex_snippet("\\alph{enumii}", SourceSpan::default())),
+                ("theenumiii", 0u8, self.tokenize_tex_snippet("\\roman{enumiii}", SourceSpan::default())),
+                ("theenumiv", 0u8, self.tokenize_tex_snippet("\\Alph{enumiv}", SourceSpan::default())),
                 ("figurename", 0u8, Self::str_to_other_tokens("Figure", SourceSpan::default())),
                 ("tablename", 0u8, Self::str_to_other_tokens("Table", SourceSpan::default())),
                 ("refname", 0u8, Self::str_to_other_tokens("References", SourceSpan::default())),
@@ -490,65 +531,65 @@ impl<'a> TexVm<'a> {
                 ("@cclvi", CsBinding::CharDef(256)),
                 ("footins", CsBinding::CharDef(254)),
                 ("topins", CsBinding::CharDef(253)),
-                ("voidb@x", CsBinding::CharDef(3880)),
-                ("strutbox", CsBinding::CharDef(3881)),
-                ("@tempboxa", CsBinding::CharDef(3882)),
-                ("@tempboxb", CsBinding::CharDef(3883)),
-                ("rootbox", CsBinding::CharDef(3884)),
-                ("tmpbox", CsBinding::CharDef(3885)),
+                ("voidb@x", CsBinding::CharDef(BoxReg::LATEX_VOID_BOX as u16)),
+                ("strutbox", CsBinding::CharDef(BoxReg::LATEX_STRUT_BOX as u16)),
+                ("@tempboxa", CsBinding::CharDef(BoxReg::LATEX_TEMPBOX_A as u16)),
+                ("@tempboxb", CsBinding::CharDef(BoxReg::LATEX_TEMPBOX_B as u16)),
+                ("rootbox", CsBinding::CharDef(BoxReg::LATEX_ROOT_BOX as u16)),
+                ("tmpbox", CsBinding::CharDef(BoxReg::LATEX_TMP_BOX as u16)),
                 ("@let@token", CsBinding::Primitive(PrimId::Relax as u16)),
-                ("interfootnotelinepenalty", CsBinding::CountDef(CountReg::LATEX_MISC_COUNT as u16)),
-                ("count@", CsBinding::CountDef(3870)),
-                ("@tempcnta", CsBinding::CountDef(3871)),
-                ("@tempcntb", CsBinding::CountDef(3872)),
-                ("@tempcntc", CsBinding::CountDef(3873)),
-                ("mscount", CsBinding::CountDef(3874)),
+                ("interfootnotelinepenalty", CsBinding::CountDef(CountReg::LATEX_INTERFOOTNOTELINE_PENALTY as u16)),
+                ("count@", CsBinding::CountDef(CountReg::LATEX_COUNT_AT as u16)),
+                ("@tempcnta", CsBinding::CountDef(CountReg::LATEX_TEMPCNT_A as u16)),
+                ("@tempcntb", CsBinding::CountDef(CountReg::LATEX_TEMPCNT_B as u16)),
+                ("@tempcntc", CsBinding::CountDef(CountReg::LATEX_TEMPCNT_C as u16)),
+                ("mscount", CsBinding::CountDef(CountReg::LATEX_MSCOUNT as u16)),
                 ("maxdimen", CsBinding::DimenDef(DimenReg::LATEX_MAXDIMEN as u16)),
                 ("z@", CsBinding::DimenDef(DimenReg::LATEX_ZERO_DIMEN as u16)),
-                ("normallineskiplimit", CsBinding::DimenDef(DimenReg::LATEX_ZERO_DIMEN as u16)),
+                ("normallineskiplimit", CsBinding::DimenDef(DimenReg::LATEX_NORMALLINESKIPLIMIT as u16)),
                 ("p@", CsBinding::DimenDef(DimenReg::LATEX_ONE_PT as u16)),
                 ("jot", CsBinding::DimenDef(DimenReg::LATEX_JOT as u16)),
                 ("arrayrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ARRAYRULEWIDTH as u16)),
-                ("colrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ARRAYRULEWIDTH as u16)),
-                ("dimen@", CsBinding::DimenDef(3870)),
-                ("dimen@i", CsBinding::DimenDef(3871)),
-                ("dimen@ii", CsBinding::DimenDef(3872)),
-                ("@tempdima", CsBinding::DimenDef(3873)),
-                ("@tempdimb", CsBinding::DimenDef(3874)),
-                ("@tempdimc", CsBinding::DimenDef(3875)),
-                ("epsfxsize", CsBinding::DimenDef(3876)),
-                ("epsfysize", CsBinding::DimenDef(3877)),
-                ("epsftsize", CsBinding::DimenDef(3878)),
-                ("epsfrsize", CsBinding::DimenDef(3879)),
-                ("epsfframemargin", CsBinding::DimenDef(3880)),
-                ("epsfframethickness", CsBinding::DimenDef(3881)),
-                ("FBwidth", CsBinding::DimenDef(DimenReg::HSIZE as u16)),
+                ("colrulewidth", CsBinding::DimenDef(DimenReg::LATEX_COLRULEWIDTH as u16)),
+                ("dimen@", CsBinding::DimenDef(DimenReg::LATEX_DIMEN_AT as u16)),
+                ("dimen@i", CsBinding::DimenDef(DimenReg::LATEX_DIMEN_AT_I as u16)),
+                ("dimen@ii", CsBinding::DimenDef(DimenReg::LATEX_DIMEN_AT_II as u16)),
+                ("@tempdima", CsBinding::DimenDef(DimenReg::LATEX_TEMPDIM_A as u16)),
+                ("@tempdimb", CsBinding::DimenDef(DimenReg::LATEX_TEMPDIM_B as u16)),
+                ("@tempdimc", CsBinding::DimenDef(DimenReg::LATEX_TEMPDIM_C as u16)),
+                ("epsfxsize", CsBinding::DimenDef(DimenReg::EPSF_XSIZE as u16)),
+                ("epsfysize", CsBinding::DimenDef(DimenReg::EPSF_YSIZE as u16)),
+                ("epsftsize", CsBinding::DimenDef(DimenReg::EPSF_TSIZE as u16)),
+                ("epsfrsize", CsBinding::DimenDef(DimenReg::EPSF_RSIZE as u16)),
+                ("epsfframemargin", CsBinding::DimenDef(DimenReg::EPSF_FRAMEMARGIN as u16)),
+                ("epsfframethickness", CsBinding::DimenDef(DimenReg::EPSF_FRAMETHICKNESS as u16)),
+                ("FBwidth", CsBinding::DimenDef(DimenReg::LATEX_FBWIDTH as u16)),
                 ("z@skip", CsBinding::SkipDef(SkipReg::LATEX_ZERO_SKIP as u16)),
                 ("smallskipamount", CsBinding::SkipDef(SkipReg::LATEX_SMALLSKIP_AMOUNT as u16)),
                 ("medskipamount", CsBinding::SkipDef(SkipReg::LATEX_MEDSKIP_AMOUNT as u16)),
                 ("bigskipamount", CsBinding::SkipDef(SkipReg::LATEX_BIGSKIP_AMOUNT as u16)),
-                ("normalbaselineskip", CsBinding::SkipDef(SkipReg::BASELINESKIP as u16)),
-                ("normallineskip", CsBinding::SkipDef(SkipReg::LINESKIP as u16)),
-                ("hideskip", CsBinding::SkipDef(SkipReg::LATEX_MISC_SKIP as u16)),
-                ("skip@", CsBinding::SkipDef(3870)),
-                ("@tempskipa", CsBinding::SkipDef(3871)),
-                ("@tempskipb", CsBinding::SkipDef(3872)),
-                ("@tempskipc", CsBinding::SkipDef(3873)),
-                ("muskip@", CsBinding::MuskipDef(3870)),
-                ("toks@", CsBinding::ToksDef(3870)),
-                ("@temptokena", CsBinding::ToksDef(3871)),
-                ("@temptokenb", CsBinding::ToksDef(3872)),
-                ("headline", CsBinding::ToksDef(3873)),
-                ("footline", CsBinding::ToksDef(3874)),
+                ("normalbaselineskip", CsBinding::SkipDef(SkipReg::LATEX_NORMALBASELINESKIP as u16)),
+                ("normallineskip", CsBinding::SkipDef(SkipReg::LATEX_NORMALLINESKIP as u16)),
+                ("hideskip", CsBinding::SkipDef(SkipReg::LATEX_HIDESKIP as u16)),
+                ("skip@", CsBinding::SkipDef(SkipReg::LATEX_SKIP_AT as u16)),
+                ("@tempskipa", CsBinding::SkipDef(SkipReg::LATEX_TEMPSKIP_A as u16)),
+                ("@tempskipb", CsBinding::SkipDef(SkipReg::LATEX_TEMPSKIP_B as u16)),
+                ("@tempskipc", CsBinding::SkipDef(SkipReg::LATEX_TEMPSKIP_C as u16)),
+                ("muskip@", CsBinding::MuskipDef(MuskipReg::LATEX_MUSKIP_AT as u16)),
+                ("toks@", CsBinding::ToksDef(ToksReg::LATEX_TOKS_AT as u16)),
+                ("@temptokena", CsBinding::ToksDef(ToksReg::LATEX_TEMPTOKEN_A as u16)),
+                ("@temptokenb", CsBinding::ToksDef(ToksReg::LATEX_TEMPTOKEN_B as u16)),
+                ("headline", CsBinding::ToksDef(ToksReg::LATEX_HEADLINE as u16)),
+                ("footline", CsBinding::ToksDef(ToksReg::LATEX_FOOTLINE as u16)),
                 ("aclfinaltrue", CsBinding::Primitive(PrimId::Relax as u16)),
                 ("icbfinalcopy", CsBinding::Primitive(PrimId::Relax as u16)),
                 ("draftfalse", CsBinding::Primitive(PrimId::Relax as u16)),
                 ("mathalpha", CsBinding::CharDef(7)),
                 ("reset@font", CsBinding::Primitive(PrimId::SwitchRm as u16)),
                 ("fnmsep", CsBinding::LetChar(',', CatCode::Other)),
-                ("headrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ARRAYRULEWIDTH as u16)),
-                ("footrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ZERO_DIMEN as u16)),
-                ("pgfplotbarwidth", CsBinding::DimenDef(DimenReg::LATEX_JOT as u16)),
+                ("headrulewidth", CsBinding::DimenDef(DimenReg::LATEX_HEADRULEWIDTH as u16)),
+                ("footrulewidth", CsBinding::DimenDef(DimenReg::LATEX_FOOTRULEWIDTH as u16)),
+                ("pgfplotbarwidth", CsBinding::DimenDef(DimenReg::LATEX_PGFPLOTBARWIDTH as u16)),
                 ("ifbtasfinal", CsBinding::Primitive(PrimId::IfTrue as u16)),
             ] {
                 let id = self.interner.intern(bname);
@@ -556,6 +597,271 @@ impl<'a> TexVm<'a> {
                     self.eqtb.set_cs(id, bval, true);
                 }
             }
+
+            // Initialize 10pt standard `article` / kernel / package defaults measured from `pdflatex`.
+            // Note: `LATEX_ODDSIDEMARGIN` and `LATEX_TOPMARGIN` stay 0 until `apply_latex_class_lengths`
+            // runs, because `geometry.rs` treats non-zero values there as explicit preamble overrides.
+            self.init_latex_10pt_defaults();
+        }
+    }
+
+    fn init_latex_10pt_defaults(&mut self) {
+        let sp = Scaled::from_sp;
+        let pt = Scaled::from_pt_int;
+        let glue = |w: i32, st: i32, sh: i32| {
+            GlueSpec::new(Scaled::from_sp(w), Scaled::from_sp(st), Scaled::from_sp(sh))
+        };
+        const PT_SP: i32 = 65_536;
+
+        // Standard LaTeX & package 10pt dimensions (exact sp measured from pdfTeX / size10.clo)
+        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, pt(345), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, pt(62), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADHEIGHT, pt(12), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADSEP, pt(25), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FOOTSKIP, pt(30), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_DOUBLERULESEP, pt(2), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_EXTRAROWHEIGHT, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARWIDTH, pt(65), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARSEP, pt(11), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARPUSH, pt(5), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_UNITLENGTH, Scaled::ONE_PT, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LABELWIDTH, sp(1_310_722), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LABELSEP, pt(5), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGIN, sp(1_638_402), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINI, sp(1_638_402), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINII, pt(22), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIII, sp(1_225_521), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIV, sp(1_114_111), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINV, sp(655_361), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINVI, sp(655_361), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_RIGHTMARGIN, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LISTPARINDENT, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_ITEMINDENT, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FOOTNOTESEP, sp(435_814), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_BIBINDENT, sp(983_041), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEAVYRULEWIDTH, sp(52_430), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LIGHTRULEWIDTH, sp(32_770), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEWIDTH, sp(19_660), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_ABOVERULESEP, sp(112_865), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_BELOWRULESEP, sp(183_407), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_ABOVETOPSEP, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_BELOWBOTTOMSEP, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_DEFAULTADDSPACE, pt(5), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULESEP, pt(2), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEKERN, pt(5), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LTCAPWIDTH, sp(18_945_146), true); // 4in
+        self.eqtb.set_dimen(DimenReg::LATEX_ULDEPTH, Scaled::MAX_DIMEN, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_ALG_THISTLM, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_XYMATRIXCOLSEP, pt(24), true); // 2pc
+        self.eqtb.set_dimen(DimenReg::LATEX_XYMATRIXROWSEP, pt(24), true); // 2pc
+        self.eqtb.set_dimen(DimenReg::LATEX_NORMALLINESKIPLIMIT, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_COLRULEWIDTH, sp(26_214), true); // 0.4pt
+        self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, pt(345), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADRULEWIDTH, sp(26_214), true); // 0.4pt
+        self.eqtb.set_dimen(DimenReg::LATEX_FOOTRULEWIDTH, Scaled::ZERO, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_PGFPLOTBARWIDTH, pt(3), true);
+
+        // Standard LaTeX & package 10pt skips
+        self.eqtb.set_skip(SkipReg::LATEX_FLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_TEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_INTEXTSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_DBLFLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_DBLTEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_ABOVECAPTIONSKIP, GlueSpec::fixed(pt(10)), true);
+        self.eqtb.set_skip(SkipReg::LATEX_BELOWCAPTIONSKIP, GlueSpec::ZERO, true);
+        self.eqtb.set_skip(SkipReg::LATEX_ITEMSEP, glue(4 * PT_SP, 2 * PT_SP, PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_TOPSEP, glue(8 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_PARTOPSEP, glue(2 * PT_SP, PT_SP, PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_PARSEP, glue(4 * PT_SP, 2 * PT_SP, PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_BIBSEP, glue(8 * PT_SP, 4 * PT_SP, 2 * PT_SP), true);
+        self.eqtb.set_skip(SkipReg::LATEX_BIBHANG, GlueSpec::fixed(sp(655_361)), true);
+        self.eqtb.set_skip(SkipReg::LATEX_ALGORITHMICINDENT, GlueSpec::fixed(sp(655_361)), true);
+        self.eqtb.set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(pt(345)), true);
+        self.eqtb.set_skip(SkipReg::LATEX_NORMALBASELINESKIP, GlueSpec::fixed(pt(12)), true);
+        self.eqtb.set_skip(SkipReg::LATEX_NORMALLINESKIP, GlueSpec::fixed(Scaled::ONE_PT), true);
+        self.eqtb.set_skip(
+            SkipReg::LATEX_HIDESKIP,
+            GlueSpec {
+                width: pt(-1000),
+                stretch: Scaled::ONE_PT,
+                stretch_order: GlueOrder::Fill,
+                shrink: Scaled::ZERO,
+                shrink_order: GlueOrder::Normal,
+            },
+            true,
+        );
+
+        // Standard LaTeX integer parameters & class counters (`article.cls` / `latex.ltx`)
+        self.eqtb.set_count(CountReg::LATEX_INTERDISPLAYLINE_PENALTY, 100, true);
+        self.eqtb.set_count(CountReg::LATEX_INTERFOOTNOTELINE_PENALTY, 100, true);
+        self.eqtb.set_count(CountReg::LATEX_SECNUMDEPTH, 3, true);
+        self.eqtb.set_count(CountReg::LATEX_TOCDEPTH, 3, true);
+        self.eqtb.set_count(CountReg::LATEX_BOTTOMNUMBER, 1, true);
+        self.eqtb.set_count(CountReg::LATEX_TOPNUMBER, 2, true);
+        self.eqtb.set_count(CountReg::LATEX_TOTALNUMBER, 3, true);
+        self.eqtb.set_count(CountReg::LATEX_DBLTOPNUMBER, 2, true);
+    }
+
+    /// Idempotently applies `size10.clo` / `size11.clo` / `size12.clo` + `article.cls` lengths
+    /// and skips according to `CountReg::CLASS_PT` (and `CountReg::COLUMN_COUNT`), using exact
+    /// scaled-point values measured from `pdflatex`, and syncs `\linewidth` / `\headwidth` / `\FBwidth`.
+    #[allow(dead_code)]
+    pub(in crate::vm) fn apply_latex_class_lengths(&mut self) {
+        let sp = Scaled::from_sp;
+        let pt = Scaled::from_pt_int;
+        let glue = |w: i32, st: i32, sh: i32| {
+            GlueSpec::new(Scaled::from_sp(w), Scaled::from_sp(st), Scaled::from_sp(sh))
+        };
+        const PT_SP: i32 = 65_536;
+        const HALF_PT: i32 = 32_768;
+
+        let class_pt = self.eqtb.count(CountReg::CLASS_PT);
+        let twocol = self.eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADHEIGHT, pt(12), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADSEP, pt(25), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FOOTSKIP, pt(30), true);
+
+        match class_pt {
+            11 => {
+                let (odd, even) = if twocol { (0, 0) } else { (54, 55) };
+                self.eqtb.set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, pt(odd), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, pt(even), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_TOPMARGIN, pt(21), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARWIDTH, pt(if twocol { 4 } else { 59 }), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARSEP, pt(10), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARPUSH, pt(5), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_FOOTNOTESEP, sp(504_627), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BIBINDENT, sp(1_076_431), true);
+                let lmi = if twocol { 1_435_242 } else { 1_794_052 };
+                let ls = 358_810;
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELSEP, sp(ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINI, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGIN, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELWIDTH, sp(lmi - ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINII, sp(1_578_764), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIII, sp(1_341_947), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIV, sp(1_219_953), true);
+                let lmv = if twocol { 358_810 } else { 717_621 };
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINV, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINVI, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_HEAVYRULEWIDTH, sp(57_410), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LIGHTRULEWIDTH, sp(35_883), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEWIDTH, sp(21_527), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_ABOVERULESEP, sp(123_587), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BELOWRULESEP, sp(200_831), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_DEFAULTADDSPACE, sp(358_810), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEKERN, sp(358_810), true);
+                self.eqtb.set_skip(SkipReg::LATEX_NORMALBASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(13.6)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_FLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_INTEXTSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLFLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLTEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TOPSEP, glue(9 * PT_SP, 3 * PT_SP, 5 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARTOPSEP, glue(3 * PT_SP, PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARSEP, glue(4 * PT_SP + HALF_PT, 2 * PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ITEMSEP, glue(4 * PT_SP + HALF_PT, 2 * PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBSEP, glue(9 * PT_SP, 4 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBHANG, GlueSpec::fixed(sp(717_621)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ALGORITHMICINDENT, GlueSpec::fixed(sp(717_621)), true);
+            }
+            12 => {
+                let (odd, even) = if twocol { (0, 0) } else { (39, 40) };
+                self.eqtb.set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, pt(odd), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, pt(even), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_TOPMARGIN, pt(17), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARWIDTH, pt(if twocol { 4 } else { 44 }), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARSEP, pt(10), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARPUSH, pt(7), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_FOOTNOTESEP, sp(550_502), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BIBINDENT, sp(1_155_060), true);
+                let lmi = if twocol { 1_540_080 } else { 1_925_100 };
+                let ls = 385_020;
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELSEP, sp(ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINI, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGIN, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELWIDTH, sp(lmi - ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINII, sp(1_694_085), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIII, sp(1_439_971), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIV, sp(1_309_065), true);
+                let lmv = if twocol { 385_020 } else { 770_040 };
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINV, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINVI, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_HEAVYRULEWIDTH, sp(61_604), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LIGHTRULEWIDTH, sp(38_504), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEWIDTH, sp(23_100), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_ABOVERULESEP, sp(135_439), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BELOWRULESEP, sp(220_089), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_DEFAULTADDSPACE, sp(385_020), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEKERN, sp(385_020), true);
+                self.eqtb.set_skip(SkipReg::LATEX_NORMALBASELINESKIP, GlueSpec::fixed(Scaled::from_pt_f64(14.5)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_FLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_INTEXTSEP, glue(14 * PT_SP, 4 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLFLOATSEP, glue(14 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLTEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TOPSEP, glue(10 * PT_SP, 4 * PT_SP, 6 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARTOPSEP, glue(3 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARSEP, glue(5 * PT_SP, 2 * PT_SP + HALF_PT, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ITEMSEP, glue(5 * PT_SP, 2 * PT_SP + HALF_PT, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBSEP, glue(10 * PT_SP, 5 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBHANG, GlueSpec::fixed(sp(770_040)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ALGORITHMICINDENT, GlueSpec::fixed(sp(770_040)), true);
+            }
+            _ => {
+                let (odd, even) = if twocol { (0, 0) } else { (62, 62) };
+                self.eqtb.set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, pt(odd), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, pt(even), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_TOPMARGIN, pt(16), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARWIDTH, pt(if twocol { 4 } else { 65 }), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARSEP, pt(if twocol { 10 } else { 11 }), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_MARGINPARPUSH, pt(5), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_FOOTNOTESEP, sp(435_814), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BIBINDENT, sp(983_041), true);
+                let lmi = if twocol { 1_310_722 } else { 1_638_402 };
+                let ls = 5 * PT_SP;
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELSEP, sp(ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINI, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGIN, sp(lmi), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LABELWIDTH, sp(lmi - ls), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINII, pt(22), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIII, sp(1_225_521), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINIV, sp(1_114_111), true);
+                let lmv = if twocol { 5 * PT_SP } else { 655_361 };
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINV, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LEFTMARGINVI, sp(lmv), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_HEAVYRULEWIDTH, sp(52_430), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_LIGHTRULEWIDTH, sp(32_770), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEWIDTH, sp(19_660), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_ABOVERULESEP, sp(112_865), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_BELOWRULESEP, sp(183_407), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_DEFAULTADDSPACE, pt(5), true);
+                self.eqtb.set_dimen(DimenReg::LATEX_CMIDRULEKERN, pt(5), true);
+                self.eqtb.set_skip(SkipReg::LATEX_NORMALBASELINESKIP, GlueSpec::fixed(pt(12)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_FLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_INTEXTSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLFLOATSEP, glue(12 * PT_SP, 2 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_DBLTEXTFLOATSEP, glue(20 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_TOPSEP, glue(8 * PT_SP, 2 * PT_SP, 4 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARTOPSEP, glue(2 * PT_SP, PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_PARSEP, glue(4 * PT_SP, 2 * PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ITEMSEP, glue(4 * PT_SP, 2 * PT_SP, PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBSEP, glue(8 * PT_SP, 4 * PT_SP, 2 * PT_SP), true);
+                self.eqtb.set_skip(SkipReg::LATEX_BIBHANG, GlueSpec::fixed(sp(655_361)), true);
+                self.eqtb.set_skip(SkipReg::LATEX_ALGORITHMICINDENT, GlueSpec::fixed(sp(655_361)), true);
+            }
+        }
+
+        let hsize = self.eqtb.dimen(DimenReg::HSIZE);
+        if hsize.sp() > 0 {
+            self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, hsize, true);
+        }
+        let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+        if full_tw.sp() > 0 {
+            self.eqtb.set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(full_tw), true);
+            self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, full_tw, true);
         }
     }
 
@@ -871,5 +1177,56 @@ impl<'a> TexVm<'a> {
         ]
         .iter()
         .any(|p| name.starts_with(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferritex_vfs::MemoryVfs;
+
+    #[test]
+    fn apply_latex_class_lengths_matches_pdflatex_and_is_idempotent() {
+        let vfs = MemoryVfs::new();
+        let mut fonts = FontSystem::load_from_vfs(&vfs);
+        let mut hyphen = HyphenationDict::new();
+        let mut interner = SymbolInterner::new();
+        let mut macros = MacroArena::new();
+        let mut vm = TexVm::new(
+            Eqtb::new(),
+            &mut interner,
+            &mut macros,
+            &mut fonts,
+            &mut hyphen,
+            &vfs,
+        );
+
+        for (pt_opt, exp_odd, exp_lmi, exp_fnsep, exp_topsep_w) in [
+            (10, 62, 1_638_402, 435_814, 8 * 65_536),
+            (11, 54, 1_794_052, 504_627, 9 * 65_536),
+            (12, 39, 1_925_100, 550_502, 10 * 65_536),
+        ] {
+            vm.eqtb.set_count(CountReg::CLASS_PT, pt_opt, true);
+            vm.apply_latex_class_lengths();
+            let h1 = vm.eqtb.state_hash();
+            vm.apply_latex_class_lengths();
+            assert_eq!(vm.eqtb.state_hash(), h1, "must be idempotent at {pt_opt}pt");
+            assert_eq!(
+                vm.eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN),
+                Scaled::from_pt_int(exp_odd)
+            );
+            assert_eq!(
+                vm.eqtb.dimen(DimenReg::LATEX_LEFTMARGINI),
+                Scaled::from_sp(exp_lmi)
+            );
+            assert_eq!(
+                vm.eqtb.dimen(DimenReg::LATEX_FOOTNOTESEP),
+                Scaled::from_sp(exp_fnsep)
+            );
+            assert_eq!(
+                vm.eqtb.skip(SkipReg::LATEX_TOPSEP).width,
+                Scaled::from_sp(exp_topsep_w)
+            );
+        }
     }
 }

@@ -2117,12 +2117,12 @@ $\xymatrix{ X \ar[r]^{f} & Y \ar[d]_{g} \\ U & V } \Hat{x} \Big{\langle} z \Big{
         assert!(out.contains("A B|"), "got: {out}");
         assert_eq!(math_count, 1);
 
-        // Verify checkpointed Eqtb preserves packed allocator state in CountReg::NEXT_ALLOC_REG.
+        // Verify checkpointed Eqtb preserves allocator cursor state in CountReg::NEXT_ALLOC_COUNT.
         let ckpt = checkpoint_eqtb.expect("captured Eqtb checkpoint");
-        assert!(ckpt.count(CountReg::NEXT_ALLOC_REG) > 3500);
+        assert!(ckpt.count(CountReg::NEXT_ALLOC_COUNT) > CountReg::ALLOC_BASE as i32);
         assert_eq!(
-            ckpt.count(CountReg::NEXT_ALLOC_REG),
-            vm.eqtb.count(CountReg::NEXT_ALLOC_REG)
+            ckpt.count(CountReg::NEXT_ALLOC_COUNT),
+            vm.eqtb.count(CountReg::NEXT_ALLOC_COUNT)
         );
     }
 
@@ -2196,9 +2196,9 @@ $\begin{array}{cc} a & b \\ \cline{1-2} c & d \end{array}$
         // 144 bp = 144.54 pt, 72 bp = 72.27 pt
         assert!((w.to_pt_f64() - 144.54).abs() < 0.1, "w={}", w.to_pt_f64());
         assert!((h.to_pt_f64() - 72.27).abs() < 0.1, "h={}", h.to_pt_f64());
-        assert_eq!(vm.eqtb.dimen(3873), Scaled::from_pt_int(15));
-        assert_eq!(vm.eqtb.dimen(3874), Scaled::from_pt_int(25));
-        assert_eq!(vm.eqtb.dimen(3870), Scaled::from_pt_int(40));
+        assert_eq!(vm.eqtb.dimen(DimenReg::LATEX_TEMPDIM_A), Scaled::from_pt_int(15));
+        assert_eq!(vm.eqtb.dimen(DimenReg::LATEX_TEMPDIM_B), Scaled::from_pt_int(25));
+        assert_eq!(vm.eqtb.dimen(DimenReg::LATEX_DIMEN_AT), Scaled::from_pt_int(40));
         assert!(maketitle_author.contains("alice@stat.org"), "author={maketitle_author}");
         assert!(out.contains("Wave4Title|"), "out={out}");
         assert!(out.contains("SUB_OK|"), "out={out}");

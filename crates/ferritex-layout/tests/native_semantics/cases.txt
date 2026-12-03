@@ -1,0 +1,434 @@
+=== latex_length_defaults_10pt
+\documentclass[10pt]{article}
+\makeatletter
+\begin{document}
+\typeout{>> DEF_textwidth=\the\textwidth}
+\typeout{>> DEF_linewidth=\the\linewidth}
+\typeout{>> DEF_columnwidth=\the\columnwidth}
+\typeout{>> DEF_columnsep=\the\columnsep}
+\typeout{>> DEF_columnseprule=\the\columnseprule}
+\typeout{>> DEF_textheight=\the\textheight}
+\typeout{>> DEF_paperwidth=\the\paperwidth}
+\typeout{>> DEF_paperheight=\the\paperheight}
+\typeout{>> DEF_evensidemargin=\the\evensidemargin}
+\typeout{>> DEF_headheight=\the\headheight}
+\typeout{>> DEF_headsep=\the\headsep}
+\typeout{>> DEF_footskip=\the\footskip}
+\typeout{>> DEF_tabcolsep=\the\tabcolsep}
+\typeout{>> DEF_arraycolsep=\the\arraycolsep}
+\typeout{>> DEF_fboxsep=\the\fboxsep}
+\typeout{>> DEF_fboxrule=\the\fboxrule}
+\typeout{>> DEF_doublerulesep=\the\doublerulesep}
+\typeout{>> DEF_marginparwidth=\the\marginparwidth}
+\typeout{>> DEF_marginparsep=\the\marginparsep}
+\typeout{>> DEF_marginparpush=\the\marginparpush}
+\typeout{>> DEF_unitlength=\the\unitlength}
+\typeout{>> DEF_labelwidth=\the\labelwidth}
+\typeout{>> DEF_labelsep=\the\labelsep}
+\typeout{>> DEF_leftmargin=\the\leftmargin}
+\typeout{>> DEF_leftmargini=\the\leftmargini}
+\typeout{>> DEF_leftmarginii=\the\leftmarginii}
+\typeout{>> DEF_leftmarginiii=\the\leftmarginiii}
+\typeout{>> DEF_leftmarginiv=\the\leftmarginiv}
+\typeout{>> DEF_leftmarginv=\the\leftmarginv}
+\typeout{>> DEF_leftmarginvi=\the\leftmarginvi}
+\typeout{>> DEF_rightmargin=\the\rightmargin}
+\typeout{>> DEF_listparindent=\the\listparindent}
+\typeout{>> DEF_itemindent=\the\itemindent}
+\typeout{>> DEF_parindent=\the\parindent}
+\typeout{>> DEF_footnotesep=\the\footnotesep}
+\typeout{>> DEF_bibindent=\the\bibindent}
+\typeout{>> DEF_maxdimen=\the\maxdimen}
+\typeout{>> DEF_jot=\the\jot}
+\typeout{>> DEF_arrayrulewidth=\the\arrayrulewidth}
+\typeout{>> DEF_lineskiplimit=\the\lineskiplimit}
+\typeout{>> DEF_normallineskiplimit=\the\normallineskiplimit}
+\typeout{>> DEF_baselineskip=\the\baselineskip}
+\typeout{>> DEF_normalbaselineskip=\the\normalbaselineskip}
+\typeout{>> DEF_lineskip=\the\lineskip}
+\typeout{>> DEF_normallineskip=\the\normallineskip}
+\typeout{>> DEF_parskip=\the\parskip}
+\typeout{>> DEF_topskip=\the\topskip}
+\typeout{>> DEF_floatsep=\the\floatsep}
+\typeout{>> DEF_textfloatsep=\the\textfloatsep}
+\typeout{>> DEF_intextsep=\the\intextsep}
+\typeout{>> DEF_dblfloatsep=\the\dblfloatsep}
+\typeout{>> DEF_dbltextfloatsep=\the\dbltextfloatsep}
+\typeout{>> DEF_abovecaptionskip=\the\abovecaptionskip}
+\typeout{>> DEF_belowcaptionskip=\the\belowcaptionskip}
+\typeout{>> DEF_itemsep=\the\itemsep}
+\typeout{>> DEF_topsep=\the\topsep}
+\typeout{>> DEF_partopsep=\the\partopsep}
+\typeout{>> DEF_parsep=\the\parsep}
+\typeout{>> DEF_smallskipamount=\the\smallskipamount}
+\typeout{>> DEF_medskipamount=\the\medskipamount}
+\typeout{>> DEF_bigskipamount=\the\bigskipamount}
+\typeout{>> DEF_hideskip=\the\hideskip}
+\typeout{>> DEF_abovedisplayskip=\the\abovedisplayskip}
+\typeout{>> DEF_belowdisplayskip=\the\belowdisplayskip}
+\typeout{>> DEF_abovedisplayshortskip=\the\abovedisplayshortskip}
+\typeout{>> DEF_belowdisplayshortskip=\the\belowdisplayshortskip}
+\typeout{>> DEF_interdisplaylinepenalty=\the\interdisplaylinepenalty}
+\typeout{>> DEF_interfootnotelinepenalty=\the\interfootnotelinepenalty}
+\end{document}
+
+=== package_length_defaults_10pt
+\documentclass[10pt]{article}
+\usepackage{array,booktabs,longtable,ulem,url,natbib,algorithmic}
+\begin{document}
+\typeout{>> PKG_extrarowheight=\the\extrarowheight}
+\typeout{>> PKG_heavyrulewidth=\the\heavyrulewidth}
+\typeout{>> PKG_lightrulewidth=\the\lightrulewidth}
+\typeout{>> PKG_cmidrulewidth=\the\cmidrulewidth}
+\typeout{>> PKG_aboverulesep=\the\aboverulesep}
+\typeout{>> PKG_belowrulesep=\the\belowrulesep}
+\typeout{>> PKG_abovetopsep=\the\abovetopsep}
+\typeout{>> PKG_belowbottomsep=\the\belowbottomsep}
+\typeout{>> PKG_defaultaddspace=\the\defaultaddspace}
+\typeout{>> PKG_cmidrulesep=\the\cmidrulesep}
+\typeout{>> PKG_cmidrulekern=\the\cmidrulekern}
+\typeout{>> PKG_LTcapwidth=\the\LTcapwidth}
+\typeout{>> PKG_ULdepth=\the\ULdepth}
+\typeout{>> PKG_bibsep=\the\bibsep}
+\typeout{>> PKG_bibhang=\the\bibhang}
+\typeout{>> PKG_algorithmicindent=\the\algorithmicindent}
+\typeout{>> PKG_Urlmuskip=\the\Urlmuskip}
+\end{document}
+
+=== latex_length_independence_and_arithmetic
+\documentclass[10pt]{article}
+\usepackage{array,booktabs,longtable,ulem,url,natbib,fancyhdr,algorithmic}
+\begin{document}
+\setlength{\unitlength}{5pt}
+\setlength{\leftmargin}{20pt}
+\setlength{\marginparwidth}{33pt}
+\typeout{>> PROBE1_unitlength=\the\unitlength}
+\typeout{>> PROBE1_leftmargin=\the\leftmargin}
+\typeout{>> PROBE1_marginparwidth=\the\marginparwidth}
+\typeout{>> PROBE1_labelsep=\the\labelsep}
+\setlength{\doublerulesep}{1.25pt}
+\setlength{\extrarowheight}{2.5pt}
+\setlength{\marginparsep}{13.5pt}
+\setlength{\marginparpush}{6.5pt}
+\setlength{\labelwidth}{27pt}
+\setlength{\labelsep}{7.5pt}
+\setlength{\rightmargin}{14pt}
+\setlength{\listparindent}{9pt}
+\setlength{\itemindent}{4.5pt}
+\setlength{\algorithmicindent}{16pt}
+\setlength{\heavyrulewidth}{1.1pt}
+\setlength{\lightrulewidth}{0.6pt}
+\setlength{\cmidrulewidth}{0.35pt}
+\setlength{\aboverulesep}{2.1pt}
+\setlength{\belowrulesep}{3.2pt}
+\setlength{\abovetopsep}{1.4pt}
+\setlength{\belowbottomsep}{1.8pt}
+\setlength{\defaultaddspace}{6.2pt}
+\setlength{\cmidrulesep}{2.7pt}
+\setlength{\cmidrulekern}{4.3pt}
+\setlength{\ULdepth}{3.9pt}
+\setlength{\bibhang}{19pt}
+\setlength{\bibindent}{21pt}
+\setlength{\bibsep}{4pt plus 1.5pt minus 0.5pt}
+\setlength{\LTcapwidth}{250pt}
+\setlength{\headwidth}{310pt}
+\setlength{\linewidth}{295pt}
+\setlength{\columnwidth}{333pt}
+\setlength{\floatsep}{11pt plus 1pt minus 1pt}
+\setlength{\dblfloatsep}{15pt plus 3pt minus 2pt}
+\setlength{\textfloatsep}{19pt plus 2pt minus 3pt}
+\setlength{\dbltextfloatsep}{23pt plus 4pt minus 5pt}
+\setlength{\partopsep}{3.5pt plus 1pt minus 0.5pt}
+\setlength{\parsep}{5.5pt plus 2pt minus 1pt}
+\Urlmuskip=0mu plus 3mu
+\addtolength{\unitlength}{2.5pt}
+\addtolength{\marginparwidth}{-3pt}
+\addtolength{\partopsep}{1.5pt}
+\addtolength{\bibsep}{2pt}
+\typeout{>> IND_unitlength=\the\unitlength}
+\typeout{>> IND_leftmargin=\the\leftmargin}
+\typeout{>> IND_marginparwidth=\the\marginparwidth}
+\typeout{>> IND_doublerulesep=\the\doublerulesep}
+\typeout{>> IND_extrarowheight=\the\extrarowheight}
+\typeout{>> IND_marginparsep=\the\marginparsep}
+\typeout{>> IND_marginparpush=\the\marginparpush}
+\typeout{>> IND_labelwidth=\the\labelwidth}
+\typeout{>> IND_labelsep=\the\labelsep}
+\typeout{>> IND_rightmargin=\the\rightmargin}
+\typeout{>> IND_listparindent=\the\listparindent}
+\typeout{>> IND_itemindent=\the\itemindent}
+\typeout{>> IND_algorithmicindent=\the\algorithmicindent}
+\typeout{>> IND_heavyrulewidth=\the\heavyrulewidth}
+\typeout{>> IND_lightrulewidth=\the\lightrulewidth}
+\typeout{>> IND_cmidrulewidth=\the\cmidrulewidth}
+\typeout{>> IND_aboverulesep=\the\aboverulesep}
+\typeout{>> IND_belowrulesep=\the\belowrulesep}
+\typeout{>> IND_abovetopsep=\the\abovetopsep}
+\typeout{>> IND_belowbottomsep=\the\belowbottomsep}
+\typeout{>> IND_defaultaddspace=\the\defaultaddspace}
+\typeout{>> IND_cmidrulesep=\the\cmidrulesep}
+\typeout{>> IND_cmidrulekern=\the\cmidrulekern}
+\typeout{>> IND_ULdepth=\the\ULdepth}
+\typeout{>> IND_bibhang=\the\bibhang}
+\typeout{>> IND_bibindent=\the\bibindent}
+\typeout{>> IND_bibsep=\the\bibsep}
+\typeout{>> IND_LTcapwidth=\the\LTcapwidth}
+\typeout{>> IND_headwidth=\the\headwidth}
+\typeout{>> IND_linewidth=\the\linewidth}
+\typeout{>> IND_columnwidth=\the\columnwidth}
+\typeout{>> IND_textwidth=\the\textwidth}
+\typeout{>> IND_floatsep=\the\floatsep}
+\typeout{>> IND_dblfloatsep=\the\dblfloatsep}
+\typeout{>> IND_textfloatsep=\the\textfloatsep}
+\typeout{>> IND_dbltextfloatsep=\the\dbltextfloatsep}
+\typeout{>> IND_partopsep=\the\partopsep}
+\typeout{>> IND_parsep=\the\parsep}
+\typeout{>> IND_Urlmuskip=\the\Urlmuskip}
+\noindent\parbox{120pt}{\typeout{>> PARBOX_linewidth=\the\linewidth}\typeout{>> PARBOX_LTcapwidth=\the\LTcapwidth}x}
+\typeout{>> AFTER_PARBOX_linewidth=\the\linewidth}
+\end{document}
+
+=== etex_high_user_regs_and_allocators
+\documentclass{article}
+\usepackage{amsmath,epsf,url}
+\makeatletter
+\begin{document}
+\dimen3500=11pt
+\dimen3600=22pt
+\dimen3870=33pt
+\dimen3873=44pt
+\dimen3875=55pt
+\dimen3900=66pt
+\dimen4095=77pt
+\count3500=101
+\count3600=202
+\count3870=303
+\count3873=404
+\count4095=505
+\skip3600=8pt plus 2pt minus 1pt
+\skip3870=9pt plus 3pt
+\muskip3870=5mu plus 2mu
+\toks3600={alpha3600}
+\toks3870={beta3870}
+\setbox3882=\hbox{UserBox3882}
+\newdimen\udimA
+\newdimen\udimB
+\newlength{\ulenA}
+\newlength{\ulenB}
+\newcount\ucntA
+\newcount\ucntB
+\newskip\uskipA
+\newmuskip\umuskipA
+\newtoks\utoksA
+\newbox\uboxA
+\newsavebox{\usboxA}
+\udimA=105pt
+\udimB=205pt
+\setlength{\ulenA}{15pt plus 4pt minus 1pt}
+\setlength{\ulenB}{25pt}
+\ucntA=777
+\ucntB=888
+\uskipA=12pt plus 5pt
+\umuskipA=7mu minus 1mu
+\utoksA={customToks}
+\setbox\uboxA=\hbox{WWWW}
+\sbox{\usboxA}{MMMMMM}
+\dimen@=13pt
+\@tempdima=17pt
+\@tempdimb=19pt
+\@tempdimc=23pt
+\count@=31
+\@tempcnta=37
+\@tempcntb=41
+\skip@=6pt plus 1pt
+\@tempskipa=7pt minus 2pt
+\@tempskipb=8pt plus 3pt
+\Urlmuskip=3mu
+\toks@={scratchToks}
+\@temptokena={tempTokA}
+\setbox\@tempboxa=\hbox{WW}
+\epsfxsize=29pt
+\epsfysize=31pt
+\typeout{>> ETEX_d3500=\the\dimen3500}
+\typeout{>> ETEX_d3600=\the\dimen3600}
+\typeout{>> ETEX_d3870=\the\dimen3870}
+\typeout{>> ETEX_d3873=\the\dimen3873}
+\typeout{>> ETEX_d3875=\the\dimen3875}
+\typeout{>> ETEX_d3900=\the\dimen3900}
+\typeout{>> ETEX_d4095=\the\dimen4095}
+\typeout{>> ETEX_c3500=\the\count3500}
+\typeout{>> ETEX_c3600=\the\count3600}
+\typeout{>> ETEX_c3870=\the\count3870}
+\typeout{>> ETEX_c3873=\the\count3873}
+\typeout{>> ETEX_c4095=\the\count4095}
+\typeout{>> ETEX_s3600=\the\skip3600}
+\typeout{>> ETEX_s3870=\the\skip3870}
+\typeout{>> ETEX_m3870=\the\muskip3870}
+\typeout{>> ETEX_t3600=\the\toks3600}
+\typeout{>> ETEX_t3870=\the\toks3870}
+\typeout{>> ETEX_b3882=\the\wd3882}
+\typeout{>> ALLOC_udimA=\the\udimA}
+\typeout{>> ALLOC_udimB=\the\udimB}
+\typeout{>> ALLOC_ulenA=\the\ulenA}
+\typeout{>> ALLOC_ulenB=\the\ulenB}
+\typeout{>> ALLOC_ucntA=\the\ucntA}
+\typeout{>> ALLOC_ucntB=\the\ucntB}
+\typeout{>> ALLOC_uskipA=\the\uskipA}
+\typeout{>> ALLOC_umuskipA=\the\umuskipA}
+\typeout{>> ALLOC_utoksA=\the\utoksA}
+\typeout{>> ALLOC_uboxA=\the\wd\uboxA}
+\typeout{>> ALLOC_usboxA=\the\wd\usboxA}
+\typeout{>> KRN_dimen_at=\the\dimen@}
+\typeout{>> KRN_tempdima=\the\@tempdima}
+\typeout{>> KRN_tempdimb=\the\@tempdimb}
+\typeout{>> KRN_tempdimc=\the\@tempdimc}
+\typeout{>> KRN_count_at=\the\count@}
+\typeout{>> KRN_tempcnta=\the\@tempcnta}
+\typeout{>> KRN_tempcntb=\the\@tempcntb}
+\typeout{>> KRN_skip_at=\the\skip@}
+\typeout{>> KRN_tempskipa=\the\@tempskipa}
+\typeout{>> KRN_tempskipb=\the\@tempskipb}
+\typeout{>> KRN_urlmuskip=\the\Urlmuskip}
+\typeout{>> KRN_toks_at=\the\toks@}
+\typeout{>> KRN_temptokena=\the\@temptokena}
+\typeout{>> KRN_tempboxa=\the\wd\@tempboxa}
+\typeout{>> KRN_epsfxsize=\the\epsfxsize}
+\typeout{>> KRN_epsfysize=\the\epsfysize}
+\end{document}
+
+=== latex_counters_and_formatting
+\documentclass{article}
+\newcounter{cntA}
+\newcounter{cntB}
+\newcounter{cntC}
+\begin{document}
+\typeout{>> CNT_def_secnumdepth=\number\value{secnumdepth}}
+\typeout{>> CNT_def_tocdepth=\number\value{tocdepth}}
+\typeout{>> CNT_def_topnumber=\number\value{topnumber}}
+\typeout{>> CNT_def_bottomnumber=\number\value{bottomnumber}}
+\typeout{>> CNT_def_totalnumber=\number\value{totalnumber}}
+\typeout{>> CNT_def_dbltopnumber=\number\value{dbltopnumber}}
+\typeout{>> CNT_def_cntA=\arabic{cntA}}
+\setcounter{cntA}{7}
+\setcounter{cntB}{19}
+\setcounter{cntC}{\value{cntA}}
+\addtocounter{cntA}{5}
+\addtocounter{cntB}{-4}
+\stepcounter{cntC}
+\refstepcounter{cntC}
+\typeout{>> CNT_ops_A=\arabic{cntA}}
+\typeout{>> CNT_ops_B=\arabic{cntB}}
+\typeout{>> CNT_ops_C=\arabic{cntC}}
+\typeout{>> CNT_val_A=\number\value{cntA}}
+\setcounter{cntA}{4}
+\typeout{>> CNT_rom_4=\roman{cntA}|\Roman{cntA}|\alph{cntA}|\Alph{cntA}}
+\setcounter{cntA}{9}
+\typeout{>> CNT_rom_9=\roman{cntA}|\Roman{cntA}|\alph{cntA}|\Alph{cntA}}
+\setcounter{cntA}{14}
+\typeout{>> CNT_rom_14=\roman{cntA}|\Roman{cntA}|\alph{cntA}|\Alph{cntA}}
+\setcounter{cntA}{26}
+\typeout{>> CNT_rom_26=\roman{cntA}|\Roman{cntA}|\alph{cntA}|\Alph{cntA}}
+\setcounter{cntA}{49}
+\typeout{>> CNT_rom_49=\roman{cntA}|\Roman{cntA}}
+\setcounter{cntA}{1999}
+\typeout{>> CNT_rom_1999=\roman{cntA}|\Roman{cntA}}
+\setcounter{section}{3}
+\setcounter{subsection}{2}
+\typeout{>> CNT_thesubsec=\thesubsection}
+\setcounter{enumii}{5}
+\typeout{>> CNT_theenumii=\theenumii}
+\setcounter{cntA}{1}\sbox0{\fnsymbol{cntA}}\typeout{>> CNT_fns1_pos=\ifdim\wd0>0pt 1\else 0\fi}
+\setcounter{cntA}{2}\sbox0{\fnsymbol{cntA}}\typeout{>> CNT_fns2_pos=\ifdim\wd0>0pt 1\else 0\fi}
+\setcounter{cntA}{3}\sbox0{\fnsymbol{cntA}}\typeout{>> CNT_fns3_pos=\ifdim\wd0>0pt 1\else 0\fi}
+\setcounter{cntA}{4}\sbox0{\fnsymbol{cntA}}\typeout{>> CNT_fns4_pos=\ifdim\wd0>0pt 1\else 0\fi}
+\setcounter{cntA}{5}\sbox0{\fnsymbol{cntA}}\typeout{>> CNT_fns5_pos=\ifdim\wd0>0pt 1\else 0\fi}
+\noindent
+\setcounter{cntA}{1}\fnsymbol{cntA}%
+\setcounter{cntA}{2}\fnsymbol{cntA}%
+\setcounter{cntA}{3}\fnsymbol{cntA}%
+\setcounter{cntA}{4}\fnsymbol{cntA}%
+\setcounter{cntA}{5}\fnsymbol{cntA}
+\end{document}
+
+=== box_measurement_sbox_and_settodim
+\documentclass{article}
+\newlength{\measW}
+\newlength{\measH}
+\newlength{\measD}
+\newdimen\dimW
+\newsavebox{\boxA}
+\newsavebox{\boxB}
+\begin{document}
+\settowidth{\measW}{}
+\settoheight{\measH}{}
+\settodepth{\measD}{}
+\typeout{>> MEAS_empty=\the\measW|\the\measH|\the\measD}
+\settowidth{\measW}{WWWWWWWWWW}
+\settoheight{\measH}{WWWWWWWWWW}
+\settodepth{\measD}{WWWWWWWWWW}
+\typeout{>> MEAS_10W=\the\measW|\the\measH|\the\measD}
+\settowidth{\dimW}{fi fl ffi AV To}
+\typeout{>> MEAS_ligkern=\the\dimW}
+\settowidth{\measW}{gjpqy}
+\settoheight{\measH}{gjpqy}
+\settodepth{\measD}{gjpqy}
+\typeout{>> MEAS_desc=\the\measW|\the\measH|\the\measD}
+\settowidth{\measW}{\rule[-3.5pt]{42pt}{15pt}}
+\settoheight{\measH}{\rule[-3.5pt]{42pt}{15pt}}
+\settodepth{\measD}{\rule[-3.5pt]{42pt}{15pt}}
+\typeout{>> MEAS_rule=\the\measW|\the\measH|\the\measD}
+\settowidth{\measW}{$x^2 + y_1$}
+\settoheight{\measH}{$x^2 + y_1$}
+\settodepth{\measD}{$x^2 + y_1$}
+\typeout{>> MEAS_math=\the\measW|\the\measH|\the\measD}
+\sbox{\boxA}{Hello World}
+\savebox{\boxB}[80pt][l]{Pinned}
+\typeout{>> SBOX_A=\the\wd\boxA|\the\ht\boxA|\the\dp\boxA}
+\typeout{>> SBOX_B=\the\wd\boxB|\the\ht\boxB|\the\dp\boxB}
+\sbox0{\usebox{\boxA}\usebox{\boxA}}
+\typeout{>> SBOX_reuse=\the\wd0|\the\wd\boxA}
+\wd\boxA=50pt
+\ht\boxA=12pt
+\dp\boxA=4pt
+\typeout{>> SBOX_mut=\the\wd\boxA|\the\ht\boxA|\the\dp\boxA}
+\end{document}
+
+=== phantom_rule_and_makebox
+\documentclass{article}
+\begin{document}
+\sbox0{AB}
+\typeout{>> BOX_AB=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{A\phantom{WWWWWWWWWW}B}
+\typeout{>> BOX_phantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{A\hphantom{g\rule{20pt}{18pt}}B}
+\typeout{>> BOX_hphantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{A\vphantom{g\rule{20pt}{18pt}}B}
+\typeout{>> BOX_vphantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{A\phantom{X\phantom{YYYY}Z}B}
+\typeout{>> BOX_nested_phantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{A\phantom{}B}
+\typeout{>> BOX_empty_phantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{$x+\phantom{y+z}=w$}
+\typeout{>> BOX_math_phantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{$x+\hphantom{\frac{1}{2}}y$}
+\typeout{>> BOX_math_hphantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{$x+\vphantom{\frac{1}{2}}y$}
+\typeout{>> BOX_math_vphantom=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\rule{25pt}{10pt}}
+\typeout{>> BOX_rule_plain=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\rule[-4pt]{25pt}{10pt}}
+\typeout{>> BOX_rule_lift=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\rule{0pt}{14pt}}
+\typeout{>> BOX_strut_rule=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\makebox[50pt]{abc}}
+\typeout{>> BOX_makebox_c=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\makebox[50pt][l]{abc}}
+\typeout{>> BOX_makebox_l=\the\wd0|\the\ht0|\the\dp0}
+\sbox0{\makebox[50pt][r]{abc}}
+\typeout{>> BOX_makebox_r=\the\wd0|\the\ht0|\the\dp0}
+\noindent A\phantom{WWWWWWWWWW}B\par
+\noindent E\hphantom{g\rule{20pt}{30pt}}F\par
+\noindent G\vphantom{g\rule{20pt}{30pt}}H\par
+\noindent I\phantom{X\phantom{YYYY}Z}J\par
+\noindent M\makebox[60pt][r]{R}N\par
+\end{document}

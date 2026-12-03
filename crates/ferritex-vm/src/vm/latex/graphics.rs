@@ -614,16 +614,16 @@ impl<'a> TexVm<'a> {
             "epsfbox" | "epsffile" => {
                 let _ = self.try_read_bracket_tokens();
                 let f = self.read_braced_or_word_text();
-                let xsz = self.eqtb.dimen(3876);
-                let ysz = self.eqtb.dimen(3877);
+                let xsz = self.eqtb.dimen(DimenReg::EPSF_XSIZE);
+                let ysz = self.eqtb.dimen(DimenReg::EPSF_YSIZE);
                 let mut opts = Vec::new();
                 if xsz.sp() > 0 {
                     opts.push(format!("width={}sp", xsz.sp()));
-                    self.eqtb.set_dimen(3876, Scaled::ZERO, false);
+                    self.eqtb.set_dimen(DimenReg::EPSF_XSIZE, Scaled::ZERO, false);
                 }
                 if ysz.sp() > 0 {
                     opts.push(format!("height={}sp", ysz.sp()));
-                    self.eqtb.set_dimen(3877, Scaled::ZERO, false);
+                    self.eqtb.set_dimen(DimenReg::EPSF_YSIZE, Scaled::ZERO, false);
                 }
                 self.in_hmode_hint = true;
                 return Some(self.build_includegraphics_cmd(&opts.join(","), &f, span));
