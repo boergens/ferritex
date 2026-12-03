@@ -2,6 +2,7 @@
 //! implemented in Rust on top of the TeX VM (see HANDOVER.md).
 
 mod algorithms;
+pub(in crate::vm) mod classes;
 mod document;
 mod environments;
 mod floats;

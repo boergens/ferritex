@@ -155,9 +155,9 @@ pub struct IncrementalEngine {
 }
 
 const LAYOUT_CLASS_REG: usize = 4238;
-const LAYOUT_FLAG_REVTEX_PREPRINT: i32 = 1 << 10;
 const LAYOUT_FLAG_TIMES_FONT: i32 = 1 << 11;
-const LAYOUT_FLAG_CUSTOM_GEOM: i32 = 1 << 12;
+const LAYOUT_FLAG_LATEX_DOC: i32 = 1 << 14;
+const LAYOUT_FLAG_ZERO_ORIGIN: i32 = 1 << 15;
 
 struct SavedVListContext {
     hlist: Vec<HItem>,
@@ -247,23 +247,6 @@ enum MeasuredTableRow {
         height: Scaled,
         depth: Scaled,
     },
-}
-
-#[derive(Default)]
-struct PreambleGeometrySpec {
-    seen: bool,
-    tw_overridden_after: bool,
-    th_overridden_after: bool,
-    left: Option<Scaled>,
-    right: Option<Scaled>,
-    top: Option<Scaled>,
-    bottom: Option<Scaled>,
-    width: Option<Scaled>,
-    height: Option<Scaled>,
-    scale_x: Option<f64>,
-    scale_y: Option<f64>,
-    paper_size: Option<(Scaled, Scaled)>,
-    landscape: bool,
 }
 
 #[cfg(test)]
@@ -957,31 +940,117 @@ Column two text on the same shipped page.
             "spconf two-column mode should place two columns on page 1"
         );
 
-        // 3. geometry.sty left/right/top/bottom options + subsequent \setlength{\textwidth} override.
-        let mut eq = Eqtb::new();
-        eq.set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295), true);
-        eq.set_dimen(DimenReg::PDF_PAGE_HEIGHT, Scaled::from_pt_f64(794.97), true);
-        let geom_pre = br#"\documentclass[12pt]{article}
-\usepackage[left=1in, right=1in, top=1in, bottom=1in]{geometry}
-\begin{document}"#;
-        configure_preamble_layout(geom_pre, &mut eq);
-        let tw_pt = eq.dimen(DimenReg::FULL_TEXTWIDTH).to_pt_f64();
-        let th_pt = eq.dimen(DimenReg::VSIZE).to_pt_f64();
-        assert!((tw_pt - (614.295 - 144.54)).abs() < 0.05, "tw={tw_pt}");
-        assert!((th_pt - (794.97 - 144.54)).abs() < 0.05, "th={th_pt}");
+        // 3. VM-executed geometry.sty options, conditional \iffalse skipping, \input{pre},
+        //    \geometry accumulation, and subsequent \setlength{\textwidth} override.
+        let probe_geom = |vfs: &MemoryVfs, pre: &str| -> HashMap<String, f64> {
+            let doc = format!(
+                "{pre}\n\\begin{{document}}\n\
+                 \\typeout{{G pw=\\the\\paperwidth}}\n\
+                 \\typeout{{G ph=\\the\\paperheight}}\n\
+                 \\typeout{{G tw=\\the\\textwidth}}\n\
+                 \\typeout{{G th=\\the\\textheight}}\n\
+                 \\typeout{{G hs=\\the\\hsize}}\n\
+                 \\typeout{{G cw=\\the\\columnwidth}}\n\
+                 \\typeout{{G cs=\\the\\columnsep}}\n\
+                 \\typeout{{G osm=\\the\\oddsidemargin}}\n\
+                 \\typeout{{G tm=\\the\\topmargin}}\n\
+                 \\typeout{{G pi=\\the\\parindent}}\n\
+                 \\typeout{{G bls=\\the\\baselineskip}}\n\
+                 Body text.\n\\end{{document}}\n"
+            );
+            let mut eng = IncrementalEngine::new(vfs);
+            let upd = eng.compile_cold(doc.as_bytes(), vfs);
+            let mut out = HashMap::new();
+            for line in upd.transcript.log().lines() {
+                if let Some(rest) = line.strip_prefix("G ") {
+                    if let Some((k, v)) = rest.trim().split_once('=') {
+                        let v_head = v.split_whitespace().next().unwrap_or(v);
+                        if let Some(num) = v_head.strip_suffix("pt") {
+                            if let Ok(f) = num.parse::<f64>() {
+                                out.insert(k.to_string(), f);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
 
-        let mut eq2 = Eqtb::new();
-        eq2.set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295), true);
-        eq2.set_dimen(DimenReg::PDF_PAGE_HEIGHT, Scaled::from_pt_f64(794.97), true);
-        eq2.set_dimen(DimenReg::FULL_TEXTWIDTH, Scaled::from_pt_f64(433.62), true);
-        let geom_override = br#"\documentclass[12pt]{article}
-\usepackage[left=3.5cm, right=2cm, top=3.5cm, bottom=3cm]{geometry}
-\setlength{\textwidth}{6in}
-\begin{document}"#;
-        configure_preamble_layout(geom_override, &mut eq2);
-        assert!(
-            (eq2.dimen(DimenReg::FULL_TEXTWIDTH).to_pt_f64() - 433.62).abs() < 0.05,
-            "subsequent \\setlength{{\\textwidth}} must not be overwritten by earlier \\usepackage{{geometry}}"
+        // Regression test for Probe 4: `\iffalse \usepackage[margin=0.5cm]{geometry} \fi`
+        // must NOT alter `article`'s `\hsize = 345.0pt`!
+        let g_iffalse = probe_geom(
+            &vfs,
+            "\\documentclass{article}\n\\iffalse \\usepackage[margin=0.5cm]{geometry} \\fi",
         );
+        assert!((g_iffalse["hs"] - 345.0).abs() < 0.05, "iffalse hsize={:?}", g_iffalse);
+        assert!((g_iffalse["tw"] - 345.0).abs() < 0.05, "iffalse tw={:?}", g_iffalse);
+        assert!((g_iffalse["osm"] - 62.0).abs() < 0.05, "iffalse osm={:?}", g_iffalse);
+
+        // `\input{pre}` containing `\usepackage` and macro-expanded margin works via VM execution.
+        let vfs_inc = MemoryVfs::new();
+        vfs_inc.insert_file(
+            "pre.tex",
+            b"\\newcommand{\\mymarg}{1in}\n\\usepackage[margin=\\mymarg]{geometry}\n".to_vec(),
+        );
+        let g_input = probe_geom(&vfs_inc, "\\documentclass{article}\n\\input{pre}");
+        assert!((g_input["tw"] - 469.755).abs() < 0.05, "input tw={:?}", g_input);
+        assert!((g_input["th"] - 650.43).abs() < 0.05, "input th={:?}", g_input);
+        assert!((g_input["osm"] - 0.0).abs() < 0.05, "input osm={:?}", g_input);
+        assert!((g_input["tm"] - (-37.0)).abs() < 0.05, "input tm={:?}", g_input);
+
+        // Subsequent `\setlength{\textwidth}{6in}` overrides earlier `geometry` width while keeping margins.
+        let g_override = probe_geom(
+            &vfs,
+            "\\documentclass[12pt]{article}\n\
+             \\usepackage[left=3.5cm, right=2cm, top=3.5cm, bottom=3cm]{geometry}\n\
+             \\setlength{\\textwidth}{6in}",
+        );
+        assert!((g_override["tw"] - 433.62).abs() < 0.05, "override tw={:?}", g_override);
+        assert!((g_override["hs"] - 433.62).abs() < 0.05, "override hs={:?}", g_override);
+        assert!((g_override["osm"] - 27.315).abs() < 0.05, "override osm={:?}", g_override);
+        assert!((g_override["th"] - 610.027).abs() < 0.05, "override th={:?}", g_override);
+
+        // `\geometry{...}` accumulation (`a4paper` + `left/right` + `top` only) matches pdflatex.
+        let g_accum = probe_geom(
+            &vfs,
+            "\\documentclass{article}\\usepackage[a4paper]{geometry}\
+             \\geometry{left=3cm,right=2cm}\\geometry{top=2cm}",
+        );
+        assert!((g_accum["pw"] - 597.508).abs() < 0.05, "accum pw={:?}", g_accum);
+        assert!((g_accum["tw"] - 455.244).abs() < 0.05, "accum tw={:?}", g_accum);
+        assert!((g_accum["th"] - 686.735).abs() < 0.05, "accum th={:?}", g_accum);
+
+        // Key class profiles + layout packages match pdflatex within 0.1pt.
+        for (label, pre, exp_tw, exp_th, exp_hs, exp_bls) in [
+            ("article-11pt", "\\documentclass[11pt]{article}", 360.0, 541.40, 360.0, 13.6),
+            ("IEEEtran", "\\documentclass{IEEEtran}", 516.0, 696.0, 252.0, 12.0),
+            ("IEEEtran-conf", "\\documentclass[conference]{IEEEtran}", 516.0, 672.0, 252.0, 12.0),
+            ("ieeeconf", "\\documentclass{ieeeconf}", 505.89, 684.0, 245.718, 12.0),
+            ("revtex4-2-1col", "\\documentclass{revtex4-2}", 510.0, 672.0, 510.0, 11.5),
+            ("revtex4-2-2col", "\\documentclass[twocolumn]{revtex4-2}", 510.0, 672.0, 246.0, 11.5),
+            ("revtex4-2-prep", "\\documentclass[preprint]{revtex4-2}", 468.0, 665.5, 468.0, 21.0),
+            ("acmart-1col", "\\documentclass{acmart}", 430.005, 560.0, 430.005, 13.75),
+            ("acmart-sigconf", "\\documentclass[sigconf]{acmart}", 506.295, 626.0, 241.148, 11.0),
+            ("acmart-sigplan", "\\documentclass[sigplan]{acmart}", 505.89, 646.0, 240.945, 12.0),
+            ("elsarticle-5p", "\\documentclass[5p]{elsarticle}", 522.0, 682.0, 252.0, 12.0),
+            ("svjour3-2col", "\\documentclass[twocolumn]{svjour3}", 495.0, 665.794, 238.964, 12.5),
+            ("aa", "\\documentclass{aa}", 523.531, 705.0, 256.075, 11.0),
+            ("mnras", "\\documentclass{mnras}", 508.0, 682.0, 244.0, 11.0),
+            ("iopart-12pt", "\\documentclass[12pt]{iopart}", 446.4, 672.0, 446.4, 16.0),
+            ("aastex63", "\\documentclass{aastex63}", 513.117, 657.319, 513.117, 12.5),
+            ("icml2020", "\\documentclass{article}\\usepackage{icml2020}", 487.823, 650.43, 234.878, 12.0),
+            ("cvpr", "\\documentclass{article}\\usepackage{cvpr}", 496.856, 641.396, 237.136, 12.0),
+            ("acl2016", "\\documentclass[11pt]{article}\\usepackage{acl2016}", 455.244, 702.783, 219.086, 13.6),
+            ("coling2016", "\\documentclass[11pt]{article}\\usepackage{coling2016}", 455.244, 702.783, 455.244, 13.6),
+            ("interspeech", "\\documentclass[a4paper]{article}\\usepackage{INTERSPEECH2020}", 483.697, 668.640, 227.622, 10.45),
+            ("jheppub", "\\documentclass[a4paper,11pt]{article}\\usepackage{jheppub}", 430.206, 639.323, 430.206, 14.96),
+            ("setspace-12pt", "\\documentclass[12pt]{article}\\usepackage{setspace}\\doublespacing", 390.0, 548.5, 390.0, 23.997),
+        ] {
+            let g = probe_geom(&vfs, pre);
+            assert!((g["tw"] - exp_tw).abs() < 0.1, "{label} tw: got {:?}, exp {exp_tw}", g.get("tw"));
+            assert!((g["th"] - exp_th).abs() < 0.1, "{label} th: got {:?}, exp {exp_th}", g.get("th"));
+            assert!((g["hs"] - exp_hs).abs() < 0.1, "{label} hs: got {:?}, exp {exp_hs}", g.get("hs"));
+            assert!((g["bls"] - exp_bls).abs() < 0.1, "{label} bls: got {:?}, exp {exp_bls}", g.get("bls"));
+        }
     }
 }

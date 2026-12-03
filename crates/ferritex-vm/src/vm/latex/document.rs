@@ -1,6 +1,9 @@
 //! `\documentclass`, `\usepackage`, class/page geometry, document metadata.
 
 use crate::vm::*;
+use super::classes::{
+    LAYOUT_CLASS_REG, LAYOUT_FLAG_CUSTOM_GEOM, LAYOUT_FLAG_TIMES_FONT, LAYOUT_FLAG_TWOSIDE,
+};
 
 impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::DocumentClass`.
@@ -10,232 +13,14 @@ impl<'a> TexVm<'a> {
             let _ = self.read_braced_or_word_text();
             return None;
         }
-        let mut want_twocol = false;
-        let mut explicit_onecol = false;
-        let mut nonacm = false;
-        let mut twoside_opt: Option<bool> = None;
-        if let Some(opts) = self.try_read_bracket_tokens() {
-            let opt_str = self.tokens_to_plain_text(&opts);
-            if opt_str.contains("nonacm") {
-                nonacm = true;
-            }
-            if opt_str.contains("oneside") {
-                twoside_opt = Some(false);
-            } else if opt_str.contains("twoside") {
-                twoside_opt = Some(true);
-            }
-            if opt_str.contains("12pt") {
-                self.base_font_pt = 12.0;
-                self.define_simple_macro("@ptsize", 0, "2", span);
-            } else if opt_str.contains("11pt") {
-                self.base_font_pt = 11.0;
-                self.define_simple_macro("@ptsize", 0, "1", span);
-            } else if opt_str.contains("9pt") {
-                self.base_font_pt = 9.0;
-                self.define_simple_macro("@ptsize", 0, "0", span);
-            }
-            self.eqtb.set_count(CountReg::CLASS_PT, self.base_font_pt.round() as i32, true);
-            if opt_str.contains("onecolumn") || opt_str.contains("preprint") {
-                explicit_onecol = true;
-            } else if opt_str.contains("twocolumn") {
-                want_twocol = true;
-            }
-            if opt_str.contains("letterpaper") {
-                self.eqtb
-                    .set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295), true);
-                self.eqtb.set_dimen(
-                    DimenReg::PDF_PAGE_HEIGHT,
-                    Scaled::from_pt_f64(794.96999),
-                    true,
-                );
-            } else if opt_str.contains("a4paper") {
-                self.eqtb
-                    .set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(597.50787), true);
-                self.eqtb.set_dimen(
-                    DimenReg::PDF_PAGE_HEIGHT,
-                    Scaled::from_pt_f64(845.04684),
-                    true,
-                );
-            }
-        }
-        let class_name = self.read_braced_or_word_text();
-        let cls_lower = class_name.trim().to_ascii_lowercase();
-        if !matches!(
-            cls_lower.as_str(),
-            "article"
-                | "ieeetran"
-                | "ieeeconf"
-                | "acmart"
-                | "revtex4-2"
-                | "revtex4-1"
-                | "revtex4"
-                | "sigconf"
-                | "amsart"
-                | "llncs"
-                | "elsarticle"
-                | "svjour3"
-                | "aa"
-                | "mnras"
-                | "scrartcl"
-                | "iopart"
-                | "eptcs"
-                | "aastex63"
-                | "aastex631"
-                | "aastex62"
-                | "aastex"
-                | "emulateapj"
-                | "imsart"
-                | "jmlr"
-                | "siamltex"
-                | "siamart"
-                | "siamart190516"
-                | "ieeecolor"
-                | "ifacconf"
-                | "jhep"
-                | "svjour"
-                | "svjour2"
-                | "svmult"
-                | "new_tlp"
-                | "jfpda"
-                | "ieeetran4pscc"
-                | "sig-alternate"
-                | "sig-alternate-05-2015"
-                | "sigplanconf"
-                | "elsart"
-                | "elsart3p"
-                | "elsart5p"
-                | "ws-ijmpa"
-                | "ws-p8-50x6-00"
-                | "pos"
-                | "jinst"
-                | "appolb"
-                | "actapoly"
-                | "mdpi"
-                | "iopconfser"
-                | "jpconf"
-                | "spie"
-                | "lncs"
-                | "entcs"
-                | "lipics-v2019"
-                | "lipics-v2021"
-                | "lipics"
-                | "acmsmall"
-                | "acmlarge"
-                | "acmtog"
-                | "sigchi"
-                | "vgtc"
-                | "standalone"
-                | "subfiles"
-                | "lmcs"
-                | "ectjedit"
-                | "eptcs-modified"
-                | "zeus_paper"
-                | "frontiersscns"
-                | "ws-procs9x6"
-                | "copernicus"
-        ) {
-            self.report(
-                Severity::Warning,
-                span,
-                format!(
-                    "Document class `{}' is not supported by the built-in LaTeX layer; using article",
-                    class_name.trim()
-                ),
-            );
-        }
-        if matches!(
-            cls_lower.as_str(),
-            "ieeetran"
-                | "ieeeconf"
-                | "acmart"
-                | "revtex4-2"
-                | "revtex4-1"
-                | "revtex4"
-                | "sigconf"
-                | "aa"
-                | "mnras"
-        ) {
-            if !explicit_onecol {
-                want_twocol = true;
-            }
-            if matches!(cls_lower.as_str(), "ieeetran" | "ieeeconf") {
-                self.fonts.activate_times_virtual_fonts(self.vfs);
-            }
-        }
-        self.init_latex_math_parameters();
-        self.set_latex_size(LatexSize::Normal);
-
-        let conference = matches!(
-            cls_lower.as_str(),
-            "ieeetran"
-                | "ieeeconf"
-                | "acmart"
-                | "revtex4-2"
-                | "revtex4-1"
-                | "revtex4"
-                | "sigconf"
-                | "aa"
-                | "mnras"
-        );
-        let standard = matches!(cls_lower.as_str(), "article" | "report" | "book");
-        self.eqtb.set_count(CountReg::STANDARD_CLASS, i32::from(standard), true);
-        let cls_kind = match cls_lower.as_str() {
-            "ieeetran" | "ieeeconf" | "ieeecolor" => 1,
-            "revtex4-2" | "revtex4-1" | "revtex4" => 2,
-            "acmart" | "sigconf" => 3,
-            _ if conference => 4,
-            _ => 0,
+        let opt_str = if let Some(opts) = self.try_read_bracket_tokens() {
+            let expanded = self.expand_token_vec(opts);
+            self.tokens_to_serialized_tex(&expanded)
+        } else {
+            String::new()
         };
-        self.eqtb.set_count(4238, cls_kind | if nonacm { 512 } else { 0 }, true);
-        if conference && want_twocol {
-            self.apply_conference_twocolumn_geometry();
-            return Some(StomachCommand::SetColumns {
-                columns: 2,
-                spanning_header: false,
-            });
-        }
-        let twoside = twoside_opt.unwrap_or(cls_lower == "book");
-        self.apply_standard_class_geometry(want_twocol, twoside);
-        if matches!(cls_lower.as_str(), "amsart") && !want_twocol {
-            // Measured from TeX Live `amsart.cls`: \textwidth=360.0pt, \textheight=584.0pt, \parindent=12.0pt.
-            let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-            let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-            let tw = Scaled::from_pt_f64(360.0);
-            let th = Scaled::from_pt_f64(584.0);
-            let h_off = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-            let v_off = Scaled::from_sp((ph.sp() - th.sp()) / 2);
-            self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
-            self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
-            self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
-            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
-            self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-            self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
-            self.eqtb
-                .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(12.0), true);
-        } else if matches!(cls_lower.as_str(), "llncs" | "lncs") && !want_twocol {
-            // Measured from TeX Live `llncs.cls`: \textwidth=347.12354pt, \textheight=549.13828pt, \parindent=15.0pt.
-            let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-            let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-            let tw = Scaled::from_pt_f64(347.12354);
-            let th = Scaled::from_pt_f64(549.13828);
-            let h_off = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-            let v_off = Scaled::from_sp((ph.sp() - th.sp()) / 2);
-            self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
-            self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
-            self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
-            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
-            self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-            self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
-            self.eqtb
-                .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0), true);
-        }
-        if want_twocol {
-            return Some(StomachCommand::SetColumns {
-                columns: 2,
-                spanning_header: false,
-            });
-        }
-        None
+        let class_name = self.read_braced_or_word_text();
+        self.execute_document_class(&opt_str, &class_name, span)
     }
 
     /// `dispatch_primitive` for `PrimId::UsePackage`.
@@ -243,8 +28,46 @@ impl<'a> TexVm<'a> {
         let opts = self.try_read_bracket_tokens();
         let pkg = self.read_braced_or_word_text();
         let mut switched_twocol = false;
+        let mut cached_expanded_opts: Option<String> = None;
+
         for single_pkg in pkg.split(',').map(|p| p.trim()) {
-            if !single_pkg.is_empty() && !Self::is_emulated_package(single_pkg) {
+            if single_pkg.is_empty() {
+                continue;
+            }
+            let base_pkg = single_pkg.rsplit('/').next().unwrap_or(single_pkg);
+            let pkg_lower = base_pkg.to_ascii_lowercase();
+
+            // Expand bracket options only for layout/spacing packages so fragile hyperref
+            // metadata strings (`pdftitle={...}`) keep `tokens_to_plain_text` semantics.
+            let needs_geom_opts = matches!(
+                pkg_lower.as_str(),
+                "geometry" | "fullpage" | "setspace"
+            ) || pkg_lower.starts_with("neurips")
+                || pkg_lower.starts_with("nips")
+                || pkg_lower.starts_with("corl");
+            let geom_opt_s = if needs_geom_opts {
+                if cached_expanded_opts.is_none() {
+                    let s = if let Some(ref opt_toks) = opts {
+                        let exp = self.expand_token_vec(opt_toks.clone());
+                        self.tokens_to_serialized_tex(&exp)
+                    } else {
+                        String::new()
+                    };
+                    cached_expanded_opts = Some(s);
+                }
+                cached_expanded_opts.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+
+            let handled_geom =
+                self.apply_package_geometry(&pkg_lower, geom_opt_s, &mut switched_twocol, span);
+
+            if !handled_geom
+                && !Self::is_emulated_package(single_pkg)
+                && !Self::is_emulated_package(base_pkg)
+                && !Self::is_emulated_package(&pkg_lower)
+            {
                 self.report(
                     Severity::Warning,
                     span,
@@ -253,10 +76,15 @@ impl<'a> TexVm<'a> {
                     ),
                 );
             }
-            if matches!(single_pkg, "times" | "mathptmx" | "newtxtext" | "ptm") {
+            if matches!(pkg_lower.as_str(), "times" | "mathptmx" | "newtxtext" | "ptm") {
                 self.fonts.activate_times_virtual_fonts(self.vfs);
+                self.eqtb.set_count(
+                    LAYOUT_CLASS_REG,
+                    self.eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_TIMES_FONT,
+                    true,
+                );
             }
-            let math_bits = match single_pkg {
+            let math_bits = match pkg_lower.as_str() {
                 "amsmath" | "mathtools" => math::MATH_PKG_AMSMATH,
                 // physics loads amsmath.
                 "physics" => math::MATH_PKG_AMSMATH | math::MATH_PKG_PHYSICS,
@@ -267,36 +95,14 @@ impl<'a> TexVm<'a> {
                 let v = self.eqtb.count(CountReg::MATH_PACKAGES) | math_bits;
                 self.eqtb.set_count(CountReg::MATH_PACKAGES, v, true);
             }
-            if matches!(single_pkg, "hyperref" | "cleveref" | "url") {
+            if matches!(pkg_lower.as_str(), "hyperref" | "cleveref" | "url") {
                 self.hyperref_cfg.enabled = true;
                 if let Some(ref opt_toks) = opts {
                     let opt_s = self.tokens_to_plain_text(opt_toks);
                     self.apply_hypersetup_str(&opt_s);
                 }
             }
-            if single_pkg.starts_with("neurips") {
-                self.fonts.activate_times_virtual_fonts(self.vfs);
-                let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-                let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-                let tw = Scaled::from_pt_f64(397.48); // 5.5in
-                let h_off = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-                let v_off = Scaled::from_pt_f64(72.27);
-                self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
-                self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
-                self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
-                self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
-                self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-                self.eqtb.set_dimen(DimenReg::VSIZE, ph - v_off - v_off, true);
-            } else if single_pkg.starts_with("icml")
-                || single_pkg.starts_with("cvpr")
-                || single_pkg.starts_with("acl")
-                || single_pkg.starts_with("emnlp")
-            {
-                self.fonts.activate_times_virtual_fonts(self.vfs);
-                self.apply_conference_twocolumn_geometry();
-                switched_twocol = true;
-            }
-            if single_pkg == "microtype" {
+            if pkg_lower == "microtype" {
                 self.eqtb.set_count(CountReg::PDF_PROTRUDE_CHARS, 2, true);
                 self.eqtb.set_count(CountReg::PDF_ADJUST_SPACING, 2, true);
                 self.eqtb.set_count(CountReg::FONT_EXPAND_STRETCH, 20, true);
@@ -309,34 +115,6 @@ impl<'a> TexVm<'a> {
                 }
                 if self.eqtb.count(CountReg::PDF_PROTRUDE_CHARS) > 0 {
                     self.eqtb.seed_default_microtype_protrusion(factor, true);
-                }
-            }
-            if single_pkg == "geometry" {
-                if let Some(ref opt_toks) = opts {
-                    let opt_s = self.tokens_to_plain_text(opt_toks);
-                    for kv in opt_s.split(',') {
-                        if let Some((k, v)) = kv.split_once('=') {
-                            if k.trim() == "margin" {
-                                let m = self.parse_dimen_from_str(v);
-                                let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-                                let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-                                let full_tw = pw - m - m;
-                                self.eqtb.set_dimen(DimenReg::HOFFSET, m, true);
-                                self.eqtb.set_dimen(DimenReg::VOFFSET, m, true);
-                                self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
-                                if self.eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
-                                    let sep = self.eqtb.dimen(DimenReg::COLUMN_SEP);
-                                    let cw = Scaled::from_sp((full_tw.sp() - sep.sp()) / 2);
-                                    self.eqtb.set_dimen(DimenReg::HSIZE, cw, true);
-                                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, cw, true);
-                                } else {
-                                    self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
-                                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
-                                }
-                                self.eqtb.set_dimen(DimenReg::VSIZE, ph - m - m, true);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -388,49 +166,10 @@ impl<'a> TexVm<'a> {
 
     /// `dispatch_primitive` for `PrimId::GeometryCmd`.
     pub(in crate::vm) fn prim_geometry_cmd(&mut self) -> Option<StomachCommand> {
-        let cfg = self.read_braced_or_word_text();
-        for kv in cfg.split(',') {
-            if let Some((k, v)) = kv.split_once('=') {
-                let kt = k.trim();
-                if matches!(kt, "margin" | "hmargin") {
-                    let m = self.parse_dimen_from_str(v);
-                    if m.sp() > 0 {
-                        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-                        let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-                        let full_tw = pw - m - m;
-                        if full_tw.sp() > 0 {
-                            self.eqtb.set_dimen(DimenReg::HOFFSET, m, true);
-                            self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, full_tw, true);
-                            if self.eqtb.count(CountReg::COLUMN_COUNT) <= 1 {
-                                self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, true);
-                                self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, full_tw, true);
-                            }
-                        }
-                        if kt == "margin" && (ph - m - m).sp() > 0 {
-                            self.eqtb.set_dimen(DimenReg::VOFFSET, m, true);
-                            self.eqtb.set_dimen(DimenReg::VSIZE, ph - m - m, true);
-                        }
-                    }
-                } else if kt == "textwidth" {
-                    let tw = self.parse_dimen_from_str(v);
-                    if tw.sp() > 0 {
-                        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
-                        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-                        if self.eqtb.count(CountReg::COLUMN_COUNT) <= 1 {
-                            self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
-                            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, tw, true);
-                            if pw > tw {
-                                self.eqtb.set_dimen(
-                                    DimenReg::HOFFSET,
-                                    Scaled::from_sp((pw.sp() - tw.sp()) / 2),
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let raw = self.read_macro_arg();
+        let expanded = self.expand_token_vec(raw);
+        let cfg = self.tokens_to_serialized_tex(&expanded);
+        self.apply_geometry_options(&cfg, false, SourceSpan::default());
         None
     }
 
@@ -746,72 +485,46 @@ impl<'a> TexVm<'a> {
         factor
     }
 
-    /// Page geometry of the standard classes (article, report, book) as size10/11/12.clo
-    /// compute it: \textwidth from the point size capped by the paper, \textheight a whole
-    /// number of baselines plus \topskip, margins truncated to whole points (\@settopoint).
+    /// Page geometry of the standard classes (`article`, `report`, `book`) via `size10/11/12.clo`.
     pub fn apply_standard_class_geometry(&mut self, twocolumn: bool, twoside: bool) {
-        const PT: i64 = 65_536;
-        const INCH: i64 = 4_736_286;
-        let size = self.base_font_pt.round() as i64;
-        let (base_tw, bls, parindent_one, em) = match size {
-            11 => (360 * PT, Scaled::from_pt_f64(13.6).sp() as i64, 17 * PT, Scaled::from_pt_f64(10.95).sp() as i64),
-            12 => (390 * PT, Scaled::from_pt_f64(14.5).sp() as i64, Scaled::from_pt_f64(17.61).sp() as i64, Scaled::from_pt_f64(11.74).sp() as i64),
-            _ => (345 * PT, 12 * PT, 15 * PT, 10 * PT),
-        };
-        let topskip = size.clamp(9, 12) * PT;
-        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH).sp() as i64;
-        let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT).sp() as i64;
-        let settopoint = |v: i64| (v / PT) * PT;
-
-        let room = pw - 2 * INCH;
-        let tw = settopoint(if twocolumn { (2 * base_tw).min(room) } else { base_tw.min(room) });
-        let lines = ((ph - 2 * INCH - (3 * INCH) / 2) / bls).max(1);
-        let th = lines * bls + topskip;
-        let side = if twoside {
-            (pw - tw) * 2 / 5 - INCH
-        } else {
-            (pw - tw) / 2 - INCH
-        };
-        let oddsidemargin = settopoint(side);
-        let (headheight, headsep, footskip) = (12 * PT, 25 * PT, 30 * PT);
-        let mut topmargin = ph - 2 * INCH - headheight - headsep - th - footskip;
-        topmargin -= topmargin / 2;
-        let topmargin = settopoint(topmargin);
-        let colsep = 10 * PT;
-
-        let to_scaled = |v: i64| Scaled::from_sp(v.clamp(0, i32::MAX as i64) as i32);
-        self.eqtb
-            .set_count(CountReg::COLUMN_COUNT, if twocolumn { 2 } else { 1 }, true);
-        // article.cls: \if@twocolumn ... \flushbottom \else \if@twoside \flushbottom \else \raggedbottom \fi \fi
-        self.eqtb.set_count(CountReg::FLUSH_BOTTOM, i32::from(twocolumn || twoside), true);
-        self.eqtb.set_dimen(DimenReg::HOFFSET, to_scaled(INCH + oddsidemargin), true);
-        self.eqtb.set_dimen(DimenReg::VOFFSET, to_scaled(INCH + topmargin + headheight + headsep), true);
-        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, to_scaled(tw), true);
-        self.eqtb.set_dimen(DimenReg::COLUMN_SEP, to_scaled(colsep), true);
-        let col_w = to_scaled(if twocolumn { (tw - colsep) / 2 } else { tw });
-        self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
-        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
-        self.eqtb.set_dimen(DimenReg::VSIZE, to_scaled(th), true);
-        self.eqtb.set_dimen(
-            DimenReg::PARINDENT,
-            to_scaled(if twocolumn { em } else { parindent_one }),
-            true,
-        );
-        let mut ts = self.eqtb.skip(SkipReg::TOPSKIP);
-        ts.width = to_scaled(topskip);
-        self.eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
+        self.apply_standard_clo_geometry(twocolumn, twoside, false);
     }
 
+    /// Switch to two-column mode (`\twocolumn`), preserving any active class or `geometry` box.
     pub fn apply_conference_twocolumn_geometry(&mut self) {
+        let flags = self.eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = flags & 0xFF;
+        let custom_geom = (flags & LAYOUT_FLAG_CUSTOM_GEOM) != 0;
+        let if_twocol = self.interner.intern("if@twocolumn");
+        self.eqtb
+            .set_cs(if_twocol, CsBinding::Primitive(PrimId::IfTrue as u16), true);
+
+        if cls_kind != 0 || custom_geom {
+            let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+            let col_sep = self.eqtb.dimen(DimenReg::COLUMN_SEP);
+            let col_w = Scaled::from_sp(((full_tw - col_sep).sp()).max(1) / 2);
+            self.eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+            self.eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
+            self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
+            self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+            return;
+        }
+        if self.eqtb.count(CountReg::STANDARD_CLASS) != 0 {
+            let twoside = (flags & LAYOUT_FLAG_TWOSIDE) != 0;
+            self.apply_standard_clo_geometry(true, twoside, false);
+            return;
+        }
+
         let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
         let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
-        let h_margin = Scaled::from_pt_f64(48.98); // ~0.68in (`IEEEtran` / `icml` two-column standard)
-        let v_margin = Scaled::from_pt_f64(54.20); // ~0.75in
+        let h_margin = Scaled::from_pt_f64(48.98);
+        let v_margin = Scaled::from_pt_f64(54.20);
         let col_sep = Scaled::from_pt_f64(18.0);
         let full_tw = pw - h_margin - h_margin;
         let col_w = Scaled::from_sp((full_tw.sp() - col_sep.sp()) / 2);
 
         self.eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+        self.eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
         self.eqtb.set_dimen(DimenReg::HOFFSET, h_margin, true);
         self.eqtb.set_dimen(DimenReg::VOFFSET, v_margin, true);
         self.eqtb.set_dimen(DimenReg::COLUMN_SEP, col_sep, true);
