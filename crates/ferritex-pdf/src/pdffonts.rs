@@ -73,23 +73,19 @@ fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<LoadedFontResult> {
             .map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b)))
             .collect();
     }
-    let chunk = files.len().div_ceil(workers);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = files
-            .chunks(chunk)
-            .map(|c| {
-                sc.spawn(move || {
-                    c.iter()
-                        .map(|f| f.as_ref().and_then(|(ps, b)| parse_font_program(ps.clone(), b)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("font parsing thread"))
-            .collect()
-    })
+    ferritex_core::par_chunks(
+        &files,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, c| {
+            c.iter()
+                .map(|f| f.as_ref().and_then(|(ps, b)| parse_font_program(ps.clone(), b)))
+                .collect::<Vec<_>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -130,17 +126,15 @@ fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<PackedFontAndCmap> {
     if workers <= 1 || fonts.len() < 3 {
         return fonts.iter().map(packed_font_program).collect();
     }
-    let chunk = fonts.len().div_ceil(workers);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = fonts
-            .chunks(chunk)
-            .map(|c| sc.spawn(move || c.iter().map(packed_font_program).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("font packing thread"))
-            .collect()
-    })
+    ferritex_core::par_chunks(
+        fonts,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, c| c.iter().map(packed_font_program).collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -692,12 +692,11 @@ fn decode_alpha_png_direct(p: &ParsedPng) -> Result<(PdfImageData, PdfImageData)
 
     #[cfg(not(target_arch = "wasm32"))]
     let (color_zlib, alpha_zlib) = if raw.len() + filtered_alpha.len() >= (1 << 20) {
-        std::thread::scope(|sc| {
-            let alpha_h = sc.spawn(|| crate::zlib::zlib_compress_large(&filtered_alpha));
-            let c_z = crate::zlib::zlib_compress_large(&raw);
-            let a_z = alpha_h.join().expect("alpha smask compress");
-            (c_z, a_z)
-        })
+        crate::parallel::par_join(
+            crate::parallel::WORKER_STACK_SMALL,
+            || crate::zlib::zlib_compress_large(&raw),
+            || crate::zlib::zlib_compress_large(&filtered_alpha),
+        )
     } else {
         (
             crate::zlib::zlib_compress(&raw),

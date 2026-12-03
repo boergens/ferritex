@@ -397,44 +397,36 @@ fn build_and_compress_all_pages(
         return build_and_compress_pages_serial(pages, pf, xobj_map);
     }
 
-    let chunk_size = pages.len().div_ceil(workers);
-
     // Phase 1: Scan page chunks in parallel to collect first-occurrence `FontKey`s and
     // `(FontKey, char)` requests per chunk.
-    let chunk_scans: Vec<(Vec<FontKey>, Vec<(FontKey, char)>)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = pages
-            .chunks(chunk_size)
-            .map(|chunk| {
-                sc.spawn(move || {
-                    let mut seen_keys: HashSet<FontKey> = HashSet::with_capacity(32);
-                    let mut ordered_keys: Vec<FontKey> = Vec::with_capacity(32);
-                    let mut seen_glyphs: HashSet<(FontKey, char)> = HashSet::with_capacity(512);
-                    let mut ordered_glyphs: Vec<(FontKey, char)> = Vec::with_capacity(512);
-                    for page in chunk {
-                        for el in &page.elements {
-                            if let LayoutElement::GlyphRun { font, text, .. } = el {
-                                if seen_keys.insert(*font) {
-                                    ordered_keys.push(*font);
-                                }
-                                if font.size_sp.to_bp_f64() > 0.0 && !text.is_empty() {
-                                    for ch in text.chars() {
-                                        if ch != ' ' && seen_glyphs.insert((*font, ch)) {
-                                            ordered_glyphs.push((*font, ch));
-                                        }
-                                    }
+    let chunk_scans: Vec<(Vec<FontKey>, Vec<(FontKey, char)>)> = ferritex_core::par_chunks(
+        pages,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, chunk| {
+            let mut seen_keys: HashSet<FontKey> = HashSet::with_capacity(32);
+            let mut ordered_keys: Vec<FontKey> = Vec::with_capacity(32);
+            let mut seen_glyphs: HashSet<(FontKey, char)> = HashSet::with_capacity(512);
+            let mut ordered_glyphs: Vec<(FontKey, char)> = Vec::with_capacity(512);
+            for page in chunk {
+                for el in &page.elements {
+                    if let LayoutElement::GlyphRun { font, text, .. } = el {
+                        if seen_keys.insert(*font) {
+                            ordered_keys.push(*font);
+                        }
+                        if font.size_sp.to_bp_f64() > 0.0 && !text.is_empty() {
+                            for ch in text.chars() {
+                                if ch != ' ' && seen_glyphs.insert((*font, ch)) {
+                                    ordered_glyphs.push((*font, ch));
                                 }
                             }
                         }
                     }
-                    (ordered_keys, ordered_glyphs)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("pdf glyph scan thread"))
-            .collect()
-    });
+                }
+            }
+            (ordered_keys, ordered_glyphs)
+        },
+    );
 
     // Deterministically preload TFMs/PFBs and assign glyph codes in exact page `0..N` order!
     let mut tfms: Vec<String> = Vec::new();
@@ -466,31 +458,28 @@ fn build_and_compress_all_pages(
     // Phase 2: Borrow `pf: &PdfFonts` immutably and fuse `build_page_content_stream_readonly`
     // + `zlib_compress` across up to 16 worker threads!
     let pf_ref: &pdffonts::PdfFonts = &*pf;
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = pages
-            .chunks(chunk_size)
-            .map(|chunk| {
-                sc.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for page in chunk {
-                        let mut used = BTreeSet::new();
-                        let w_bp = page.page_width.to_bp_f64();
-                        let h_bp = page.page_height.to_bp_f64();
-                        let raw = build_page_content_stream_readonly(
-                            page, w_bp, h_bp, pf_ref, &mut used, xobj_map,
-                        );
-                        let packed = ferritex_core::zlib_compress(&raw);
-                        out.push((packed, used));
-                    }
-                    out
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("pdf page stream build+compress thread"))
-            .collect()
-    })
+    ferritex_core::par_chunks(
+        pages,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for page in chunk {
+                let mut used = BTreeSet::new();
+                let w_bp = page.page_width.to_bp_f64();
+                let h_bp = page.page_height.to_bp_f64();
+                let raw = build_page_content_stream_readonly(
+                    page, w_bp, h_bp, pf_ref, &mut used, xobj_map,
+                );
+                let packed = ferritex_core::zlib_compress(&raw);
+                out.push((packed, used));
+            }
+            out
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -513,23 +502,19 @@ fn compress_page_streams(streams: &[(Vec<u8>, BTreeSet<usize>)]) -> Vec<Vec<u8>>
             .map(|(b, _)| ferritex_core::zlib_compress(b))
             .collect();
     }
-    let chunk = streams.len().div_ceil(workers);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = streams
-            .chunks(chunk)
-            .map(|c| {
-                sc.spawn(move || {
-                    c.iter()
-                        .map(|(b, _)| ferritex_core::zlib_compress(b))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("page stream compress thread"))
-            .collect()
-    })
+    ferritex_core::par_chunks(
+        streams,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, c| {
+            c.iter()
+                .map(|(b, _)| ferritex_core::zlib_compress(b))
+                .collect::<Vec<_>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -622,25 +607,12 @@ fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<Prepared
     if workers <= 1 || assets.len() < 2 {
         return assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect();
     }
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<PreparedXObject>>> =
-        (0..assets.len()).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|sc| {
-        for _ in 0..workers {
-            sc.spawn(|| loop {
-                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= assets.len() {
-                    break;
-                }
-                let prep = prepare_xobject_asset(&assets[i].1);
-                *results[i].lock().unwrap() = prep;
-            });
-        }
-    });
-    results
-        .into_iter()
-        .map(|m| m.into_inner().unwrap())
-        .collect()
+    ferritex_core::par_work_steal(
+        assets,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |(_, b)| prepare_xobject_asset(b),
+    )
 }
 
 #[cfg(target_arch = "wasm32")]

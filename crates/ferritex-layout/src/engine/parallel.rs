@@ -1276,39 +1276,60 @@ impl IncrementalEngine {
             pass1_meta,
         };
 
-        let stack_bytes = (pass2_limits.native_stack_bytes / 3 * 4).max(8 << 20);
+        let stack_bytes = pass2_limits.native_stack_bytes.clamp(2 << 20, 4 << 20);
         let ctx_ref = &ctx;
         let starts_ref = &shard_starts;
 
         let shard_outputs: Vec<ShardOutput> = std::thread::scope(|sc| {
+            let budget = ferritex_core::reserve_worker_threads(num_shards - 1);
+            let max_bg = budget.count();
+            let mut spawned_bg = 0usize;
             let mut handles = Vec::with_capacity(num_shards - 1);
+            let mut fallbacks = Vec::new();
             for w in 1..num_shards {
                 let start_cp = Some(starts_ref[w - 1]);
                 let stop_off = starts_ref
                     .get(w)
                     .map(|&next_idx| pass1_cps[next_idx].safe_resume_byte_offset);
+                if spawned_bg >= max_bg {
+                    handles.push(None);
+                    fallbacks.push((w, start_cp, stop_off));
+                    continue;
+                }
                 let builder = std::thread::Builder::new()
                     .name(format!("ftx-p2-{w}"))
                     .stack_size(stack_bytes);
-                let handle = builder
-                    .spawn_scoped(sc, move || {
-                        run_shard_worker(w, start_cp, stop_off, ctx_ref, outer_clock)
-                    })
-                    .unwrap_or_else(|_| {
-                        sc.spawn(move || {
-                            run_shard_worker(w, start_cp, stop_off, ctx_ref, outer_clock)
-                        })
-                    });
-                handles.push(handle);
+                match builder.spawn_scoped(sc, move || {
+                    run_shard_worker(w, start_cp, stop_off, ctx_ref, outer_clock)
+                }) {
+                    Ok(h) => {
+                        spawned_bg += 1;
+                        handles.push(Some(h));
+                    }
+                    Err(_) => {
+                        handles.push(None);
+                        fallbacks.push((w, start_cp, stop_off));
+                    }
+                }
             }
 
             let s0_stop = Some(pass1_cps[starts_ref[0]].safe_resume_byte_offset);
             let s0 = run_shard_worker(0, None, s0_stop, ctx_ref, outer_clock);
+            let mut fb_iter = fallbacks
+                .into_iter()
+                .map(|(w, start_cp, stop_off)| {
+                    run_shard_worker(w, start_cp, stop_off, ctx_ref, outer_clock)
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
 
             let mut all = Vec::with_capacity(num_shards);
             all.push(s0);
-            for h in handles {
-                all.push(h.join().expect("parallel pass-2 worker panicked"));
+            for h_opt in handles {
+                match h_opt {
+                    Some(h) => all.push(h.join().expect("parallel pass-2 worker panicked")),
+                    None => all.push(fb_iter.next().expect("fallback pass-2 shard")),
+                }
             }
             all
         });

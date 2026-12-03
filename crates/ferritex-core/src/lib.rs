@@ -10,6 +10,7 @@ pub mod interner;
 pub mod latex_sizes;
 pub mod math_glyphs;
 pub mod mprand;
+pub mod parallel;
 pub mod scaled;
 pub mod span;
 pub mod zlib;
@@ -34,5 +35,9 @@ pub use hyphen::HyphenationDict;
 pub use interner::{CsId, SymbolInterner};
 pub use latex_sizes::{latex_size_pt, LatexSize};
 pub use mprand::MpRandom;
+pub use parallel::{
+    par_chunks, par_join, par_work_steal, reserve_worker_threads, ThreadReservation,
+    WORKER_STACK_SMALL,
+};
 pub use scaled::{GlueOrder, GlueSpec, Scaled};
 pub use span::{hash_without_span_offsets, FileId, SourceSpan};

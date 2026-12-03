@@ -249,24 +249,20 @@ pub fn render_pages_svg_with_vfs(
             .map(|p| render_page_svg_with_vfs(p, vfs))
             .collect();
     }
-    let chunk_size = pages.len().div_ceil(workers);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = pages
-            .chunks(chunk_size)
-            .map(|chunk| {
-                sc.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|p| render_page_svg_with_vfs(p, vfs))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("svg page render thread"))
-            .collect()
-    })
+    ferritex_core::par_chunks(
+        pages,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, chunk| {
+            chunk
+                .iter()
+                .map(|p| render_page_svg_with_vfs(p, vfs))
+                .collect::<Vec<_>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1038,24 +1034,19 @@ fn append_dirty_pages_json(
         append_dirty_pages_json_serial(out, dirty_indices, all_pages, vfs);
         return;
     }
-    let chunk_size = dirty_indices.len().div_ceil(workers);
-    let fragments: Vec<String> = std::thread::scope(|sc| {
-        let handles: Vec<_> = dirty_indices
-            .chunks(chunk_size)
-            .map(|chunk| {
-                sc.spawn(move || {
-                    let mut frag = String::with_capacity(chunk.len() * 16_384);
-                    append_dirty_pages_json_serial(&mut frag, chunk, all_pages, vfs);
-                    frag
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("svg delta json thread"))
-            .filter(|f| !f.is_empty())
-            .collect()
-    });
+    let fragments: Vec<String> = ferritex_core::par_chunks(
+        dirty_indices,
+        workers,
+        ferritex_core::WORKER_STACK_SMALL,
+        |_, chunk| {
+            let mut frag = String::with_capacity(chunk.len() * 16_384);
+            append_dirty_pages_json_serial(&mut frag, chunk, all_pages, vfs);
+            frag
+        },
+    )
+    .into_iter()
+    .filter(|f| !f.is_empty())
+    .collect();
     for (i, frag) in fragments.iter().enumerate() {
         if i > 0 {
             out.push(',');

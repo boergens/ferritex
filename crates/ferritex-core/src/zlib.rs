@@ -795,32 +795,32 @@ pub fn zlib_compress_large(data: &[u8]) -> Vec<u8> {
                 let chunk_sz = data.len().div_ceil(n_chunks);
                 let slices: Vec<&[u8]> = data.chunks(chunk_sz).collect();
                 let last_idx = slices.len() - 1;
-                let parts: Vec<(Vec<u8>, u32, usize)> = std::thread::scope(|sc| {
-                    let handles: Vec<_> = slices
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &chunk)| {
-                            sc.spawn(move || {
+                let parts: Vec<(Vec<u8>, u32, usize)> = crate::parallel::par_chunks(
+                    &slices,
+                    n_chunks,
+                    crate::parallel::WORKER_STACK_SMALL,
+                    |base_idx, chunk_group| {
+                        chunk_group
+                            .iter()
+                            .enumerate()
+                            .map(|(off, &chunk)| {
+                                let idx = base_idx + off;
                                 let adler = adler32(chunk);
                                 let w = BitWriter::new(Vec::with_capacity(chunk.len() / 8 + 64));
                                 let mut enc = Encoder::new(chunk, w);
                                 let is_last = idx == last_idx;
                                 enc.run(is_last);
                                 if !is_last {
-                                    // Byte-align this chunk with a 0-length non-final stored block
-                                    // (`Z_SYNC_FLUSH`), so the next worker's deflate blocks start on
-                                    // an exact byte boundary.
                                     write_stored(&mut enc.w, &[], false);
                                 }
                                 (enc.w.finish(), adler, chunk.len())
                             })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("zlib_compress_large worker"))
-                        .collect()
-                });
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .into_iter()
+                .flatten()
+                .collect();
 
                 let body_len: usize = parts.iter().map(|(b, _, _)| b.len()).sum();
                 let mut out = Vec::with_capacity(2 + body_len + 4);

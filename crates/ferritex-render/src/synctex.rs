@@ -504,30 +504,27 @@ fn write_synctex_files_mode(files: &[String], pages: &[ShippedPage], parallel: b
         let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
         let workers = pages.len().div_ceil(4).min(avail).min(16);
         if workers > 1 {
-            let chunk_size = pages.len().div_ceil(workers);
-            std::thread::scope(|sc| {
-                let mut handles = Vec::with_capacity(workers);
-                for (c_idx, chunk) in pages.chunks(chunk_size).enumerate() {
-                    let base_i = c_idx * chunk_size;
-                    handles.push(sc.spawn(move || {
-                        let mut v = Vec::with_capacity(chunk.len());
-                        for (off, page) in chunk.iter().enumerate() {
-                            let global_i = base_i + off;
-                            let prev_tail = if global_i == 0 {
-                                0
-                            } else {
-                                2 + decimal_digits_usize(pages[global_i - 1].page_number)
-                            };
-                            v.push(format_synctex_page_chunk(page, prev_tail, files_len));
-                        }
-                        v
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().expect("synctex format worker"))
-                    .collect()
-            })
+            ferritex_core::par_chunks(
+                pages,
+                workers,
+                ferritex_core::WORKER_STACK_SMALL,
+                |base_i, chunk| {
+                    let mut v = Vec::with_capacity(chunk.len());
+                    for (off, page) in chunk.iter().enumerate() {
+                        let global_i = base_i + off;
+                        let prev_tail = if global_i == 0 {
+                            0
+                        } else {
+                            2 + decimal_digits_usize(pages[global_i - 1].page_number)
+                        };
+                        v.push(format_synctex_page_chunk(page, prev_tail, files_len));
+                    }
+                    v
+                },
+            )
+            .into_iter()
+            .flatten()
+            .collect()
         } else {
             pages
                 .iter()

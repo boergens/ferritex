@@ -339,17 +339,20 @@ fn cmd_build(args: &[String]) {
                     let fonts_ref = &engine.fonts;
                     let vfs_ref = &vfs;
                     let out_ref = &out_path;
-                    std::thread::scope(|sc| {
-                        let stx_handle = sc.spawn(move || {
+                    let (pdf_tuple, stx_res) = ferritex_core::par_join(
+                        ferritex_core::WORKER_STACK_SMALL,
+                        || {
+                            let (pbytes, pwarns) =
+                                write_pdf_report(all_pages, Some(fonts_ref), Some(vfs_ref));
+                            let pw_res = std::fs::write(out_ref, &pbytes);
+                            (pbytes, pwarns, pw_res)
+                        },
+                        move || {
                             let bytes = write_synctex_files(files, all_pages);
                             std::fs::write(synctex_path, &bytes)
-                        });
-                        let (pbytes, pwarns) =
-                            write_pdf_report(all_pages, Some(fonts_ref), Some(vfs_ref));
-                        let pw_res = std::fs::write(out_ref, &pbytes);
-                        let stx_res = stx_handle.join().expect("synctex writer thread");
-                        ((pbytes, pwarns, pw_res), Some(stx_res))
-                    })
+                        },
+                    );
+                    (pdf_tuple, Some(stx_res))
                 } else {
                     let (pbytes, pwarns) =
                         write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
