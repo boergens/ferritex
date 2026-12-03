@@ -64,7 +64,6 @@ fn write_pdf_inner(
         offsets.push(0);
         id
     };
-    let font_res_entries = String::new();
 
     // Pre-scan all pages for:
     //  1) Unique external graphics (`PNG`, `JPEG`, and `.pdf` Form XObjects)
@@ -95,7 +94,6 @@ fn write_pdf_inner(
                 prep,
                 &bytes,
                 next_xobj_num,
-                &font_res_entries,
                 &mut pdf,
                 &mut offsets,
             );
@@ -141,10 +139,7 @@ fn write_pdf_inner(
             for el in &page.elements {
                 if let LayoutElement::GlyphRun { font, .. } = el {
                     if seen.insert(*font) {
-                        let name = pf.run_tfm_name_pub(*font);
-                        if !tfms.contains(&name) {
-                            tfms.push(name);
-                        }
+                        pf.collect_preload_tfms(*font, &mut tfms);
                     }
                 }
             }
@@ -457,7 +452,6 @@ fn write_prepared_xobject(
     prep: PreparedXObject,
     bytes: &[u8],
     xobj_num: u32,
-    font_res_entries: &str,
     pdf: &mut Vec<u8>,
     offsets: &mut Vec<usize>,
 ) -> EmbeddedXObjectInfo {
@@ -528,15 +522,17 @@ fn write_prepared_xobject(
             }
         }
         PreparedXObject::Pdf(form) => {
+            let res_dict = clone_embedded_pdf_resources(bytes, pdf, offsets);
+            let packed = ferritex_core::zlib_compress(&form.content_stream);
             let obj_id = offsets.len();
             offsets.push(pdf.len());
             let [x0, y0, x1, y1] = form.bbox_bp;
             let hdr = format!(
-                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{x0:.3} {y0:.3} {x1:.3} {y1:.3}] /Resources << /Font << {font_res_entries}>> >> /Length {} >>\nstream\n",
-                form.content_stream.len()
+                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{x0:.3} {y0:.3} {x1:.3} {y1:.3}] /Resources {res_dict} /Filter /FlateDecode /Length {} >>\nstream\n",
+                packed.len()
             );
             pdf.extend_from_slice(hdr.as_bytes());
-            pdf.extend_from_slice(&form.content_stream);
+            pdf.extend_from_slice(&packed);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
             EmbeddedXObjectInfo {
                 alias,
@@ -545,6 +541,637 @@ fn write_prepared_xobject(
             }
         }
     }
+}
+
+#[derive(Clone)]
+enum SrcPdfObj {
+    Body(Vec<u8>),
+    Stream { dict: Vec<u8>, data: Vec<u8> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfTok<'a> {
+    DictStart,
+    DictEnd,
+    ArrStart,
+    ArrEnd,
+    Name(&'a [u8]),
+    Raw(&'a [u8]),
+    Atom(&'a [u8]),
+}
+
+#[inline]
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+#[inline]
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn skip_pdf_ws_and_comments(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if is_pdf_ws(b) {
+            *pos += 1;
+        } else if b == b'%' {
+            *pos += 1;
+            while *pos < bytes.len() && !matches!(bytes[*pos], b'\r' | b'\n') {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn next_pdf_tok<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<PdfTok<'a>> {
+    skip_pdf_ws_and_comments(bytes, pos);
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    match bytes[start] {
+        b'<' if bytes.get(start + 1) == Some(&b'<') => {
+            *pos += 2;
+            Some(PdfTok::DictStart)
+        }
+        b'>' if bytes.get(start + 1) == Some(&b'>') => {
+            *pos += 2;
+            Some(PdfTok::DictEnd)
+        }
+        b'[' => {
+            *pos += 1;
+            Some(PdfTok::ArrStart)
+        }
+        b']' => {
+            *pos += 1;
+            Some(PdfTok::ArrEnd)
+        }
+        b'(' => {
+            *pos += 1;
+            let mut depth = 1usize;
+            while *pos < bytes.len() && depth > 0 {
+                match bytes[*pos] {
+                    b'\\' => *pos = (*pos + 2).min(bytes.len()),
+                    b'(' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            Some(PdfTok::Raw(&bytes[start..*pos]))
+        }
+        b'<' => {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos] != b'>' {
+                *pos += 1;
+            }
+            if *pos < bytes.len() {
+                *pos += 1;
+            }
+            Some(PdfTok::Raw(&bytes[start..*pos]))
+        }
+        b'/' => {
+            *pos += 1;
+            while *pos < bytes.len() && !is_pdf_ws(bytes[*pos]) && !is_pdf_delim(bytes[*pos]) {
+                *pos += 1;
+            }
+            Some(PdfTok::Name(&bytes[start..*pos]))
+        }
+        b')' | b'>' | b'{' | b'}' => {
+            *pos += 1;
+            Some(PdfTok::Raw(&bytes[start..*pos]))
+        }
+        _ => {
+            while *pos < bytes.len() && !is_pdf_ws(bytes[*pos]) && !is_pdf_delim(bytes[*pos]) {
+                *pos += 1;
+            }
+            Some(PdfTok::Atom(&bytes[start..*pos]))
+        }
+    }
+}
+
+fn parse_ascii_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+}
+
+fn parse_ascii_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    core::str::from_utf8(s).ok()?.parse::<u16>().ok()
+}
+
+/// Advance `pos` past one complete PDF value (including `<id> <gen> R`, nested `<<...>>`, or `[...]`).
+fn skip_pdf_value(bytes: &[u8], pos: &mut usize) -> bool {
+    let Some(tok) = next_pdf_tok(bytes, pos) else {
+        return false;
+    };
+    match tok {
+        PdfTok::DictStart => {
+            let mut depth = 1usize;
+            while let Some(t) = next_pdf_tok(bytes, pos) {
+                match t {
+                    PdfTok::DictStart => depth += 1,
+                    PdfTok::DictEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        PdfTok::ArrStart => {
+            let mut depth = 1usize;
+            while let Some(t) = next_pdf_tok(bytes, pos) {
+                match t {
+                    PdfTok::ArrStart => depth += 1,
+                    PdfTok::ArrEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        PdfTok::Atom(a) if parse_ascii_u32(a).is_some() => {
+            let save = *pos;
+            if let (Some(PdfTok::Atom(g)), Some(PdfTok::Atom(b"R"))) =
+                (next_pdf_tok(bytes, pos), next_pdf_tok(bytes, pos))
+            {
+                if parse_ascii_u16(g).is_some() {
+                    return true;
+                }
+            }
+            *pos = save;
+            true
+        }
+        _ => true,
+    }
+}
+
+fn extract_pdf_dict_entry<'a>(dict_bytes: &'a [u8], want_key: &[u8]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    let PdfTok::DictStart = next_pdf_tok(dict_bytes, &mut pos)? else {
+        return None;
+    };
+    loop {
+        let tok = next_pdf_tok(dict_bytes, &mut pos)?;
+        match tok {
+            PdfTok::DictEnd => return None,
+            PdfTok::Name(k) => {
+                skip_pdf_ws_and_comments(dict_bytes, &mut pos);
+                let val_start = pos;
+                if !skip_pdf_value(dict_bytes, &mut pos) {
+                    return None;
+                }
+                if k == want_key {
+                    return Some(&dict_bytes[val_start..pos]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_indirect_ref(val: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    let PdfTok::Atom(id_s) = next_pdf_tok(val, &mut pos)? else {
+        return None;
+    };
+    let PdfTok::Atom(gen_s) = next_pdf_tok(val, &mut pos)? else {
+        return None;
+    };
+    let PdfTok::Atom(b"R") = next_pdf_tok(val, &mut pos)? else {
+        return None;
+    };
+    if next_pdf_tok(val, &mut pos).is_some() {
+        return None;
+    }
+    let _ = parse_ascii_u16(gen_s)?;
+    parse_ascii_u32(id_s)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let end = haystack.len() - needle.len() + 1;
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..end].iter().position(|&b| b == first) {
+        let idx = pos + rel;
+        if &haystack[idx + 1..idx + needle.len()] == rest {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+fn trim_pdf_slice(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if is_pdf_ws(b) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if is_pdf_ws(b) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
+    let mut objs: HashMap<u32, SrcPdfObj> = HashMap::new();
+    let mut obj_streams: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut pos = 0usize;
+    let mut prev2: Option<&[u8]> = None;
+    let mut prev1: Option<&[u8]> = None;
+
+    while let Some(tok) = next_pdf_tok(bytes, &mut pos) {
+        if tok == PdfTok::Atom(b"obj") {
+            if let (Some(id_s), Some(gen_s)) = (prev2, prev1) {
+                if let (Some(id), Some(_)) = (parse_ascii_u32(id_s), parse_ascii_u16(gen_s)) {
+                    skip_pdf_ws_and_comments(bytes, &mut pos);
+                    let body_start = pos;
+                    if skip_pdf_value(bytes, &mut pos) {
+                        let val_end = pos;
+                        let after_val = pos;
+                        match next_pdf_tok(bytes, &mut pos) {
+                            Some(PdfTok::Atom(b"stream")) => {
+                                let dict = trim_pdf_slice(&bytes[body_start..val_end]).to_vec();
+                                let mut s_start = pos;
+                                if bytes.get(s_start) == Some(&b'\r') && bytes.get(s_start + 1) == Some(&b'\n') {
+                                    s_start += 2;
+                                } else if matches!(bytes.get(s_start), Some(b'\n' | b'\r')) {
+                                    s_start += 1;
+                                }
+                                let direct_len = extract_pdf_dict_entry(&dict, b"/Length")
+                                    .and_then(|v| parse_ascii_u32(trim_pdf_slice(v)))
+                                    .map(|n| n as usize);
+                                let (s_end, next_pos) = if let Some(len) = direct_len.filter(|&l| {
+                                    s_start.checked_add(l).is_some_and(| end| {
+                                        end <= bytes.len() && {
+                                            let mut p = end;
+                                            skip_pdf_ws_and_comments(bytes, &mut p);
+                                            bytes[p..].starts_with(b"endstream")
+                                        }
+                                    })
+                                }) {
+                                    let end = s_start + len;
+                                    let mut p = end;
+                                    skip_pdf_ws_and_comments(bytes, &mut p);
+                                    (end, (p + 9).min(bytes.len()))
+                                } else if let Some(rel) = find_bytes(&bytes[s_start..], b"endstream") {
+                                    let mut end = s_start + rel;
+                                    if end >= s_start + 2 && &bytes[end - 2..end] == b"\r\n" {
+                                        end -= 2;
+                                    } else if end > s_start && matches!(bytes[end - 1], b'\n' | b'\r') {
+                                        end -= 1;
+                                    }
+                                    (end, (s_start + rel + 9).min(bytes.len()))
+                                } else {
+                                    (s_start, bytes.len())
+                                };
+                                let data = bytes[s_start..s_end].to_vec();
+                                pos = next_pos;
+                                let save_end = pos;
+                                if next_pdf_tok(bytes, &mut pos) != Some(PdfTok::Atom(b"endobj")) {
+                                    pos = save_end;
+                                }
+                                if extract_pdf_dict_entry(&dict, b"/Type")
+                                    .map(trim_pdf_slice)
+                                    == Some(b"/ObjStm")
+                                {
+                                    obj_streams.push((dict.clone(), data.clone()));
+                                }
+                                objs.insert(id, SrcPdfObj::Stream { dict, data });
+                                prev2 = None;
+                                prev1 = None;
+                                continue;
+                            }
+                            Some(PdfTok::Atom(b"endobj")) => {
+                                let body = trim_pdf_slice(&bytes[body_start..val_end]).to_vec();
+                                objs.insert(id, SrcPdfObj::Body(body));
+                                prev2 = None;
+                                prev1 = None;
+                                continue;
+                            }
+                            _ => {
+                                pos = after_val;
+                                let body = trim_pdf_slice(&bytes[body_start..val_end]).to_vec();
+                                objs.insert(id, SrcPdfObj::Body(body));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prev2 = prev1;
+        prev1 = match tok {
+            PdfTok::Atom(a) => Some(a),
+            _ => None,
+        };
+    }
+
+    // Also unpack PDF 1.5 `/Type /ObjStm` compressed object streams so matplotlib / Cairo / pdfTeX
+    // PDF figures with compressed font descriptors or resources embed cleanly.
+    for (dict, raw) in obj_streams {
+        let Some(n_objs) = extract_pdf_dict_entry(&dict, b"/N")
+            .and_then(|v| parse_ascii_u32(trim_pdf_slice(v)))
+            .map(|n| n as usize)
+        else {
+            continue;
+        };
+        let Some(first_off) = extract_pdf_dict_entry(&dict, b"/First")
+            .and_then(|v| parse_ascii_u32(trim_pdf_slice(v)))
+            .map(|n| n as usize)
+        else {
+            continue;
+        };
+        let is_flate = extract_pdf_dict_entry(&dict, b"/Filter")
+            .is_some_and(|f| find_bytes(f, b"/FlateDecode").is_some());
+        let decoded_buf;
+        let unpacked: &[u8] = if is_flate {
+            let Ok(dec) = ferritex_core::zlib::zlib_decompress_limited(&raw, 16 << 20) else {
+                continue;
+            };
+            decoded_buf = dec;
+            &decoded_buf
+        } else {
+            &raw
+        };
+        if first_off > unpacked.len() || n_objs > 8192 {
+            continue;
+        }
+        let mut hpos = 0usize;
+        let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(n_objs.min(256));
+        for _ in 0..n_objs {
+            let Some(PdfTok::Atom(id_s)) = next_pdf_tok(&unpacked[..first_off], &mut hpos) else {
+                break;
+            };
+            let Some(PdfTok::Atom(off_s)) = next_pdf_tok(&unpacked[..first_off], &mut hpos) else {
+                break;
+            };
+            let (Some(oid), Some(rel)) = (parse_ascii_u32(id_s), parse_ascii_u32(off_s)) else {
+                break;
+            };
+            let Some(abs) = first_off.checked_add(rel as usize).filter(|&a| a <= unpacked.len()) else {
+                break;
+            };
+            pairs.push((oid, abs));
+        }
+        for (i, &(oid, start)) in pairs.iter().enumerate() {
+            if objs.contains_key(&oid) {
+                continue;
+            }
+            let end = pairs.get(i + 1).map_or(unpacked.len(), |&(_, next_s)| next_s.max(start));
+            let slice = trim_pdf_slice(&unpacked[start..end]);
+            if !slice.is_empty() {
+                objs.insert(oid, SrcPdfObj::Body(slice.to_vec()));
+            }
+        }
+    }
+
+    objs
+}
+
+fn rewrite_pdf_tokens(
+    slice: &[u8],
+    override_stream_len: Option<usize>,
+    remap: &mut HashMap<u32, usize>,
+    queue: &mut Vec<u32>,
+    offsets: &mut Vec<usize>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() + 16);
+    let mut pos = 0usize;
+    let push_sep = |out: &mut Vec<u8>, next_first: u8| {
+        if let Some(&last) = out.last() {
+            if !is_pdf_ws(last)
+                && !matches!(last, b'[' | b'>' | b')')
+                && !is_pdf_delim(next_first)
+            {
+                out.push(b' ');
+            } else if last == b'>' && next_first == b'>' {
+                out.push(b' ');
+            } else if last == b'<' && next_first == b'<' {
+                out.push(b' ');
+            }
+        }
+    };
+
+    while let Some(tok) = next_pdf_tok(slice, &mut pos) {
+        match tok {
+            PdfTok::DictStart => {
+                if out.last().is_some_and(|&b| !is_pdf_ws(b)) {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b"<< ");
+            }
+            PdfTok::DictEnd => {
+                if out.last().is_some_and(|&b| !is_pdf_ws(b)) {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b">>");
+            }
+            PdfTok::ArrStart => {
+                if out.last().is_some_and(|&b| !is_pdf_ws(b) && b != b'[') {
+                    out.push(b' ');
+                }
+                out.push(b'[');
+            }
+            PdfTok::ArrEnd => {
+                out.push(b']');
+            }
+            PdfTok::Name(b"/Length") if override_stream_len.is_some() => {
+                let len = override_stream_len.unwrap();
+                let _ = skip_pdf_value(slice, &mut pos);
+                if out.last().is_some_and(|&b| !is_pdf_ws(b)) {
+                    out.push(b' ');
+                }
+                let s = format!("/Length {len}");
+                out.extend_from_slice(s.as_bytes());
+            }
+            PdfTok::Name(b"/Parent") => {
+                let save = pos;
+                if let (Some(PdfTok::Atom(id_s)), Some(PdfTok::Atom(g_s)), Some(PdfTok::Atom(b"R"))) = (
+                    next_pdf_tok(slice, &mut pos),
+                    next_pdf_tok(slice, &mut pos),
+                    next_pdf_tok(slice, &mut pos),
+                ) {
+                    if parse_ascii_u32(id_s).is_some() && parse_ascii_u16(g_s).is_some() {
+                        // Drop `/Parent <id> <gen> R` back-pointers into the source page tree.
+                        continue;
+                    }
+                }
+                pos = save;
+                if out.last().is_some_and(|&b| !is_pdf_ws(b)) {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b"/Parent");
+            }
+            PdfTok::Name(n) => {
+                if out.last().is_some_and(|&b| !is_pdf_ws(b) && b != b'[') {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(n);
+            }
+            PdfTok::Raw(r) => {
+                if out.last().is_some_and(|&b| !is_pdf_ws(b) && b != b'[') {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(r);
+            }
+            PdfTok::Atom(a) => {
+                if let Some(src_id) = parse_ascii_u32(a) {
+                    let save = pos;
+                    if let (Some(PdfTok::Atom(g_s)), Some(PdfTok::Atom(b"R"))) =
+                        (next_pdf_tok(slice, &mut pos), next_pdf_tok(slice, &mut pos))
+                    {
+                        if parse_ascii_u16(g_s).is_some() {
+                            let dst_id = if let Some(&existing) = remap.get(&src_id) {
+                                existing
+                            } else if remap.len() < 4096 {
+                                let nid = offsets.len();
+                                offsets.push(0);
+                                remap.insert(src_id, nid);
+                                queue.push(src_id);
+                                nid
+                            } else {
+                                0
+                            };
+                            push_sep(&mut out, b'0');
+                            if dst_id == 0 {
+                                out.extend_from_slice(b"null");
+                            } else {
+                                let s = format!("{dst_id} 0 R");
+                                out.extend_from_slice(s.as_bytes());
+                            }
+                            continue;
+                        }
+                    }
+                    pos = save;
+                }
+                push_sep(&mut out, a[0]);
+                out.extend_from_slice(a);
+            }
+        }
+    }
+    out
+}
+
+/// Extract and clone the first page's `/Resources` dictionary (and all transitively referenced
+/// font, encoding, ToUnicode, ExtGState, ColorSpace, Pattern, Shading, and nested XObject
+/// objects) from an embedded `.pdf` graphic into `(pdf, offsets)`.
+fn clone_embedded_pdf_resources(
+    src_bytes: &[u8],
+    pdf: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+) -> String {
+    let objs = index_embedded_pdf_objects(src_bytes);
+    if objs.is_empty() {
+        return String::from("<< >>");
+    }
+
+    // Locate the first `/Type /Page` object (in object-id order for determinism).
+    let mut ids: Vec<u32> = objs.keys().copied().collect();
+    ids.sort_unstable();
+    let page_id = ids.iter().copied().find(|id| {
+        matches!(
+            objs.get(id),
+            Some(SrcPdfObj::Body(b))
+                if extract_pdf_dict_entry(b, b"/Type").map(trim_pdf_slice) == Some(b"/Page")
+        )
+    });
+
+    // Walk from the page up `/Parent` (up to 8 hops) to find `/Resources`.
+    let mut cur_id = page_id;
+    let mut raw_res: Option<Vec<u8>> = None;
+    for _ in 0..8 {
+        let Some(cid) = cur_id else { break };
+        let Some(SrcPdfObj::Body(dict)) = objs.get(&cid) else {
+            break;
+        };
+        if let Some(res_entry) = extract_pdf_dict_entry(dict, b"/Resources") {
+            let trimmed = trim_pdf_slice(res_entry);
+            if let Some(rid) = parse_indirect_ref(trimmed) {
+                if let Some(SrcPdfObj::Body(rdict)) = objs.get(&rid) {
+                    raw_res = Some(rdict.clone());
+                } else {
+                    raw_res = Some(trimmed.to_vec());
+                }
+            } else {
+                raw_res = Some(trimmed.to_vec());
+            }
+            break;
+        }
+        cur_id = extract_pdf_dict_entry(dict, b"/Parent")
+            .map(trim_pdf_slice)
+            .and_then(parse_indirect_ref);
+    }
+
+    let Some(res_bytes) = raw_res else {
+        return String::from("<< >>");
+    };
+
+    let mut remap: HashMap<u32, usize> = HashMap::new();
+    let mut queue: Vec<u32> = Vec::new();
+    let rewritten_res = rewrite_pdf_tokens(&res_bytes, None, &mut remap, &mut queue, offsets);
+
+    let mut q_idx = 0usize;
+    while q_idx < queue.len() {
+        let src_id = queue[q_idx];
+        q_idx += 1;
+        let dst_id = remap[&src_id];
+        offsets[dst_id] = pdf.len();
+        match objs.get(&src_id) {
+            Some(SrcPdfObj::Body(body)) => {
+                let rewritten = rewrite_pdf_tokens(body, None, &mut remap, &mut queue, offsets);
+                let hdr = format!("{dst_id} 0 obj\n");
+                pdf.extend_from_slice(hdr.as_bytes());
+                pdf.extend_from_slice(&rewritten);
+                pdf.extend_from_slice(b"\nendobj\n");
+            }
+            Some(SrcPdfObj::Stream { dict, data }) => {
+                let rewritten =
+                    rewrite_pdf_tokens(dict, Some(data.len()), &mut remap, &mut queue, offsets);
+                let hdr = format!("{dst_id} 0 obj\n");
+                pdf.extend_from_slice(hdr.as_bytes());
+                pdf.extend_from_slice(&rewritten);
+                pdf.extend_from_slice(b"\nstream\n");
+                pdf.extend_from_slice(data);
+                pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+            None => {
+                let hdr = format!("{dst_id} 0 obj\nnull\nendobj\n");
+                pdf.extend_from_slice(hdr.as_bytes());
+            }
+        }
+    }
+
+    String::from_utf8(rewritten_res).unwrap_or_else(|_| String::from("<< >>"))
 }
 
 /// Write one `/FlateDecode` image XObject for decoded PNG samples.
@@ -1178,5 +1805,68 @@ fn win_ansi_byte(ch: char) -> Option<u8> {
         '\u{00a7}' => Some(0xa7),
         '\u{00b6}' => Some(0xb6),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferritex_core::{Scaled, SourceSpan};
+    use ferritex_layout::{LayoutElement, ShippedPage};
+    use ferritex_vfs::MemoryVfs;
+
+    #[test]
+    fn clones_embedded_pdf_form_resources_and_remaps_indirect_refs() {
+        let fig_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 4 0 R >> >> >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 5 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Parent 2 0 R >>\nendobj\n\
+5 0 obj\n<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 20 Td (Axis) Tj ET\nendstream\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+
+        let vfs = MemoryVfs::new();
+        vfs.insert_file("plot.pdf", fig_pdf.to_vec());
+
+        let page = ShippedPage {
+            page_number: 1,
+            display_number: 1,
+            page_width: Scaled::from_pt_int(612),
+            page_height: Scaled::from_pt_int(792),
+            page_bg_rgba: None,
+            elements: vec![LayoutElement::Image {
+                asset_path: "plot.pdf".to_string(),
+                page_num: 1,
+                angle_milli_deg: 0,
+                x: Scaled::from_pt_int(72),
+                top_y: Scaled::from_pt_int(72),
+                width: Scaled::from_pt_int(100),
+                height: Scaled::from_pt_int(50),
+                span: SourceSpan::default(),
+            }],
+            outlines: Vec::new(),
+            content_hash: 1,
+        };
+
+        let (out_pdf, warnings) = write_pdf_report(&[page], None, Some(&vfs));
+        assert!(warnings.is_empty(), "unexpected PDF warnings: {warnings:?}");
+        let txt = String::from_utf8_lossy(&out_pdf);
+        assert!(
+            txt.contains("/Subtype /Form"),
+            "embedded PDF must be emitted as a Form XObject"
+        );
+        assert!(
+            txt.contains("/Font << /F1 "),
+            "inherited /Resources /Font dictionary must be cloned onto Form XObject: {txt}"
+        );
+        assert!(
+            txt.contains("/BaseFont /Helvetica"),
+            "indirect /Font child object 4 0 R must be cloned and remapped into output PDF: {txt}"
+        );
+        // Verify /Parent back-pointer inside cloned object 4 was stripped so it never points into outer page tree.
+        assert!(
+            !txt.contains("/BaseFont /Helvetica /Parent"),
+            "/Parent back-pointer must be stripped from cloned embedded resources: {txt}"
+        );
     }
 }

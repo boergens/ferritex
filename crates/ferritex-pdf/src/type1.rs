@@ -74,7 +74,17 @@ impl Type1Program {
             if !enc.trim_start().starts_with("StandardEncoding") {
                 let enc = enc.split("readonly").next().unwrap_or(enc);
                 let enc = enc.split(" def").next().unwrap_or(enc);
-                let toks: Vec<&str> = enc.split_whitespace().collect();
+                let mut toks: Vec<&str> = Vec::new();
+                for ws_tok in enc.split_whitespace() {
+                    if let Some(slash_pos) = ws_tok[1..].find('/').map(|p| p + 1) {
+                        if !ws_tok.starts_with('/') {
+                            toks.push(&ws_tok[..slash_pos]);
+                            toks.push(&ws_tok[slash_pos..]);
+                            continue;
+                        }
+                    }
+                    toks.push(ws_tok);
+                }
                 let mut i = 0;
                 while i + 3 < toks.len() {
                     if toks[i] == "dup" && toks[i + 3] == "put" {

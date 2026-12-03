@@ -13,9 +13,10 @@ use ferritex_fonts::{FontSystem, ParsedPfb, TfmFont};
 use ferritex_vfs::VirtualFileSystem;
 
 use crate::glyph_unicode::glyph_unicode;
-use crate::glyphs::{candidates, combining_mark, decompose, AccentPos};
+use crate::glyphs::{candidates, combining_to_spacing, decompose, spacing_mark, AccentPos};
 use crate::type1::Type1Program;
 use ferritex_core::math_glyphs::raw_glyph_code;
+use ferritex_fonts::VfOp;
 
 /// Fonts tried, in order, for characters the run's own font cannot draw.
 const FALLBACK_FAMILIES: &[&str] = &["cmmi", "cmsy", "cmr", "cmex", "msam", "msbm", "cmtt"];
@@ -226,8 +227,8 @@ pub struct PdfFonts<'a> {
     embedded: Vec<EmbeddedFont>,
     by_tfm: HashMap<String, Option<usize>>,
     tfm_ids: HashMap<String, u32>,
-    key_tfm_cache: HashMap<(u8, u16, i32), (Arc<str>, u32)>,
-    memo: HashMap<(u32, char), Option<u32>>,
+    key_tfm_cache: HashMap<(u8, u16, i32), (Arc<str>, u32, Option<u16>)>,
+    memo: HashMap<(u32, u16, char), Option<u32>>,
     resolved: Vec<Resolved>,
     /// Characters no available font could draw (for a warning).
     pub missing: BTreeSet<(String, char)>,
@@ -251,8 +252,25 @@ impl<'a> PdfFonts<'a> {
         }
     }
 
-    pub(crate) fn run_tfm_name_pub(&self, key: FontKey) -> String {
-        self.run_tfm_name(key)
+    pub(crate) fn collect_preload_tfms(&self, key: FontKey, out: &mut Vec<String>) {
+        let primary = self.run_tfm_name(key);
+        if !out.contains(&primary) {
+            out.push(primary);
+        }
+        if let Some(fs) = self.fonts {
+            let resolved = fs.resolve(key);
+            if let Some(vf) = fs.virtual_font(resolved.tfm_id) {
+                let mut ids: Vec<u32> = vf.subfonts.keys().copied().collect();
+                ids.sort_unstable();
+                for id in ids {
+                    if let Some(sub) = vf.subfonts.get(&id) {
+                        if !out.contains(&sub.tfm_name) {
+                            out.push(sub.tfm_name.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The TFM a glyph run is set in (the real font behind a virtual font).
@@ -275,17 +293,21 @@ impl<'a> PdfFonts<'a> {
     }
 
     #[inline]
-    fn resolve_key_tfm(&mut self, key: FontKey) -> (Arc<str>, u32) {
+    fn resolve_key_tfm(&mut self, key: FontKey) -> (Arc<str>, u32, Option<u16>) {
         let k = (key.style as u8, key.tfm_id, key.size_sp.sp());
         if let Some(hit) = self.key_tfm_cache.get(&k) {
-            return (Arc::clone(&hit.0), hit.1);
+            return (Arc::clone(&hit.0), hit.1, hit.2);
         }
+        let vf_slot = self.fonts.and_then(|fs| {
+            let rk = fs.resolve(key);
+            fs.virtual_font(rk.tfm_id).map(|_| rk.tfm_id)
+        });
         let tfm = self.run_tfm_name(key);
         let next_id = self.tfm_ids.len() as u32;
         let tfm_id = *self.tfm_ids.entry(tfm.clone()).or_insert(next_id);
         let arc: Arc<str> = Arc::from(tfm.into_boxed_str());
-        self.key_tfm_cache.insert(k, (Arc::clone(&arc), tfm_id));
-        (arc, tfm_id)
+        self.key_tfm_cache.insert(k, (Arc::clone(&arc), tfm_id, vf_slot));
+        (arc, tfm_id, vf_slot)
     }
 
     fn load(&mut self, tfm: &str) -> Option<usize> {
@@ -382,34 +404,103 @@ impl<'a> PdfFonts<'a> {
 
     /// Find how to draw `ch` for a run set in `tfm` (id `tfm_id`) at `size_pt`; returns an
     /// index into `self.resolved`.
-    fn resolve(&mut self, tfm_id: u32, tfm: &str, size_pt: f64, ch: char) -> Option<u32> {
-        let key = (tfm_id, ch);
+    fn resolve(
+        &mut self,
+        tfm_id: u32,
+        vf_slot: Option<u16>,
+        tfm: &str,
+        size_pt: f64,
+        ch: char,
+    ) -> Option<u32> {
+        let key = (tfm_id, vf_slot.unwrap_or(u16::MAX), ch);
         if let Some(r) = self.memo.get(&key) {
             return *r;
         }
         if let Some(code) = raw_glyph_code(ch) {
-            // A glyph addressed by its TFM code (math typesetting): the font program's
-            // built-in encoding names it; the ToUnicode text is pdfTeX's (glyphtounicode.tex).
-            let found = self.load(tfm).and_then(|fi| {
-                let font = &mut self.embedded[fi];
-                let name = font
-                    .program
-                    .builtin
-                    .iter()
-                    .find(|(c, _)| *c == code)
-                    .map(|(_, n)| n.clone())?;
-                let text = glyph_unicode(tfm, &name).unwrap_or("");
-                let pdf_code = font.code_for(&name, text)?;
+            // Virtual-font packet expansion (e.g. `nxlmi03.vf` -> `LibertineMathMI` / `NewTXMI`):
+            // map the virtual character code through its DVI packet to the real Type 1 subfont.
+            let vf_expanded = vf_slot.and_then(|slot| {
+                let fs = self.fonts?;
+                let vf = fs.virtual_font(slot)?;
+                let em = ferritex_core::Scaled::from_pt_int(1000);
+                let ops = vf.expand_char(code, em, |_, _, _| ferritex_core::Scaled::from_pt_int(500))?;
+                let mut vf_key = fs.slot_font_key(slot);
+                vf_key.size_sp = em;
+                let vf_adv = fs.glyph(vf_key, code).width.to_pt_f64();
+                Some((ops, vf_adv))
+            });
+            let mut found = vf_expanded.and_then(|(ops, vf_adv)| {
+                let mut placed = Vec::with_capacity(ops.len());
+                let mut single_w = None;
+                for op in ops {
+                    if let VfOp::Glyph {
+                        subfont_tfm,
+                        char_code,
+                        dx,
+                        dy,
+                        ..
+                    } = op
+                    {
+                        let fi = self.load(&subfont_tfm)?;
+                        let font = &mut self.embedded[fi];
+                        let name = font
+                            .program
+                            .builtin
+                            .iter()
+                            .find(|(c, _)| *c == char_code)
+                            .map(|(_, n)| n.clone())?;
+                        let text = glyph_unicode(&subfont_tfm, &name);
+                        let pdf_code = font.code_for(&name, text.as_deref().unwrap_or(""))?;
+                        if placed.is_empty() {
+                            single_w = Some(font.width(&name));
+                        } else {
+                            single_w = None;
+                        }
+                        placed.push(Placed {
+                            font: fi,
+                            code: pdf_code,
+                            dx: dx.to_pt_f64(),
+                            dy: -dy.to_pt_f64(),
+                        });
+                    }
+                }
+                if placed.is_empty() {
+                    return None;
+                }
+                let advance = if vf_adv > 0.0 {
+                    vf_adv
+                } else {
+                    single_w.unwrap_or(500.0)
+                };
                 Some(Resolved {
-                    glyphs: vec![Placed {
-                        font: fi,
-                        code: pdf_code,
-                        dx: 0.0,
-                        dy: 0.0,
-                    }],
-                    advance: font.width(&name),
+                    glyphs: placed,
+                    advance,
                 })
             });
+            // Direct TFM code (math typesetting): the font program's built-in encoding names it;
+            // the ToUnicode text is pdfTeX's (glyphtounicode.tex + AGL uni/u names).
+            if found.is_none() {
+                found = self.load(tfm).and_then(|fi| {
+                    let font = &mut self.embedded[fi];
+                    let name = font
+                        .program
+                        .builtin
+                        .iter()
+                        .find(|(c, _)| *c == code)
+                        .map(|(_, n)| n.clone())?;
+                    let text = glyph_unicode(tfm, &name);
+                    let pdf_code = font.code_for(&name, text.as_deref().unwrap_or(""))?;
+                    Some(Resolved {
+                        glyphs: vec![Placed {
+                            font: fi,
+                            code: pdf_code,
+                            dx: 0.0,
+                            dy: 0.0,
+                        }],
+                        advance: font.width(&name),
+                    })
+                });
+            }
             let idx = match found {
                 Some(r) => {
                     self.resolved.push(r);
@@ -424,10 +515,10 @@ impl<'a> PdfFonts<'a> {
             return idx;
         }
         // Text extraction gives a ligature's letters (as pdfTeX's ToUnicode does for the
-        // `fi`, `ffl`, ... glyphs).
+        // `fi`, `ffl`, ... glyphs), and spacing modifiers for raw combining accents.
         let text = match ligature_letters(ch) {
             Some(letters) => letters.to_string(),
-            None => ch.to_string(),
+            None => combining_to_spacing(ch).unwrap_or(ch).to_string(),
         };
         // Math layout still places big operators and radicals like baseline glyphs, while the
         // cmex/cmsy versions hang below the baseline (TeX centres them on the axis). Until math
@@ -542,7 +633,7 @@ impl<'a> PdfFonts<'a> {
         if matches!(ch, 'Ł' | 'ł') {
             let base = if ch == 'Ł' { "L" } else { "l" };
             let font = &mut self.embedded[fi];
-            let b = font.code_for(base, &ch.to_string())?;
+            let b = font.code_for(base, base)?;
             let s = font.code_for("suppress", "")?;
             let w = font.width(base);
             let dx = if ch == 'Ł' { -40.0 } else { 0.0 };
@@ -570,7 +661,7 @@ impl<'a> PdfFonts<'a> {
             'j' => String::from("dotlessj"),
             c => c.to_string(),
         };
-        let mark = combining_mark(accent).map(|m| m.to_string()).unwrap_or_default();
+        let mark = spacing_mark(accent).map(|m| m.to_string()).unwrap_or_default();
         let (h, xh, slant) = self.tfm_vertical_metrics(fi, &base_name);
         let font = &mut self.embedded[fi];
         let base_name = if font.program.has_glyph(&base_name) {
@@ -660,7 +751,7 @@ impl<'a> PdfFonts<'a> {
             return;
         }
         let hz = 1.0 + (key.expand_permille as f64) / 1000.0;
-        let (tfm, tfm_id) = self.resolve_key_tfm(key);
+        let (tfm, tfm_id, vf_slot) = self.resolve_key_tfm(key);
         if self.load(&tfm).is_none() && self.embedded.is_empty() {
             // No Type 1 fonts available at all (no TeX Live): fall back to base-14 Times.
             self.fallback_base14 = true;
@@ -711,7 +802,7 @@ impl<'a> PdfFonts<'a> {
                 cur_x += space_w * hz;
                 continue;
             }
-            let Some(ri) = self.resolve(tfm_id, &tfm, size, ch) else {
+            let Some(ri) = self.resolve(tfm_id, vf_slot, &tfm, size, ch) else {
                 flush(s, &mut open);
                 cur_x += size * 0.5 * hz;
                 continue;

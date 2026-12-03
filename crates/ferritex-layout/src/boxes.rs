@@ -208,6 +208,8 @@ pub struct PageCarryover {
     pub col_top_float_items_len: usize,
     /// Whether `\maketitle` has already been emitted (for classes where `abstract` precedes `\maketitle`).
     pub maketitle_seen: bool,
+    /// Author affiliation/address lines deferred to `\end{document}` (`amsart.cls` `\enddoc@text`).
+    pub deferred_end_addresses: Vec<String>,
 }
 
 /// Shipped-out typeset page with exact `Scaled` geometry, PDF links/bookmarks, and SyncTeX spans.

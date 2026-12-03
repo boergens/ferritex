@@ -119,6 +119,20 @@ pub fn candidates(ch: char) -> Vec<String> {
         '\u{02DB}' => add(&["ogonek"]),
         '\u{02DC}' => add(&["tilde"]),
         '\u{02DD}' => add(&["hungarumlaut"]),
+        // Combining diacritical marks fallback to their spacing Type 1 accent glyphs.
+        '\u{0300}' => add(&["grave"]),
+        '\u{0301}' => add(&["acute"]),
+        '\u{0302}' => add(&["circumflex"]),
+        '\u{0303}' => add(&["tilde"]),
+        '\u{0304}' => add(&["macron"]),
+        '\u{0306}' => add(&["breve"]),
+        '\u{0307}' => add(&["dotaccent"]),
+        '\u{0308}' => add(&["dieresis"]),
+        '\u{030A}' => add(&["ring"]),
+        '\u{030B}' => add(&["hungarumlaut"]),
+        '\u{030C}' => add(&["caron"]),
+        '\u{0327}' => add(&["cedilla"]),
+        '\u{0328}' => add(&["ogonek"]),
         '\u{2013}' => add(&["endash"]),
         '\u{2014}' => add(&["emdash"]),
         '\u{2016}' => add(&["bardbl"]),
@@ -405,22 +419,43 @@ pub fn decompose(ch: char) -> Option<(char, &'static str, AccentPos)> {
     Some((base, acc, pos))
 }
 
-/// The combining mark for an accent glyph name (for ToUnicode of composed letters).
-pub fn combining_mark(accent: &str) -> Option<char> {
+/// The spacing modifier character for an accent glyph name, matching pdfTeX's
+/// `glyphtounicode.tex` so PDF text extractors combine the accent onto the base letter
+/// without splitting words in content-stream (`-raw`) order.
+pub fn spacing_mark(accent: &str) -> Option<char> {
     Some(match accent {
-        "grave" => '\u{0300}',
-        "acute" => '\u{0301}',
-        "circumflex" => '\u{0302}',
-        "tilde" => '\u{0303}',
-        "macron" => '\u{0304}',
-        "breve" => '\u{0306}',
-        "dotaccent" => '\u{0307}',
-        "dieresis" => '\u{0308}',
-        "ring" => '\u{030A}',
-        "hungarumlaut" => '\u{030B}',
-        "caron" => '\u{030C}',
-        "cedilla" => '\u{0327}',
-        "ogonek" => '\u{0328}',
+        "grave" => '\u{0060}',
+        "acute" => '\u{00B4}',
+        "circumflex" => '\u{02C6}',
+        "tilde" => '\u{02DC}',
+        "macron" => '\u{00AF}',
+        "breve" => '\u{02D8}',
+        "dotaccent" => '\u{02D9}',
+        "dieresis" => '\u{00A8}',
+        "ring" => '\u{02DA}',
+        "hungarumlaut" => '\u{02DD}',
+        "caron" => '\u{02C7}',
+        "cedilla" => '\u{00B8}',
+        "ogonek" => '\u{02DB}',
+        _ => return None,
+    })
+}
+
+pub fn combining_to_spacing(ch: char) -> Option<char> {
+    Some(match ch {
+        '\u{0300}' => '\u{0060}',
+        '\u{0301}' => '\u{00B4}',
+        '\u{0302}' => '\u{02C6}',
+        '\u{0303}' => '\u{02DC}',
+        '\u{0304}' => '\u{00AF}',
+        '\u{0306}' => '\u{02D8}',
+        '\u{0307}' => '\u{02D9}',
+        '\u{0308}' => '\u{00A8}',
+        '\u{030A}' => '\u{02DA}',
+        '\u{030B}' => '\u{02DD}',
+        '\u{030C}' => '\u{02C7}',
+        '\u{0327}' => '\u{00B8}',
+        '\u{0328}' => '\u{02DB}',
         _ => return None,
     })
 }

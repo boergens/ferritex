@@ -574,8 +574,39 @@ pub(crate) static FONT_GLYPH_TO_UNICODE: &[(&str, &str, &str)] = &[
     ("msam9", "diamond", "\u{2662}"),
 ];
 
-/// The Unicode text pdfTeX gives glyph `name` of TFM font `font`, if any.
-pub(crate) fn glyph_unicode(font: &str, name: &str) -> Option<&'static str> {
+/// The Unicode text pdfTeX gives glyph `name` of TFM font `font`, if any,
+/// including Adobe Glyph List `uniXXXX` / `uXXXX..uXXXXXX` names and `.variant` stems.
+pub(crate) fn glyph_unicode(font: &str, name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    if let Some(s) = glyph_unicode_exact(font, name) {
+        return Some(Cow::Borrowed(s));
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    if stem != name {
+        if let Some(s) = glyph_unicode_exact(font, stem) {
+            return Some(Cow::Borrowed(s));
+        }
+    }
+    if let Some(hex) = stem.strip_prefix("uni") {
+        if hex.len() >= 4 && hex.len().is_multiple_of(4) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = String::with_capacity(hex.len() / 4);
+            for chunk in hex.as_bytes().chunks_exact(4) {
+                let s = core::str::from_utf8(chunk).ok()?;
+                let cp = u32::from_str_radix(s, 16).ok()?;
+                out.push(char::from_u32(cp)?);
+            }
+            return Some(Cow::Owned(out));
+        }
+    } else if let Some(hex) = stem.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let cp = u32::from_str_radix(hex, 16).ok()?;
+            return char::from_u32(cp).map(|c| Cow::Owned(c.to_string()));
+        }
+    }
+    None
+}
+
+fn glyph_unicode_exact(font: &str, name: &str) -> Option<&'static str> {
     if let Ok(i) = FONT_GLYPH_TO_UNICODE.binary_search_by(|(f, g, _)| {
         (f.as_bytes(), g.as_bytes()).cmp(&(font.as_bytes(), name.as_bytes()))
     }) {

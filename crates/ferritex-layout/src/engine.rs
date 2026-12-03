@@ -348,6 +348,10 @@ impl IncrementalEngine {
         while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
+            if is_begin_doc {
+                configure_preamble_layout(source, &mut vm.eqtb);
+                activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
+            }
             stomach.process_command(
                 cmd,
                 &mut vm.eqtb,
@@ -511,6 +515,10 @@ impl IncrementalEngine {
         while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
+            if is_begin_doc {
+                configure_preamble_layout(source, &mut vm.eqtb);
+                activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
+            }
             stomach.process_command(
                 cmd,
                 &mut vm.eqtb,
@@ -728,6 +736,10 @@ impl IncrementalEngine {
 
         while let Some(cmd) = vm.next_layout_command() {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
+            if matches!(cmd, StomachCommand::BeginDocument { .. }) {
+                configure_preamble_layout(new_source, &mut vm.eqtb);
+                activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
+            }
             stomach.process_command(
                 cmd,
                 &mut vm.eqtb,
@@ -1064,6 +1076,9 @@ fn shift_carryover_spans(co: &mut EngineCarryover, from: usize, byte_delta: isiz
 }
 
 const LAYOUT_CLASS_REG: usize = 4238;
+const LAYOUT_FLAG_REVTEX_PREPRINT: i32 = 1 << 10;
+const LAYOUT_FLAG_TIMES_FONT: i32 = 1 << 11;
+const LAYOUT_FLAG_CUSTOM_GEOM: i32 = 1 << 12;
 
 struct SavedVListContext {
     hlist: Vec<HItem>,
@@ -1627,8 +1642,8 @@ impl StomachBuilder {
                     self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
                 } else if standard {
                     self.begin_standard_abstract(eqtb, fonts, hyphen, span);
-                } else if matches!(cls_kind, 2 | 3) && !self.carryover.maketitle_seen {
-                    // revtex4-2 and acmart: `\begin{abstract}...\end{abstract}` precedes
+                } else if matches!(cls_kind, 2 | 3 | 5) && !self.carryover.maketitle_seen {
+                    // revtex4-2, acmart, and amsart: `\begin{abstract}...\end{abstract}` precedes
                     // `\maketitle` in source and is emitted inside/after `\maketitle`.
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
@@ -1645,18 +1660,119 @@ impl StomachBuilder {
                         self.carryover.left_margin_extra = Scaled::from_pt_f64(36.0);
                         self.carryover.right_margin_extra = Scaled::from_pt_f64(36.0);
                         self.carryover.suppress_next_indent = true;
+                        let mut fk = eqtb.font();
+                        fk.size_sp = Scaled::from_pt_f64(9.0);
+                        eqtb.set_font(fk, false);
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                            false,
+                        );
+                    } else if cls_kind == 5 {
+                        // amsart.cls (measured from pdflatex): 36pt side margins, 8pt/10pt, 12pt indent, inline `Abstract.`
+                        self.carryover.left_margin_extra = Scaled::from_pt_f64(36.0);
+                        self.carryover.right_margin_extra = Scaled::from_pt_f64(36.0);
+                        self.carryover.suppress_next_indent = false;
+                        eqtb.set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(12.0), false);
+                        let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                        let bold8 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(8.0));
+                        eqtb.set_font(rom8, false);
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+                            false,
+                        );
+                        typeset_text_hitems(
+                            &mut self.hlist,
+                            "Abstract.",
+                            bold8,
+                            eqtb.color_rgba(),
+                            span,
+                            fonts,
+                            true,
+                            Some(&*eqtb),
+                        );
+                        self.hlist.push(HItem::Glue {
+                            spec: fonts.space_glue(rom8),
+                            span,
+                        });
                     } else {
                         // acmart: column-1 abstract starting with "Abstract" section heading.
                         self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
+                        let mut fk = eqtb.font();
+                        fk.size_sp = Scaled::from_pt_f64(9.0);
+                        eqtb.set_font(fk, false);
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
+                            false,
+                        );
                     }
-                    let mut fk = eqtb.font();
-                    fk.size_sp = Scaled::from_pt_f64(9.0);
-                    eqtb.set_font(fk, false);
+                } else if cls_kind == 5 {
+                    // amsart abstract placed after \maketitle: 36pt margins, 8pt/10pt, inline `Abstract.`
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.carryover.left_margin_extra = Scaled::from_pt_f64(36.0);
+                    self.carryover.right_margin_extra = Scaled::from_pt_f64(36.0);
+                    self.carryover.suppress_next_indent = false;
+                    eqtb.set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(12.0), false);
+                    let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                    let bold8 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(8.0));
+                    eqtb.set_font(rom8, false);
+                    eqtb.set_skip(
+                        SkipReg::BASELINESKIP,
+                        GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+                        false,
+                    );
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        "Abstract.",
+                        bold8,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: fonts.space_glue(rom8),
+                        span,
+                    });
+                } else if cls_kind == 6 {
+                    // llncs.cls (measured from pdflatex): 20pt skip, 28.45pt (1cm) side margins, 9pt/11pt, inline `Abstract.`
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.addvspace(
+                        GlueSpec::new(
+                            Scaled::from_pt_f64(20.0),
+                            Scaled::from_pt_f64(4.0),
+                            Scaled::from_pt_f64(5.0),
+                        ),
+                        span,
+                    );
+                    self.carryover.left_margin_extra = Scaled::from_pt_f64(28.45274);
+                    self.carryover.right_margin_extra = Scaled::from_pt_f64(28.45274);
+                    self.carryover.suppress_next_indent = true;
+                    let rom9 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(9.0));
+                    let bold9 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(9.0));
+                    eqtb.set_font(rom9, false);
                     eqtb.set_skip(
                         SkipReg::BASELINESKIP,
                         GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
                         false,
                     );
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        "Abstract.",
+                        bold9,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::fixed(Scaled::from_pt_f64(4.5)),
+                        span,
+                    });
                 } else if cls_kind == 1 {
                     // IEEEtran: bold inline `Abstract—` run-in paragraph in 9pt bold on 10pt leading.
                     self.flush_paragraph(eqtb, fonts, hyphen);
@@ -1712,6 +1828,8 @@ impl StomachBuilder {
                     self.carryover.right_margin_extra = Scaled::ZERO;
                     if cls_kind == 3 {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                    } else if cls_kind == 5 {
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(22.0)), true, span);
                     }
                     self.deferred_abstract_vitems = core::mem::take(&mut self.carryover.pending_vitems);
                     eqtb.set_dimen(DimenReg::HSIZE, prev_hsize, false);
@@ -1747,6 +1865,17 @@ impl StomachBuilder {
                             footnotes: Vec::new(),
                             span,
                         }));
+                    } else if cls_kind == 5 {
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(22.0)), true, span);
+                    } else if cls_kind == 6 {
+                        self.addvspace(
+                            GlueSpec::new(
+                                Scaled::from_pt_f64(20.0),
+                                Scaled::from_pt_f64(3.0),
+                                Scaled::from_pt_f64(5.0),
+                            ),
+                            span,
+                        );
                     } else {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
                     }
@@ -2101,147 +2230,288 @@ impl StomachBuilder {
                 ..
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
+                let is_lstlisting = caption.is_some() || line_numbers;
                 let avail_w = (eqtb.dimen(DimenReg::HSIZE)
                     - self.carryover.left_margin_extra
                     - self.carryover.right_margin_extra)
                     .max(Scaled::from_pt_int(80));
 
-                if let Some(cap_str) = caption {
-                    let cap_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(8.8));
-                    let cap_box =
-                        self.text_box(&cap_str, cap_fk, eqtb.color_rgba(), span, fonts);
-                    let mut cap_elems = Vec::new();
-                    blit_box(&mut cap_elems, &cap_box, Scaled::ZERO, Scaled::ZERO);
+                if is_lstlisting {
+                    // `listings.sty` (`columns=[c]fixed`, `basewidth=0.6em`, `basicstyle=\normalfont`,
+                    // `\lst@numbersep=10pt` in the left margin).
+                    let class_pt = eqtb.count(CountReg::CLASS_PT);
+                    let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+                    let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+                    let basic_sz = Scaled::from_pt_f64(normal_pt);
+                    let basic_fk = if cls_kind == 3 {
+                        fonts
+                            .slots()
+                            .iter()
+                            .position(|d| d.tfm_name == "LinLibertineT-tlf-ot1")
+                            .map(|id| FontKey {
+                                style: FontStyle::Roman,
+                                size_sp: basic_sz,
+                                tfm_id: id as u16,
+                                expand_permille: 0,
+                            })
+                            .unwrap_or_else(|| FontKey::styled(FontStyle::Roman, basic_sz))
+                    } else {
+                        FontKey::styled(FontStyle::Roman, basic_sz)
+                    };
+                    let row_bls = if cls_kind == 3 {
+                        Scaled::from_pt_f64(13.0)
+                    } else {
+                        Scaled::from_pt_f64(normal_bls)
+                    };
+                    let row_h = Scaled::from_sp((row_bls.sp() as f64 * 0.72).round() as i32);
+                    let row_d = row_bls - row_h;
+                    let cell_w = Scaled::from_pt_f64(0.6 * normal_pt);
+                    let color_rgba = eqtb.color_rgba();
+
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                    if let Some(cap_str) = caption {
+                        let cap_fk = FontKey::styled(FontStyle::Bold, basic_sz);
+                        let cap_box = self.text_box(&cap_str, cap_fk, color_rgba, span, fonts);
+                        let mut cap_elems = Vec::new();
+                        let cap_x = ((avail_w - cap_box.width).sp() / 2).max(0);
+                        blit_box(&mut cap_elems, &cap_box, Scaled::from_sp(cap_x), Scaled::ZERO);
+                        self.append_line_to_vlist(
+                            BrokenLine {
+                                width: avail_w,
+                                height: cap_box.height.max(Scaled::from_pt_f64(7.5)),
+                                depth: cap_box.depth.max(Scaled::from_pt_f64(2.5)),
+                                left_offset: self.carryover.left_margin_extra,
+                                elements: cap_elems,
+                                vadjusts: Vec::new(),
+                                footnotes: Vec::new(),
+                                span,
+                            },
+                            eqtb,
+                        );
+                        self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                        self.push_vertical_glue(
+                            GlueSpec::fixed(Scaled::from_pt_f64(3.0)),
+                            false,
+                            span,
+                        );
+                        self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                    }
+
+                    let code_lines: &[String] = if lines.is_empty() {
+                        &[String::new()]
+                    } else {
+                        &lines
+                    };
+                    let prev_bls = eqtb.skip(SkipReg::BASELINESKIP);
+                    eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(row_bls), false);
+
+                    for (idx, code_ln) in code_lines.iter().enumerate() {
+                        let mut row_elems = Vec::with_capacity(code_ln.len() + 2);
+                        if line_numbers {
+                            let ln_s = format!("{}", idx + 1);
+                            let nb = self.text_box(&ln_s, basic_fk, color_rgba, span, fonts);
+                            let nx = -Scaled::from_pt_f64(10.0) - nb.width;
+                            blit_box(&mut row_elems, &nb, nx, Scaled::ZERO);
+                        }
+                        let chars: Vec<char> = code_ln.chars().collect();
+                        let mut col = 0usize;
+                        let mut i = 0usize;
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            if ch == ' ' {
+                                col += 1;
+                                i += 1;
+                                continue;
+                            }
+                            if ch == '\t' {
+                                col = (col / 8 + 1) * 8;
+                                i += 1;
+                                continue;
+                            }
+                            let is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+                            let j = if is_ident {
+                                let mut end = i + 1;
+                                while end < chars.len()
+                                    && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                                {
+                                    end += 1;
+                                }
+                                end
+                            } else {
+                                i + 1
+                            };
+                            let tok_chars = &chars[i..j];
+                            let n = tok_chars.len();
+                            let mut widths = Vec::with_capacity(n);
+                            for &tc in tok_chars {
+                                let w = if tc == '_' {
+                                    Scaled::from_pt_f64(0.5 * normal_pt)
+                                } else if tc.is_ascii() {
+                                    fonts.glyph(basic_fk, tc as u8).width
+                                } else {
+                                    Scaled::from_pt_f64(0.5 * normal_pt)
+                                };
+                                widths.push(w);
+                            }
+                            let target_sp = (n as f64) * (cell_w.sp() as f64);
+                            let sum_sp: f64 = widths.iter().map(|w| w.sp() as f64).sum();
+                            if target_sp > sum_sp {
+                                // `listings.sty` §975 `\let\do\lst@do@noligs\verbatim@nolig@list`:
+                                // a following nolig character (`` ` ``, `<`, `>`, `,`, `'`, `-`) appends
+                                // `\lst@nolig` (`\kern\z@`) to the current token, adding one `\hss` slot.
+                                let next_is_nolig = chars
+                                    .get(j)
+                                    .is_some_and(|c| matches!(c, '`' | '<' | '>' | ',' | '\'' | '-'));
+                                let hss_slots = if next_is_nolig { n + 2 } else { n + 1 };
+                                let gap = (target_sp - sum_sp) / (hss_slots as f64);
+                                let mut cur_sp = (col as f64) * (cell_w.sp() as f64) + gap;
+                                for (k, &tc) in tok_chars.iter().enumerate() {
+                                    row_elems.push(LayoutElement::GlyphRun {
+                                        x: Scaled::from_sp(cur_sp.round() as i32),
+                                        baseline_y: Scaled::ZERO,
+                                        text: tc.to_string(),
+                                        font: basic_fk,
+                                        width: widths[k],
+                                        color_rgba,
+                                        span,
+                                    });
+                                    cur_sp += (widths[k].sp() as f64) + gap;
+                                }
+                            } else {
+                                let mut cur_sp = (col as f64) * (cell_w.sp() as f64)
+                                    - (sum_sp - target_sp) * 0.5;
+                                for (k, &tc) in tok_chars.iter().enumerate() {
+                                    row_elems.push(LayoutElement::GlyphRun {
+                                        x: Scaled::from_sp(cur_sp.round() as i32),
+                                        baseline_y: Scaled::ZERO,
+                                        text: tc.to_string(),
+                                        font: basic_fk,
+                                        width: widths[k],
+                                        color_rgba,
+                                        span,
+                                    });
+                                    cur_sp += widths[k].sp() as f64;
+                                }
+                            }
+                            col += n;
+                            i = j;
+                        }
+                        self.append_line_to_vlist(
+                            BrokenLine {
+                                width: avail_w,
+                                height: row_h,
+                                depth: row_d,
+                                left_offset: self.carryover.left_margin_extra,
+                                elements: row_elems,
+                                vadjusts: Vec::new(),
+                                footnotes: Vec::new(),
+                                span,
+                            },
+                            eqtb,
+                        );
+                    }
+                    eqtb.set_skip(SkipReg::BASELINESKIP, prev_bls, false);
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                    self.carryover.suppress_next_indent = true;
+                    self.try_ship_pages(eqtb, fonts, false);
+                } else {
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
+                    let tt_sz = Scaled::from_pt_f64(8.2);
+                    let tt_fk = FontKey::styled(FontStyle::Typewriter, tt_sz);
+                    let char_adv = fonts.glyph(tt_fk, b'a').width;
+                    let row_h = Scaled::from_pt_f64(10.2);
+                    let pad_top = Scaled::from_pt_f64(5.0);
+                    let pad_bot = Scaled::from_pt_f64(5.0);
+                    let gutter_w = Scaled::from_pt_f64(6.0);
+                    let max_chars = ((avail_w - gutter_w - Scaled::from_pt_f64(4.0)).sp()
+                        / char_adv.sp().max(1))
+                    .max(12) as usize;
+
+                    let mut wrapped_rows: Vec<String> = Vec::with_capacity(lines.len().max(1));
+                    for code_ln in &lines {
+                        let chars: Vec<char> = code_ln.chars().collect();
+                        if chars.is_empty() {
+                            wrapped_rows.push(String::new());
+                        } else if chars.len() <= max_chars {
+                            wrapped_rows.push(code_ln.clone());
+                        } else {
+                            let first_seg: String = chars[..max_chars].iter().collect();
+                            wrapped_rows.push(first_seg);
+                            let cont_cap = max_chars.saturating_sub(2).max(8);
+                            let mut cur = max_chars;
+                            while cur < chars.len() {
+                                let end = (cur + cont_cap).min(chars.len());
+                                let mut seg = String::from("  ");
+                                seg.extend(&chars[cur..end]);
+                                wrapped_rows.push(seg);
+                                cur = end;
+                            }
+                        }
+                    }
+                    if wrapped_rows.is_empty() {
+                        wrapped_rows.push(String::new());
+                    }
+
+                    let n_rows = wrapped_rows.len();
+                    let box_total_h =
+                        pad_top + pad_bot + Scaled::from_sp(row_h.sp() * (n_rows as i32));
+
+                    let mut elems = Vec::with_capacity(n_rows + 1);
+                    elems.push(LayoutElement::VectorGraphic {
+                        x: Scaled::ZERO,
+                        top_y: Scaled::ZERO,
+                        width: avail_w,
+                        height: box_total_h,
+                        ops: vec![VectorOp::Rect {
+                            x: Scaled::ZERO,
+                            y: Scaled::ZERO,
+                            width: avail_w,
+                            height: box_total_h,
+                            corner_radius: Scaled::from_pt_f64(2.2),
+                            stroke_rgba: Some(0xcbd5_e1ff),
+                            fill_rgba: Some(0xf8fa_fcff),
+                            line_width: Scaled::from_pt_f64(0.45),
+                            dash: ferritex_core::DashStyle::Solid,
+                        }],
+                        span,
+                    });
+
+                    for (r_idx, seg_text) in wrapped_rows.iter().enumerate() {
+                        let base_y = pad_top
+                            + Scaled::from_sp(row_h.sp() * (r_idx as i32))
+                            + Scaled::from_pt_f64(7.2);
+                        if !seg_text.is_empty() {
+                            let run_w =
+                                Scaled::from_sp(char_adv.sp() * (seg_text.chars().count() as i32));
+                            elems.push(LayoutElement::GlyphRun {
+                                x: gutter_w,
+                                baseline_y: base_y,
+                                text: seg_text.clone(),
+                                font: tt_fk,
+                                width: run_w,
+                                color_rgba: 0x0f17_2aff,
+                                span,
+                            });
+                        }
+                    }
+
                     self.append_line_to_vlist(
                         BrokenLine {
                             width: avail_w,
-                            height: Scaled::from_pt_f64(8.5),
-                            depth: Scaled::from_pt_f64(2.5),
+                            height: Scaled::ZERO,
+                            depth: box_total_h,
                             left_offset: self.carryover.left_margin_extra,
-                            elements: cap_elems,
+                            elements: elems,
                             vadjusts: Vec::new(),
                             footnotes: Vec::new(),
                             span,
                         },
                         eqtb,
                     );
-                    self.carryover.pending_vitems.push(VItem::Penalty(10_000));
-                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(2.0)), false, span);
-                    self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
+                    self.carryover.suppress_next_indent = true;
+                    self.try_ship_pages(eqtb, fonts, false);
                 }
-
-                let tt_sz = Scaled::from_pt_f64(8.2);
-                let tt_fk = FontKey::styled(FontStyle::Typewriter, tt_sz);
-                let num_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(7.2));
-                let char_adv = fonts.glyph(tt_fk, b'a').width;
-                let row_h = Scaled::from_pt_f64(10.2);
-                let pad_top = Scaled::from_pt_f64(5.0);
-                let pad_bot = Scaled::from_pt_f64(5.0);
-                let gutter_w = if line_numbers {
-                    Scaled::from_pt_f64(18.0)
-                } else {
-                    Scaled::from_pt_f64(6.0)
-                };
-                let max_chars = ((avail_w - gutter_w - Scaled::from_pt_f64(4.0)).sp()
-                    / char_adv.sp().max(1))
-                .max(12) as usize;
-
-                // Soft-wrap long code lines (`listings` `breaklines=true`) so narrow two-column layouts never clip code!
-                let mut wrapped_rows: Vec<(Option<usize>, String)> =
-                    Vec::with_capacity(lines.len().max(1));
-                for (idx, code_ln) in lines.iter().enumerate() {
-                    let chars: Vec<char> = code_ln.chars().collect();
-                    if chars.is_empty() {
-                        wrapped_rows.push((Some(idx + 1), String::new()));
-                    } else if chars.len() <= max_chars {
-                        wrapped_rows.push((Some(idx + 1), code_ln.clone()));
-                    } else {
-                        let first_seg: String = chars[..max_chars].iter().collect();
-                        wrapped_rows.push((Some(idx + 1), first_seg));
-                        let cont_cap = max_chars.saturating_sub(2).max(8);
-                        let mut cur = max_chars;
-                        while cur < chars.len() {
-                            let end = (cur + cont_cap).min(chars.len());
-                            let mut seg = String::from("  ");
-                            seg.extend(&chars[cur..end]);
-                            wrapped_rows.push((None, seg));
-                            cur = end;
-                        }
-                    }
-                }
-                if wrapped_rows.is_empty() {
-                    wrapped_rows.push((Some(1), String::new()));
-                }
-
-                let n_rows = wrapped_rows.len();
-                let box_total_h =
-                    pad_top + pad_bot + Scaled::from_sp(row_h.sp() * (n_rows as i32));
-
-                let mut elems = Vec::with_capacity(n_rows * 2 + 2);
-                elems.push(LayoutElement::VectorGraphic {
-                    x: Scaled::ZERO,
-                    top_y: Scaled::ZERO,
-                    width: avail_w,
-                    height: box_total_h,
-                    ops: vec![VectorOp::Rect {
-                        x: Scaled::ZERO,
-                        y: Scaled::ZERO,
-                        width: avail_w,
-                        height: box_total_h,
-                        corner_radius: Scaled::from_pt_f64(2.2),
-                        stroke_rgba: Some(0xcbd5_e1ff),
-                        fill_rgba: Some(0xf8fa_fcff),
-                        line_width: Scaled::from_pt_f64(0.45),
-                        dash: ferritex_core::DashStyle::Solid,
-                    }],
-                    span,
-                });
-
-                for (r_idx, (ln_opt, seg_text)) in wrapped_rows.iter().enumerate() {
-                    let base_y = pad_top
-                        + Scaled::from_sp(row_h.sp() * (r_idx as i32))
-                        + Scaled::from_pt_f64(7.2);
-                    if line_numbers {
-                        if let Some(ln_no) = ln_opt {
-                            let ln_s = format!("{ln_no}");
-                            let nb = self.text_box(&ln_s, num_fk, 0x6474_8bff, span, fonts);
-                            let nx = (gutter_w - Scaled::from_pt_f64(4.0) - nb.width)
-                                .max(Scaled::from_pt_f64(2.0));
-                            blit_box(&mut elems, &nb, nx, base_y);
-                        }
-                    }
-                    if !seg_text.is_empty() {
-                        let run_w =
-                            Scaled::from_sp(char_adv.sp() * (seg_text.chars().count() as i32));
-                        elems.push(LayoutElement::GlyphRun {
-                            x: gutter_w,
-                            baseline_y: base_y,
-                            text: seg_text.clone(),
-                            font: tt_fk,
-                            width: run_w,
-                            color_rgba: 0x0f17_2aff,
-                            span,
-                        });
-                    }
-                }
-
-                self.append_line_to_vlist(
-                    BrokenLine {
-                        width: avail_w,
-                        height: Scaled::ZERO,
-                        depth: box_total_h,
-                        left_offset: self.carryover.left_margin_extra,
-                        elements: elems,
-                        vadjusts: Vec::new(),
-                        footnotes: Vec::new(),
-                        span,
-                    },
-                    eqtb,
-                );
-                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
-                self.carryover.suppress_next_indent = true;
-                self.try_ship_pages(eqtb, fonts, false);
             }
             StomachCommand::AlgorithmicBlock { lines, span, .. } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
@@ -3371,6 +3641,211 @@ impl StomachBuilder {
                 self.try_ship_pages(eqtb, fonts, false);
                 return;
             }
+            if cls_kind == 5 {
+                // amsart.cls (measured from pdflatex):
+                // - \section (level 1): 0.7bls + 1bls above, normal_pt centered, 0.5bls below, indented paragraph!
+                // - \subsection+ (level >= 2): run-in inline heading (0.5bls + 0.7bls above, `1.1. \textbf{Title.}` + 5pt glue).
+                let class_pt = eqtb.count(CountReg::CLASS_PT);
+                let normal_pt = match class_pt {
+                    11 => 11.0,
+                    12 => 12.0,
+                    _ => 10.0,
+                };
+                let bls = match class_pt {
+                    11 => 13.0,
+                    12 => 14.0,
+                    _ => 12.0,
+                };
+                let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+                let bm_title = match number {
+                    Some(ref n) => format!("{n}. {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: bm_title.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                if level == 1 {
+                    self.addvspace(
+                        GlueSpec::new(
+                            Scaled::from_pt_f64(0.7 * bls),
+                            Scaled::from_pt_f64(bls),
+                            Scaled::ZERO,
+                        ),
+                        span,
+                    );
+                    self.emit_destination(sec_dest);
+                    self.typeset_standalone_block(
+                        &bm_title,
+                        FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)),
+                        Scaled::from_pt_f64(bls),
+                        true,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                    self.push_vertical_glue(
+                        GlueSpec::fixed(Scaled::from_pt_f64(0.5 * bls)),
+                        false,
+                        span,
+                    );
+                    self.carryover.suppress_next_indent = false;
+                    self.try_ship_pages(eqtb, fonts, false);
+                } else {
+                    self.addvspace(
+                        GlueSpec::new(
+                            Scaled::from_pt_f64(0.5 * bls),
+                            Scaled::from_pt_f64(0.7 * bls),
+                            Scaled::ZERO,
+                        ),
+                        span,
+                    );
+                    self.emit_destination(sec_dest);
+                    self.carryover.suppress_next_indent = false;
+                    let rom = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt));
+                    let head_fk = FontKey::styled(
+                        if level == 2 {
+                            FontStyle::Bold
+                        } else {
+                            FontStyle::Italic
+                        },
+                        Scaled::from_pt_f64(normal_pt),
+                    );
+                    let color = eqtb.color_rgba();
+                    if let Some(ref n) = number {
+                        typeset_text_hitems(
+                            &mut self.hlist,
+                            &format!("{n}."),
+                            rom,
+                            color,
+                            span,
+                            fonts,
+                            true,
+                            Some(&*eqtb),
+                        );
+                        self.hlist.push(HItem::Glue {
+                            spec: fonts.space_glue(rom),
+                            span,
+                        });
+                    }
+                    let trimmed = title.trim();
+                    let head_txt = if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
+                        trimmed.to_string()
+                    } else {
+                        format!("{trimmed}.")
+                    };
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        &head_txt,
+                        head_fk,
+                        color,
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::fixed(Scaled::from_pt_f64(5.0)),
+                        span,
+                    });
+                }
+                return;
+            }
+            if cls_kind == 6 {
+                // llncs.cls (measured from pdflatex):
+                // - \section (level 1): 20pt +3/-5 above, 12pt Bold, 12pt +4/-4 below
+                // - \subsection (level 2): 18pt +4/-4 above, 10pt Bold, 8pt +4/-4 below
+                // - \subsubsection+ (level >= 3): run-in 10pt Bold + 5pt glue
+                let pt = Scaled::from_pt_f64;
+                let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+                let bm_title = match number {
+                    Some(ref n) => format!("{n} {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: bm_title,
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                if level >= 3 {
+                    let pre_pt = if level == 3 { 18.0 } else { 12.0 };
+                    self.addvspace(GlueSpec::new(pt(pre_pt), pt(4.0), pt(4.0)), span);
+                    self.emit_destination(sec_dest);
+                    self.carryover.suppress_next_indent = true;
+                    let run_fk = FontKey::styled(
+                        if level == 3 {
+                            FontStyle::Bold
+                        } else {
+                            FontStyle::Italic
+                        },
+                        pt(10.0),
+                    );
+                    let head_txt = match number {
+                        Some(ref n) => format!("{n} {}", title.trim()),
+                        None => title.trim().to_string(),
+                    };
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        &head_txt,
+                        run_fk,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::new(pt(5.0), pt(2.2), pt(1.0)),
+                        span,
+                    });
+                    return;
+                }
+                let (pre_glue, post_glue, pt_sz, h_bls) = if level == 1 {
+                    (
+                        GlueSpec::new(pt(18.0), pt(4.0), pt(4.0)),
+                        GlueSpec::new(pt(12.0), pt(4.0), pt(4.0)),
+                        12.0,
+                        14.0,
+                    )
+                } else {
+                    (
+                        GlueSpec::new(pt(18.0), pt(4.0), pt(4.0)),
+                        GlueSpec::new(pt(8.0), pt(4.0), pt(4.0)),
+                        10.0,
+                        12.0,
+                    )
+                };
+                self.addvspace(pre_glue, span);
+                let heading_str = match number {
+                    Some(n) => format!("{n}\u{2003}{title}"),
+                    None => title,
+                };
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(FontStyle::Bold, pt(pt_sz)),
+                    pt(h_bls),
+                    false,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+                return;
+            }
             // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
             // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
             // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
@@ -3510,7 +3985,8 @@ impl StomachBuilder {
     ) {
         self.flush_paragraph(eqtb, fonts, hyphen);
         let class_pt = eqtb.count(CountReg::CLASS_PT);
-        let (topsep, proof_sep) = theorem_seps(class_pt);
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (topsep, proof_sep) = theorem_seps(cls_kind, class_pt);
         self.addvspace(if proof { proof_sep } else { topsep }, span);
         self.carryover.suppress_next_indent = true;
         let size = eqtb.font().size_sp;
@@ -3556,7 +4032,8 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
         let class_pt = eqtb.count(CountReg::CLASS_PT);
-        let (topsep, proof_sep) = theorem_seps(class_pt);
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (topsep, proof_sep) = theorem_seps(cls_kind, class_pt);
         if qed_box {
             let color = eqtb.color_rgba();
             let em = fonts.em_quad(eqtb.font());
@@ -3616,6 +4093,157 @@ impl StomachBuilder {
         let class_pt = eqtb.count(CountReg::CLASS_PT);
         let pt = Scaled::from_pt_f64;
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        if cls_kind == 5 {
+            // amsart.cls \@maketitle (measured from pdflatex):
+            // 25pt top glue, 10pt Bold UPPERCASE centered title, 20pt glue,
+            // 8pt Roman UPPERCASE centered authors, addresses deferred to \end{document}.
+            if !self.carryover.has_boxes_on_page {
+                if !self.in_spanning_header {
+                    let top = eqtb.skip(SkipReg::TOPSKIP).width;
+                    self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+                }
+                self.carryover.has_boxes_on_page = true;
+                self.carryover.prev_depth = Scaled::ZERO;
+                eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
+            }
+            self.push_vertical_glue(GlueSpec::fixed(pt(25.0)), false, span);
+            let (normal_pt, normal_bls) = match class_pt {
+                11 => (11.0, 13.0),
+                12 => (12.0, 14.0),
+                _ => (10.0, 12.0),
+            };
+            if !title.trim().is_empty() {
+                self.typeset_standalone_block(
+                    &title.trim().to_uppercase(),
+                    FontKey::styled(FontStyle::Bold, pt(normal_pt)),
+                    pt(normal_bls),
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            let mut names: Vec<String> = Vec::new();
+            for col in author.split('\u{1F}') {
+                for row in col.split('\n') {
+                    if let Some(aff) = row.strip_prefix('\u{1E}') {
+                        let t = aff.trim();
+                        if !t.is_empty()
+                            && !self
+                                .carryover
+                                .deferred_end_addresses
+                                .iter()
+                                .any(|existing| existing == t)
+                        {
+                            self.carryover.deferred_end_addresses.push(t.to_string());
+                        }
+                    } else {
+                        let t = row.trim();
+                        if !t.is_empty() {
+                            names.push(t.to_uppercase());
+                        }
+                    }
+                }
+            }
+            if !names.is_empty() {
+                self.push_vertical_glue(GlueSpec::fixed(pt(20.0)), false, span);
+                let auth_line = match names.len() {
+                    1 => names[0].clone(),
+                    2 => format!("{} AND {}", names[0], names[1]),
+                    n => format!("{}, AND {}", names[..n - 1].join(", "), names[n - 1]),
+                };
+                self.typeset_standalone_block(
+                    &auth_line,
+                    FontKey::styled(FontStyle::Roman, pt(8.0)),
+                    pt(10.0),
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            let post_glue = if !self.deferred_abstract_vitems.is_empty() {
+                pt(8.0)
+            } else {
+                pt(22.0)
+            };
+            self.push_vertical_glue(GlueSpec::fixed(post_glue), false, span);
+            return;
+        }
+        if cls_kind == 6 {
+            // llncs.cls \@maketitle (measured from pdflatex):
+            // 14.4pt Bold centered title at \topskip, 22.76pt glue, 10pt authors, 10pt glue, 9pt institutes, 10pt glue.
+            if !self.carryover.has_boxes_on_page {
+                if !self.in_spanning_header {
+                    let top = eqtb.skip(SkipReg::TOPSKIP).width;
+                    self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+                }
+                self.carryover.has_boxes_on_page = true;
+                self.carryover.prev_depth = Scaled::ZERO;
+                eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
+            }
+            if !title.trim().is_empty() {
+                self.typeset_standalone_block(
+                    title.trim(),
+                    FontKey::styled(FontStyle::Bold, pt(14.4)),
+                    pt(17.28),
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            let mut names: Vec<String> = Vec::new();
+            let mut insts: Vec<String> = Vec::new();
+            for col in author.split('\u{1F}') {
+                for row in col.split('\n') {
+                    if let Some(aff) = row.strip_prefix('\u{1E}') {
+                        let t = aff.trim();
+                        if !t.is_empty() {
+                            insts.push(t.to_string());
+                        }
+                    } else {
+                        let t = row.trim();
+                        if !t.is_empty() {
+                            names.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            if !names.is_empty() {
+                self.push_vertical_glue(GlueSpec::fixed(pt(22.76)), false, span);
+                self.typeset_standalone_block(
+                    &names.join(" \u{00B7} "),
+                    FontKey::styled(FontStyle::Roman, pt(10.0)),
+                    pt(12.0),
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            if !insts.is_empty() {
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                for inst in &insts {
+                    self.typeset_standalone_block(
+                        inst,
+                        FontKey::styled(FontStyle::Roman, pt(9.0)),
+                        pt(11.0),
+                        true,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+            }
+            self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+            return;
+        }
         let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
         let (large_pt, large_bls) = if cls_kind == 1 {
             (11.0, 13.2)
@@ -4767,6 +5395,50 @@ impl StomachBuilder {
     ) {
         self.abandon_open_boxes();
         self.flush_paragraph(eqtb, fonts, hyphen);
+        if !self.carryover.deferred_end_addresses.is_empty() {
+            let addrs = core::mem::take(&mut self.carryover.deferred_end_addresses);
+            self.push_vertical_glue(
+                GlueSpec::new(
+                    Scaled::from_pt_f64(7.0),
+                    Scaled::from_pt_f64(7.0),
+                    Scaled::ZERO,
+                ),
+                true,
+                SourceSpan::default(),
+            );
+            let saved_fk = eqtb.font();
+            let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+            let saved_left = self.carryover.left_margin_extra;
+            let saved_right = self.carryover.right_margin_extra;
+            self.carryover.left_margin_extra = Scaled::ZERO;
+            self.carryover.right_margin_extra = Scaled::ZERO;
+            let addr_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+            eqtb.set_font(addr_fk, false);
+            eqtb.set_skip(
+                SkipReg::BASELINESKIP,
+                GlueSpec::fixed(Scaled::from_pt_f64(9.5)),
+                false,
+            );
+            for addr in addrs {
+                self.carryover.suppress_next_indent = false;
+                typeset_text_hitems(
+                    &mut self.hlist,
+                    &addr.to_uppercase(),
+                    addr_fk,
+                    eqtb.color_rgba(),
+                    SourceSpan::default(),
+                    fonts,
+                    true,
+                    Some(&*eqtb),
+                );
+                self.flush_paragraph(eqtb, fonts, hyphen);
+            }
+            self.carryover.left_margin_extra = saved_left;
+            self.carryover.right_margin_extra = saved_right;
+            eqtb.set_font(saved_fk, false);
+            eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+            self.try_ship_pages(eqtb, fonts, false);
+        }
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
@@ -5195,16 +5867,28 @@ fn abstract_list_seps(class_pt: i32) -> (GlueSpec, GlueSpec) {
     }
 }
 
-/// amsthm's spacing around theorems (\topsep at normal size) and proofs (\topsep 6pt plus
-/// 6pt, plus \partopsep), per class size.
-fn theorem_seps(class_pt: i32) -> (GlueSpec, GlueSpec) {
+/// amsthm's spacing around theorems (\topsep at normal size; `amsart.cls`: `.5\baselineskip`,
+/// `llncs.cls`: `7pt`) and proofs (\topsep 6pt plus 6pt, plus \partopsep), per class & size.
+fn theorem_seps(cls_kind: i32, class_pt: i32) -> (GlueSpec, GlueSpec) {
     let g = |w: f64, st: f64, sh: f64| {
         GlueSpec::new(Scaled::from_pt_f64(w), Scaled::from_pt_f64(st), Scaled::from_pt_f64(sh))
     };
-    match class_pt {
-        11 => (g(9.0, 3.0, 5.0), g(9.0, 7.0, 1.0)),
-        12 => (g(10.0, 4.0, 6.0), g(9.0, 8.0, 2.0)),
-        _ => (g(8.0, 2.0, 4.0), g(8.0, 7.0, 1.0)),
+    match cls_kind {
+        5 => {
+            let bls = match class_pt {
+                11 => 13.0,
+                12 => 14.0,
+                _ => 12.0,
+            };
+            let t = g(0.5 * bls, 0.2 * bls, 0.2 * bls);
+            (t, g(6.0, 6.0, 0.0))
+        }
+        6 => (g(7.0, 2.0, 4.0), g(7.0, 2.0, 4.0)),
+        _ => match class_pt {
+            11 => (g(9.0, 3.0, 5.0), g(9.0, 7.0, 1.0)),
+            12 => (g(10.0, 4.0, 6.0), g(9.0, 8.0, 2.0)),
+            _ => (g(8.0, 2.0, 4.0), g(8.0, 7.0, 1.0)),
+        },
     }
 }
 
@@ -6289,92 +6973,973 @@ fn class_float_seps(cls_kind: i32, class_pt: i32) -> (GlueSpec, GlueSpec, GlueSp
     }
 }
 
-/// Apply class-specific two-column geometry (measured from pdflatex for `IEEEtran`,
-/// `revtex4-2`, `acmart`) and `latex.ltx`'s `\begin{document}` `\columnwidth = \textwidth`
-/// synchronization so preamble `\setlength{\textwidth}{...}` takes effect.
-fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
-    let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+/// Bind class-specific TeX Live virtual fonts at `\begin{document}` (before checkpoint 0 is
+/// captured): for `acmart` (`cls_kind == 3`), load `omlnxlmi.fd` (`nxlmi03`/`037`/`035` ->
+/// `LibertineMathMI`) into `\fam1` and `LinLibertineT-tlf-ot1` when TeX Live provides them;
+/// for conference packages that load Times (`spconf`, `aaai`, `ijcai`, `naacl`, `interspeech`),
+/// activate `ptmr7t` virtual fonts.
+fn activate_class_fonts(
+    eqtb: &mut Eqtb,
+    fonts: &mut FontSystem,
+    vfs: &dyn VirtualFileSystem,
+) {
+    let flags = eqtb.count(LAYOUT_CLASS_REG);
+    let cls_kind = flags & 0xFF;
+    if (flags & LAYOUT_FLAG_TIMES_FONT) != 0 {
+        fonts.activate_times_virtual_fonts(vfs);
+    }
+    if cls_kind == 3 {
+        if eqtb.math_fam_font(0, 1) == 0 && vfs.read_tfm("nxlmi03").is_some() {
+            let tiers = [
+                (0usize, "nxlmi03", Scaled::from_pt_int(10)),
+                (1usize, "nxlmi037", Scaled::from_pt_f64(7.3)),
+                (2usize, "nxlmi035", Scaled::from_pt_f64(5.5)),
+            ];
+            for (tier, tfm_name, sz) in tiers {
+                let fk = fonts.shared_font(tfm_name, sz, vfs);
+                fonts.set_skewchar(fk.tfm_id, 127);
+                eqtb.set_math_fam_font(tier, 1, fk.tfm_id, true);
+            }
+        }
+        if vfs.read_tfm("LinLibertineT-tlf-ot1").is_some() {
+            let _ = fonts.shared_font("LinLibertineT-tlf-ot1", Scaled::from_pt_int(10), vfs);
+        }
+    }
+}
+
+fn parse_tex_dimen_pt(s: &str, pw: Scaled, ph: Scaled) -> Option<Scaled> {
+    let t = s.trim().trim_matches(|c| c == '{' || c == '}').trim();
+    if t.is_empty() {
+        return None;
+    }
+    for (kw, base) in [
+        ("\\paperwidth", pw),
+        ("\\textwidth", pw),
+        ("\\paperheight", ph),
+    ] {
+        if let Some(prefix) = t.strip_suffix(kw) {
+            let mul = if prefix.trim().is_empty() {
+                1.0
+            } else {
+                prefix.trim().parse::<f64>().ok()?
+            };
+            return Some(Scaled::from_sp((base.sp() as f64 * mul).round() as i32));
+        }
+    }
+    let units: [(&str, f64); 9] = [
+        ("truein", 72.27),
+        ("truecm", 72.27 / 2.54),
+        ("truemm", 72.27 / 25.4),
+        ("truept", 1.0),
+        ("pt", 1.0),
+        ("in", 72.27),
+        ("cm", 72.27 / 2.54),
+        ("mm", 72.27 / 25.4),
+        ("bp", 72.27 / 72.0),
+    ];
+    let lower = t.to_ascii_lowercase();
+    for (u, factor) in units {
+        if let Some(num_s) = lower.strip_suffix(u) {
+            let v = num_s.trim().parse::<f64>().ok()?;
+            return Some(Scaled::from_pt_f64(v * factor));
+        }
+    }
+    for (u, factor) in [("pc", 12.0), ("dd", 1238.0 / 1157.0), ("cc", 14856.0 / 1157.0)] {
+        if let Some(num_s) = lower.strip_suffix(u) {
+            let v = num_s.trim().parse::<f64>().ok()?;
+            return Some(Scaled::from_pt_f64(v * factor));
+        }
+    }
+    if let Some(num_s) = lower.strip_suffix("sp") {
+        let sp = num_s.trim().parse::<i32>().ok()?;
+        return Some(Scaled::from_sp(sp));
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+#[derive(Default)]
+struct PreambleGeometrySpec {
+    seen: bool,
+    tw_overridden_after: bool,
+    th_overridden_after: bool,
+    left: Option<Scaled>,
+    right: Option<Scaled>,
+    top: Option<Scaled>,
+    bottom: Option<Scaled>,
+    width: Option<Scaled>,
+    height: Option<Scaled>,
+    scale_x: Option<f64>,
+    scale_y: Option<f64>,
+    paper_size: Option<(Scaled, Scaled)>,
+    landscape: bool,
+}
+
+impl PreambleGeometrySpec {
+    fn parse_opts(&mut self, opts: &str, cur_pw: Scaled, cur_ph: Scaled) {
+        self.seen = true;
+        self.tw_overridden_after = false;
+        self.th_overridden_after = false;
+        let (pw, ph) = self.paper_size.unwrap_or((cur_pw, cur_ph));
+        for raw_item in split_top_level_commas(opts) {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some((k_raw, v_raw)) = item.split_once('=') {
+                let k = k_raw.trim().to_ascii_lowercase();
+                let v = v_raw.trim();
+                let inner = v.trim_matches(|c| c == '{' || c == '}').trim();
+                match k.as_str() {
+                    "margin" => {
+                        if let Some((a, b)) = inner.split_once(',') {
+                            if let Some(hm) = parse_tex_dimen_pt(a, pw, ph) {
+                                self.left = Some(hm);
+                                self.right = Some(hm);
+                            }
+                            if let Some(vm) = parse_tex_dimen_pt(b, pw, ph) {
+                                self.top = Some(vm);
+                                self.bottom = Some(vm);
+                            }
+                        } else if let Some(m) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.left = Some(m);
+                            self.right = Some(m);
+                            self.top = Some(m);
+                            self.bottom = Some(m);
+                        }
+                    }
+                    "hmargin" => {
+                        if let Some((a, b)) = inner.split_once(',') {
+                            self.left = parse_tex_dimen_pt(a, pw, ph);
+                            self.right = parse_tex_dimen_pt(b, pw, ph);
+                        } else if let Some(m) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.left = Some(m);
+                            self.right = Some(m);
+                        }
+                    }
+                    "vmargin" => {
+                        if let Some((a, b)) = inner.split_once(',') {
+                            self.top = parse_tex_dimen_pt(a, pw, ph);
+                            self.bottom = parse_tex_dimen_pt(b, pw, ph);
+                        } else if let Some(m) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.top = Some(m);
+                            self.bottom = Some(m);
+                        }
+                    }
+                    "left" | "lmargin" | "inner" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.left = Some(d);
+                        }
+                    }
+                    "right" | "rmargin" | "outer" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.right = Some(d);
+                        }
+                    }
+                    "top" | "tmargin" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.top = Some(d);
+                        }
+                    }
+                    "bottom" | "bmargin" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.bottom = Some(d);
+                        }
+                    }
+                    "textwidth" | "width" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.width = Some(d);
+                        }
+                    }
+                    "textheight" | "height" => {
+                        if let Some(d) = parse_tex_dimen_pt(inner, pw, ph) {
+                            self.height = Some(d);
+                        }
+                    }
+                    "total" | "body" => {
+                        if let Some((a, b)) = inner.split_once(',') {
+                            if let Some(w) = parse_tex_dimen_pt(a, pw, ph) {
+                                self.width = Some(w);
+                            }
+                            if let Some(h) = parse_tex_dimen_pt(b, pw, ph) {
+                                self.height = Some(h);
+                            }
+                        }
+                    }
+                    "scale" => {
+                        if let Some((a, b)) = inner.split_once(',') {
+                            if let Ok(sx) = a.trim().parse::<f64>() {
+                                self.scale_x = Some(sx.clamp(0.2, 0.98));
+                            }
+                            if let Ok(sy) = b.trim().parse::<f64>() {
+                                self.scale_y = Some(sy.clamp(0.2, 0.98));
+                            }
+                        } else if let Ok(s) = inner.parse::<f64>() {
+                            let sc = s.clamp(0.2, 0.98);
+                            self.scale_x = Some(sc);
+                            self.scale_y = Some(sc);
+                        }
+                    }
+                    "hscale" => {
+                        if let Ok(s) = inner.parse::<f64>() {
+                            self.scale_x = Some(s.clamp(0.2, 0.98));
+                        }
+                    }
+                    "vscale" => {
+                        if let Ok(s) = inner.parse::<f64>() {
+                            self.scale_y = Some(s.clamp(0.2, 0.98));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match item.to_ascii_lowercase().as_str() {
+                    "a4paper" => {
+                        self.paper_size = Some((
+                            Scaled::from_pt_f64(597.50787),
+                            Scaled::from_pt_f64(845.04684),
+                        ));
+                    }
+                    "letterpaper" => {
+                        self.paper_size = Some((
+                            Scaled::from_pt_f64(614.295),
+                            Scaled::from_pt_f64(794.96999),
+                        ));
+                    }
+                    "landscape" => self.landscape = true,
+                    "portrait" => self.landscape = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn apply(&self, eqtb: &mut Eqtb) {
+        if !self.seen {
+            return;
+        }
+        if let Some((mut pw, mut ph)) = self.paper_size {
+            if self.landscape && pw < ph {
+                core::mem::swap(&mut pw, &mut ph);
+            }
+            eqtb.set_dimen(DimenReg::PDF_PAGE_WIDTH, pw, true);
+            eqtb.set_dimen(DimenReg::PDF_PAGE_HEIGHT, ph, true);
+        } else if self.landscape {
+            let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+            let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+            if pw < ph {
+                eqtb.set_dimen(DimenReg::PDF_PAGE_WIDTH, ph, true);
+                eqtb.set_dimen(DimenReg::PDF_PAGE_HEIGHT, pw, true);
+            }
+        }
+        let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+        let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+        let cols = eqtb.count(CountReg::COLUMN_COUNT);
+
+        if !self.tw_overridden_after {
+            let def_w = Scaled::from_sp((pw.sp() as f64 * self.scale_x.unwrap_or(0.7)).round() as i32);
+            let (tw, hoff) = match (self.left, self.right, self.width) {
+                (Some(l), Some(r), _) => (pw - l - r, l),
+                (Some(l), None, Some(w)) => (w, l),
+                (None, Some(r), Some(w)) => (w, pw - r - w),
+                (None, None, Some(w)) => (w, Scaled::from_sp((pw.sp() - w.sp()) / 2)),
+                (Some(l), None, None) => (def_w, l),
+                (None, Some(r), None) => (def_w, pw - r - def_w),
+                (None, None, None) => (def_w, Scaled::from_sp((pw.sp() - def_w.sp()) / 2)),
+            };
+            if tw > Scaled::from_pt_int(72) && tw < pw {
+                eqtb.set_dimen(DimenReg::HOFFSET, hoff.max(Scaled::from_pt_int(12)), true);
+                eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                if cols >= 2 {
+                    let cs = eqtb.dimen(DimenReg::COLUMN_SEP);
+                    eqtb.set_dimen(
+                        DimenReg::HSIZE,
+                        Scaled::from_sp(((tw - cs).sp()).max(1) / 2),
+                        true,
+                    );
+                } else {
+                    eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                }
+            }
+        }
+
+        if !self.th_overridden_after {
+            let def_h = Scaled::from_sp((ph.sp() as f64 * self.scale_y.unwrap_or(0.7)).round() as i32);
+            let (th, voff) = match (self.top, self.bottom, self.height) {
+                (Some(t), Some(b), _) => (ph - t - b, t),
+                (Some(t), None, Some(h)) => (h, t),
+                (None, Some(b), Some(h)) => (h, ph - b - h),
+                (None, None, Some(h)) => (h, Scaled::from_sp(((ph.sp() - h.sp()) as i64 * 2 / 5) as i32)),
+                (Some(t), None, None) => (def_h, t),
+                (None, Some(b), None) => (def_h, ph - b - def_h),
+                (None, None, None) => (def_h, Scaled::from_sp(((ph.sp() - def_h.sp()) as i64 * 2 / 5) as i32)),
+            };
+            if th > Scaled::from_pt_int(72) && th < ph {
+                eqtb.set_dimen(DimenReg::VOFFSET, voff.max(Scaled::from_pt_int(12)), true);
+                eqtb.set_dimen(DimenReg::VSIZE, th, true);
+            }
+        }
+        eqtb.set_count(
+            LAYOUT_CLASS_REG,
+            eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+            true,
+        );
+    }
+}
+
+fn set_layout_box_1col(eqtb: &mut Eqtb, tw: Scaled, th: Scaled, voff_opt: Option<Scaled>) {
     let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
     let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+    let eff_tw = tw.min(pw - Scaled::from_pt_int(36));
+    let hoff = Scaled::from_sp((pw.sp() - eff_tw.sp()) / 2);
+    let voff = voff_opt.unwrap_or_else(|| Scaled::from_sp((ph.sp() - th.sp()).max(36 * 65536) / 2));
+    let eff_th = th.min(ph - voff - Scaled::from_pt_int(24));
+    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
+    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, eff_tw, true);
+    if eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+        let cs = eqtb.dimen(DimenReg::COLUMN_SEP);
+        eqtb.set_dimen(
+            DimenReg::HSIZE,
+            Scaled::from_sp(((eff_tw - cs).sp()).max(1) / 2),
+            true,
+        );
+    } else {
+        eqtb.set_dimen(DimenReg::HSIZE, eff_tw, true);
+    }
+    eqtb.set_dimen(DimenReg::VSIZE, eff_th, true);
+}
+
+fn set_layout_box_2col(
+    eqtb: &mut Eqtb,
+    tw: Scaled,
+    th: Scaled,
+    cs: Scaled,
+    voff_opt: Option<Scaled>,
+) {
+    let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+    let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+    let eff_tw = tw.min(pw - Scaled::from_pt_int(36));
+    let cw = Scaled::from_sp((eff_tw.sp() - cs.sp()) / 2);
+    let hoff = Scaled::from_sp((pw.sp() - eff_tw.sp()) / 2);
+    let voff = voff_opt.unwrap_or_else(|| Scaled::from_sp((ph.sp() - th.sp()).max(36 * 65536) / 2));
+    let eff_th = th.min(ph - voff - Scaled::from_pt_int(24));
+    eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+    eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
+    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
+    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, eff_tw, true);
+    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
+    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
+    eqtb.set_dimen(DimenReg::VSIZE, eff_th, true);
+}
+
+/// Inspect uncommented preamble commands up to `\begin{document}` (before checkpoint 0 is
+/// captured) to configure class layout IDs (`amsart`, `llncs`, `elsarticle`, `aa`, `mnras`,
+/// `svjour3`, `iopart`, `aastex63`) and common preprint/conference layout packages (`spconf`,
+/// `aaai*`, `ijcai*`, `naacl*`, `interspeech*`, `arxiv`, `jheppub`, `jcappub`, `jmlr2e`,
+/// `fullpage`, `a4wide`, `setspace`, and full `geometry.sty` margin/body options).
+fn configure_preamble_layout(source: &[u8], eqtb: &mut Eqtb) {
+    let cap = source.len().min(256 * 1024);
+    let mut clean = String::with_capacity(cap.min(8192));
+    let mut i = 0usize;
+    while i < cap {
+        if source[i] == b'%' {
+            while i < cap && source[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if source[i] == b'\\' && source[i..cap].starts_with(b"\\begin{document}") {
+            break;
+        }
+        if source[i].is_ascii() {
+            clean.push(source[i] as char);
+        } else {
+            clean.push(' ');
+        }
+        i += 1;
+    }
+
+    fn read_opt_and_arg(s: &str) -> (Option<&str>, Option<&str>, usize) {
+        let bytes = s.as_bytes();
+        let mut p = 0usize;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let mut opt = None;
+        if p < bytes.len() && bytes[p] == b'[' {
+            let start = p + 1;
+            let mut depth = 1usize;
+            p += 1;
+            while p < bytes.len() && depth > 0 {
+                match bytes[p] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                p += 1;
+            }
+            if depth == 0 {
+                opt = Some(&s[start..p - 1]);
+            }
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+        }
+        let mut arg = None;
+        if p < bytes.len() && bytes[p] == b'{' {
+            let start = p + 1;
+            let mut depth = 1usize;
+            p += 1;
+            while p < bytes.len() && depth > 0 {
+                match bytes[p] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                p += 1;
+            }
+            if depth == 0 {
+                arg = Some(&s[start..p - 1]);
+            }
+        }
+        (opt, arg, p)
+    }
+
+    let has_opt = |opts: &str, needle: &str| -> bool {
+        opts.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case(needle))
+    };
+
+    let mut geom = PreambleGeometrySpec::default();
+    let mut setspace_factor: Option<f64> = None;
+    let bytes = clean.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'\\' {
+            pos += 1;
+            continue;
+        }
+        let cmd_start = pos + 1;
+        let mut cmd_end = cmd_start;
+        while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+            cmd_end += 1;
+        }
+        let cmd = &clean[cmd_start..cmd_end];
+        pos = cmd_end;
+        match cmd {
+            "documentclass" | "documentstyle" => {
+                let (opt, arg, adv) = read_opt_and_arg(&clean[pos..]);
+                pos += adv;
+                if let Some(cls_raw) = arg {
+                    let cls_lower = cls_raw
+                        .trim()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(cls_raw.trim())
+                        .to_ascii_lowercase();
+                    let opts_s = opt.unwrap_or("");
+                    let mut flags = eqtb.count(LAYOUT_CLASS_REG);
+                    let cur_kind = flags & 0xFF;
+                    if cur_kind == 2
+                        && has_opt(opts_s, "preprint")
+                        && !has_opt(opts_s, "reprint")
+                        && !has_opt(opts_s, "twocolumn")
+                    {
+                        flags |= LAYOUT_FLAG_REVTEX_PREPRINT;
+                        eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+                    } else if cls_lower == "aa" {
+                        flags = (flags & !0xFF) | 4;
+                        eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+                        if !has_opt(opts_s, "onecolumn") && !has_opt(opts_s, "referee") {
+                            eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                        }
+                    } else if cls_lower == "mnras" {
+                        flags = (flags & !0xFF) | 10;
+                        eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+                        if !has_opt(opts_s, "onecolumn") {
+                            eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                        }
+                    } else if cur_kind == 0 && eqtb.count(CountReg::STANDARD_CLASS) == 0 {
+                        let new_kind = match cls_lower.as_str() {
+                            "amsart" | "amsproc" => 5,
+                            "llncs" | "lncs" => 6,
+                            "svjour3" | "svjour" | "svjour2" => {
+                                if has_opt(opts_s, "twocolumn") {
+                                    eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                                    11
+                                } else {
+                                    6
+                                }
+                            }
+                            "elsarticle" | "elsart" => {
+                                if has_opt(opts_s, "5p") {
+                                    eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                                    8
+                                } else if has_opt(opts_s, "3p") {
+                                    if has_opt(opts_s, "twocolumn") {
+                                        eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                                    }
+                                    7
+                                } else if has_opt(opts_s, "1p") {
+                                    9
+                                } else {
+                                    eqtb.set_count(CountReg::STANDARD_CLASS, 1, true);
+                                    0
+                                }
+                            }
+                            "iopart" => 12,
+                            s if s.starts_with("aastex") => {
+                                if has_opt(opts_s, "twocolumn") || has_opt(opts_s, "twocolappendix") {
+                                    eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                                }
+                                13
+                            }
+                            _ => 0,
+                        };
+                        if new_kind != 0 {
+                            flags = (flags & !0xFF) | new_kind;
+                            eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+                        }
+                    }
+                }
+            }
+            "usepackage" | "RequirePackage" => {
+                let (opt, arg, adv) = read_opt_and_arg(&clean[pos..]);
+                pos += adv;
+                let opts_s = opt.unwrap_or("");
+                if let Some(pkgs_raw) = arg {
+                    for single in pkgs_raw.split(',').map(|s| s.trim()) {
+                        let pkg = single
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(single)
+                            .to_ascii_lowercase();
+                        let pt = Scaled::from_pt_f64;
+                        let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+                        let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+                        match pkg.as_str() {
+                            "geometry" => {
+                                geom.parse_opts(opts_s, pw, ph);
+                            }
+                            "fullpage" => {
+                                if has_opt(opts_s, "cm") {
+                                    set_layout_box_1col(
+                                        eqtb,
+                                        pw - pt(85.35826),
+                                        ph - pt(115.35826),
+                                        Some(pt(42.67912)),
+                                    );
+                                } else {
+                                    set_layout_box_1col(
+                                        eqtb,
+                                        pw - pt(144.54),
+                                        ph - pt(174.54),
+                                        Some(pt(72.27)),
+                                    );
+                                }
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "a4wide" => {
+                                set_layout_box_1col(eqtb, pt(424.58624), pt(646.0), None);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "arxiv" => {
+                                set_layout_box_1col(eqtb, pt(469.755), pt(650.43), Some(pt(72.27)));
+                                eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, true);
+                                eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::fixed(pt(5.5)), true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "jheppub" => {
+                                set_layout_box_1col(eqtb, pt(442.293), pt(604.003), None);
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(18.0), true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "jcappub" => {
+                                set_layout_box_1col(eqtb, pt(440.0), pt(642.0), None);
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(21.6), true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "jmlr2e" | "jmlr" => {
+                                set_layout_box_1col(eqtb, pt(433.62), pt(614.295), Some(pt(72.27)));
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG) | LAYOUT_FLAG_CUSTOM_GEOM,
+                                    true,
+                                );
+                            }
+                            "spconf" => {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(506.459),
+                                    pt(651.568),
+                                    pt(17.072),
+                                    Some(pt(72.27)),
+                                );
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            s if s == "aaai" || s.starts_with("aaai1") || s.starts_with("aaai2") => {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(505.89),
+                                    pt(650.43),
+                                    pt(27.101),
+                                    Some(pt(72.27)),
+                                );
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            s if s.starts_with("ijcai") => {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(505.89),
+                                    pt(650.43),
+                                    pt(18.067),
+                                    Some(pt(72.27)),
+                                );
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            s if s.starts_with("naacl")
+                                || s.starts_with("eacl")
+                                || s.starts_with("conll")
+                                || s.starts_with("coling") =>
+                            {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(455.244),
+                                    pt(702.783),
+                                    pt(17.072),
+                                    Some(pt(56.9)),
+                                );
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            s if s.starts_with("interspeech") => {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(483.697),
+                                    pt(668.640),
+                                    pt(28.453),
+                                    Some(pt(64.0)),
+                                );
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            "iccv" | "wacv" => {
+                                set_layout_box_2col(
+                                    eqtb,
+                                    pt(496.856),
+                                    pt(641.396),
+                                    pt(22.584),
+                                    Some(pt(72.27)),
+                                );
+                                eqtb.set_dimen(DimenReg::PARINDENT, pt(12.0), true);
+                                eqtb.set_count(CountReg::STANDARD_CLASS, 0, true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            s if s == "nips"
+                                || s.starts_with("nips_")
+                                || s.starts_with("corl_")
+                                || s.starts_with("neurips") =>
+                            {
+                                set_layout_box_1col(
+                                    eqtb,
+                                    pt(397.485),
+                                    pt(650.43),
+                                    Some(pt(72.27)),
+                                );
+                                eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, true);
+                                eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::fixed(pt(5.5)), true);
+                                eqtb.set_count(
+                                    LAYOUT_CLASS_REG,
+                                    eqtb.count(LAYOUT_CLASS_REG)
+                                        | LAYOUT_FLAG_CUSTOM_GEOM
+                                        | LAYOUT_FLAG_TIMES_FONT,
+                                    true,
+                                );
+                            }
+                            "setspace" => {
+                                if has_opt(opts_s, "doublespacing") {
+                                    setspace_factor = Some(1.655);
+                                } else if has_opt(opts_s, "onehalfspacing") {
+                                    setspace_factor = Some(1.24);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "geometry" | "newgeometry" => {
+                let (_, arg, adv) = read_opt_and_arg(&clean[pos..]);
+                pos += adv;
+                if let Some(cfg) = arg {
+                    let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+                    let ph = eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+                    geom.parse_opts(cfg, pw, ph);
+                }
+            }
+            "setlength" | "addtolength" => {
+                let (_, arg1, adv1) = read_opt_and_arg(&clean[pos..]);
+                pos += adv1;
+                let (_, _, adv2) = read_opt_and_arg(&clean[pos..]);
+                pos += adv2;
+                if geom.seen {
+                    if let Some(reg_name) = arg1 {
+                        let rn = reg_name.trim();
+                        if rn == "\\textwidth" || rn == "\\hsize" {
+                            geom.tw_overridden_after = true;
+                        } else if rn == "\\textheight" || rn == "\\vsize" {
+                            geom.th_overridden_after = true;
+                        }
+                    }
+                }
+            }
+            "onehalfspacing" => {
+                setspace_factor = Some(1.24);
+            }
+            "doublespacing" => {
+                setspace_factor = Some(1.655);
+            }
+            "singlespacing" => {
+                setspace_factor = None;
+            }
+            _ => {}
+        }
+    }
+
+    geom.apply(eqtb);
+    if let Some(factor) = setspace_factor {
+        let mut bs = eqtb.skip(SkipReg::BASELINESKIP);
+        bs.width = Scaled::from_sp((bs.width.sp() as f64 * factor).round() as i32);
+        eqtb.set_skip(SkipReg::BASELINESKIP, bs, true);
+    }
+}
+
+/// Apply class-specific geometry (measured from pdflatex for `IEEEtran`, `revtex4-2`, `acmart`,
+/// `amsart`, `llncs`, `elsarticle`, `aa`, `mnras`, `svjour3`, `iopart`, `aastex63`) and
+/// `latex.ltx`'s `\begin{document}` `\columnwidth = \textwidth` synchronization so preamble
+/// `\setlength{\textwidth}{...}` takes effect.
+fn apply_begin_document_geometry(eqtb: &mut Eqtb) {
+    let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+    let cls_kind = cls_flags & 0xFF;
+    let custom_geom = (cls_flags & LAYOUT_FLAG_CUSTOM_GEOM) != 0;
+    let pw = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
     let cols = eqtb.count(CountReg::COLUMN_COUNT);
     let cur_full_tw = eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
 
-    if cls_kind >= 1 && cols >= 2 {
-        eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
-        // Only replace generic conference placeholder geometry (`pw - 2 * 48.98pt`), preserving
-        // any explicit preamble `\geometry` or `\setlength{\textwidth}` overrides.
-        let generic_tw = pw - Scaled::from_pt_f64(97.96);
-        if (cur_full_tw - generic_tw).sp().abs() <= Scaled::from_pt_int(1).sp() {
-            match cls_kind {
-                1 => {
-                    // IEEEtran.cls (measured from pdflatex): tw=516pt, cw=252pt, cs=12pt, th=696pt, ts=12pt
-                    let tw = Scaled::from_pt_f64(516.0).min(pw - Scaled::from_pt_int(72));
-                    let cs = Scaled::from_pt_f64(12.0);
-                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
-                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-                    let voff = Scaled::from_pt_f64(52.68);
-                    let th = Scaled::from_pt_f64(696.0).min(ph - voff - Scaled::from_pt_int(36));
-                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
-                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
-                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
-                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
-                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
-                    let mut ts = eqtb.skip(SkipReg::TOPSKIP);
-                    ts.width = Scaled::from_pt_f64(12.0);
-                    eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
-                    eqtb.set_skip(
-                        SkipReg::PARSKIP,
-                        GlueSpec::new(
-                            Scaled::ZERO,
-                            Scaled::from_pt_f64(0.9),
-                            Scaled::from_pt_f64(0.45),
-                        ),
-                        true,
-                    );
-                    return;
-                }
-                2 => {
-                    // revtex4-2.cls (measured from pdflatex): tw=510pt, cw=246pt, cs=18pt, th=672pt, bls=11.5pt
-                    let tw = Scaled::from_pt_f64(510.0).min(pw - Scaled::from_pt_int(72));
-                    let cs = Scaled::from_pt_f64(18.0);
-                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
-                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-                    let voff = Scaled::from_pt_f64(52.27);
-                    let th = Scaled::from_pt_f64(672.0).min(ph - voff - Scaled::from_pt_int(36));
-                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
-                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
-                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
-                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
-                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
-                    if eqtb.count(CountReg::CLASS_PT) <= 10 {
-                        eqtb.set_skip(
-                            SkipReg::BASELINESKIP,
-                            GlueSpec::fixed(Scaled::from_pt_f64(11.5)),
-                            true,
-                        );
-                    }
-                    return;
-                }
-                3 => {
-                    // acmart.cls sigplan (measured from pdflatex): tw=505.89pt, cw=240.945pt, cs=24pt, th=646pt
-                    let tw = Scaled::from_pt_f64(505.89).min(pw - Scaled::from_pt_int(72));
-                    let cs = Scaled::from_pt_f64(24.0);
-                    let cw = Scaled::from_sp((tw.sp() - cs.sp()) / 2);
-                    let hoff = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
-                    let voff = Scaled::from_pt_f64(72.27);
-                    let th = Scaled::from_pt_f64(646.0).min(ph - voff - Scaled::from_pt_int(36));
-                    eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
-                    eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
-                    eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
-                    eqtb.set_dimen(DimenReg::COLUMN_SEP, cs, true);
-                    eqtb.set_dimen(DimenReg::HSIZE, cw, true);
-                    eqtb.set_dimen(DimenReg::VSIZE, th, true);
-                    return;
-                }
-                _ => {}
+    let generic_2col_tw = pw - Scaled::from_pt_f64(97.96);
+    let is_untouched_tw = (cur_full_tw - generic_2col_tw).sp().abs() <= Scaled::from_pt_int(1).sp()
+        || (cur_full_tw - Scaled::from_pt_int(345)).sp().abs() <= Scaled::from_pt_int(1).sp()
+        || (cur_full_tw - Scaled::from_pt_int(360)).sp().abs() <= Scaled::from_pt_int(1).sp()
+        || (cur_full_tw - Scaled::from_pt_int(390)).sp().abs() <= Scaled::from_pt_int(1).sp();
+
+    if !custom_geom && cls_kind >= 1 && is_untouched_tw {
+        let pt = Scaled::from_pt_f64;
+        match (cls_kind, cols >= 2) {
+            (1, true) => {
+                // IEEEtran.cls 2-col (measured from pdflatex): tw=516pt, cw=252pt, cs=12pt, th=696pt, ts=12pt
+                set_layout_box_2col(eqtb, pt(516.0), pt(696.0), pt(12.0), Some(pt(52.68)));
+                let mut ts = eqtb.skip(SkipReg::TOPSKIP);
+                ts.width = pt(12.0);
+                eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
+                eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::new(Scaled::ZERO, pt(0.9), pt(0.45)), true);
+                return;
             }
+            (1, false) => {
+                // IEEEtran.cls [onecolumn] (measured from pdflatex): tw=516pt, th=696pt, ts=12pt, pi=10pt
+                set_layout_box_1col(eqtb, pt(516.0), pt(696.0), Some(pt(52.68)));
+                eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                let mut ts = eqtb.skip(SkipReg::TOPSKIP);
+                ts.width = pt(12.0);
+                eqtb.set_skip(SkipReg::TOPSKIP, ts, true);
+                return;
+            }
+            (2, true) => {
+                // revtex4-2.cls 2-col (measured from pdflatex): tw=510pt, cw=246pt, cs=18pt, th=672pt, bls=11.5pt
+                set_layout_box_2col(eqtb, pt(510.0), pt(672.0), pt(18.0), Some(pt(52.27)));
+                if eqtb.count(CountReg::CLASS_PT) <= 10 {
+                    eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(11.5)), true);
+                }
+                return;
+            }
+            (2, false) => {
+                if (cls_flags & LAYOUT_FLAG_REVTEX_PREPRINT) != 0 {
+                    // revtex4 [preprint] (measured from pdflatex): tw=468pt, th=665.5pt, pi=15pt, bls=21pt
+                    set_layout_box_1col(eqtb, pt(468.0), pt(665.5), Some(pt(56.0)));
+                    eqtb.set_dimen(DimenReg::PARINDENT, pt(15.0), true);
+                    eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(21.0)), true);
+                } else {
+                    // revtex4 [onecolumn] (measured from pdflatex): tw=510pt, th=672pt, pi=10pt, bls=11.5pt
+                    set_layout_box_1col(eqtb, pt(510.0), pt(672.0), Some(pt(52.27)));
+                    eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                    if eqtb.count(CountReg::CLASS_PT) <= 10 {
+                        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(11.5)), true);
+                    }
+                }
+                return;
+            }
+            (3, true) => {
+                // acmart.cls sigplan (measured from pdflatex): tw=505.89pt, cw=240.945pt, cs=24pt, th=646pt
+                set_layout_box_2col(eqtb, pt(505.89), pt(646.0), pt(24.0), Some(pt(72.27)));
+                return;
+            }
+            (4, true) => {
+                // aa.cls (Astronomy & Astrophysics, measured from pdflatex): tw=523.53pt, cw=256.07pt, cs=11.38pt, th=705pt, bls=11pt
+                set_layout_box_2col(eqtb, pt(523.531), pt(705.0), pt(11.381), Some(pt(52.0)));
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(11.0)), true);
+                return;
+            }
+            (5, _) => {
+                // amsart.cls (measured from pdflatex): tw=360pt, th=584pt, pi=12pt, bls=12/13/14pt, \raggedbottom
+                set_layout_box_1col(eqtb, pt(360.0), pt(584.0), None);
+                eqtb.set_dimen(DimenReg::PARINDENT, pt(12.0), true);
+                eqtb.set_count(CountReg::FLUSH_BOTTOM, 0, true);
+                let bls = match eqtb.count(CountReg::CLASS_PT) {
+                    11 => 13.0,
+                    12 => 14.0,
+                    _ => 12.0,
+                };
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(bls)), true);
+                return;
+            }
+            (6, _) => {
+                // llncs.cls (measured from pdflatex): tw=347.124pt, th=549.138pt, pi=15pt, \raggedbottom
+                set_layout_box_1col(eqtb, pt(347.12354), pt(549.13828), None);
+                eqtb.set_dimen(DimenReg::PARINDENT, pt(15.0), true);
+                eqtb.set_count(CountReg::FLUSH_BOTTOM, 0, true);
+                return;
+            }
+            (7, true) => {
+                // elsarticle [3p,twocolumn] (measured from pdflatex): tw=468pt, cw=222pt, cs=24pt, th=622pt
+                set_layout_box_2col(eqtb, pt(468.0), pt(622.0), pt(24.0), None);
+                eqtb.set_dimen(DimenReg::PARINDENT, pt(10.0), true);
+                return;
+            }
+            (7, false) => {
+                // elsarticle [3p] (measured from pdflatex): tw=468pt, th=622pt
+                set_layout_box_1col(eqtb, pt(468.0), pt(622.0), None);
+                return;
+            }
+            (8, _) => {
+                // elsarticle [5p] (measured from pdflatex): tw=522pt, cw=252pt, cs=18pt, th=682pt
+                set_layout_box_2col(eqtb, pt(522.0), pt(682.0), pt(18.0), None);
+                return;
+            }
+            (9, _) => {
+                // elsarticle [1p] (measured from pdflatex): tw=384pt, th=562pt
+                set_layout_box_1col(eqtb, pt(384.0), pt(562.0), None);
+                return;
+            }
+            (10, true) => {
+                // mnras.cls 2-col: tw=504pt, cw=240pt, cs=24pt, th=682pt
+                set_layout_box_2col(eqtb, pt(504.0), pt(682.0), pt(24.0), Some(pt(56.0)));
+                return;
+            }
+            (11, true) => {
+                // svjour3 [twocolumn] (measured from pdflatex): tw=495pt, cw=238.96pt, cs=17.07pt, th=665.79pt, bls=12.5pt
+                set_layout_box_2col(eqtb, pt(495.0), pt(665.794), pt(17.072), None);
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(12.5)), true);
+                return;
+            }
+            (12, _) => {
+                // iopart.cls (measured from pdflatex): tw=446.4pt, th=672pt
+                set_layout_box_1col(eqtb, pt(446.4), pt(672.0), None);
+                return;
+            }
+            (13, true) => {
+                // aastex63 [twocolumn]: tw=513.12pt, cs=28.58pt, th=657.32pt, bls=12.5pt
+                set_layout_box_2col(eqtb, pt(513.117), pt(657.319), pt(28.584), None);
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(12.5)), true);
+                return;
+            }
+            (13, false) => {
+                // aastex63 1-col (measured from pdflatex): tw=513.12pt, th=657.32pt, bls=12.5pt
+                set_layout_box_1col(eqtb, pt(513.117), pt(657.319), None);
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(12.5)), true);
+                return;
+            }
+            _ => {}
         }
     }
 
@@ -7099,8 +8664,8 @@ fn apply_rz(state: &mut [f64], theta: f64) { // #raw %comment $ok
         assert!(glyphs.contains("4.85GHz"), "missing \\SI GHz output in: {glyphs}");
         assert!(all_text.contains("Preskill et al."), "missing \\citet output in: {all_text}");
         assert!(
-            all_text.contains("#raw") && all_text.contains("%comment $ok"),
-            "verbatim comment mangled in: {all_text}"
+            glyphs.contains("#raw") && glyphs.contains("%comment$ok"),
+            "verbatim comment mangled in: {glyphs}"
         );
         assert!(
             all_text.contains("Algorithm 1, Listing 1, and Appendix A"),
@@ -7281,5 +8846,113 @@ User environments expand cleanly across checkpoints.
         for (a, b) in engine.pages().iter().zip(oracle.pages().iter()) {
             assert_eq!(a.content_hash, b.content_hash);
         }
+    }
+
+    #[test]
+    fn amsart_llncs_spconf_and_geometry_fidelity_and_incremental_parity() {
+        let vfs = MemoryVfs::new();
+
+        // 1. amsart: deferred abstract before \maketitle, uppercase title/author, run-in \subsection,
+        //    \address printed at \end{document}, and incremental == cold checkpoint parity.
+        let ams_src = r#"\documentclass{amsart}
+\title{Spectral Gaps on Graphs}
+\author{Jane Doe}
+\address{Department of Mathematics, Example Institute}
+\begin{document}
+\begin{abstract}
+We establish sharp bounds.
+\end{abstract}
+\maketitle
+\section{Main Result}
+First paragraph text here.
+\subsection{Key Lemma}
+Inline subsection body text.
+\newpage
+Second page body paragraph before end addresses.
+\end{document}
+"#;
+        let mut ams_eng = IncrementalEngine::new(&vfs);
+        ams_eng.compile_cold(ams_src.as_bytes(), &vfs);
+        assert_eq!(ams_eng.pages().len(), 2);
+        let mut p1_txt = String::new();
+        let mut p2_txt = String::new();
+        for el in &ams_eng.pages()[0].elements {
+            if let LayoutElement::GlyphRun { text, .. } = el {
+                p1_txt.push_str(text);
+                p1_txt.push(' ');
+            }
+        }
+        for el in &ams_eng.pages()[1].elements {
+            if let LayoutElement::GlyphRun { text, .. } = el {
+                p2_txt.push_str(text);
+                p2_txt.push(' ');
+            }
+        }
+        assert!(p1_txt.contains("SPECTRAL GAPS ON GRAPHS"), "amsart uppercase title: {p1_txt}");
+        assert!(p1_txt.contains("JANE DOE"), "amsart uppercase author: {p1_txt}");
+        assert!(p1_txt.contains("Abstract."), "amsart inline Abstract.: {p1_txt}");
+        assert!(p1_txt.contains("Key Lemma."), "amsart run-in subsection period: {p1_txt}");
+        assert!(
+            !p1_txt.contains("DEPARTMENT OF MATHEMATICS"),
+            "amsart address must be deferred to end of document: {p1_txt}"
+        );
+        assert!(
+            p2_txt.contains("DEPARTMENT OF MATHEMATICS"),
+            "amsart address must appear at end of document on page 2: {p2_txt}"
+        );
+
+        let ams_edited = ams_src.replace("Second page body paragraph", "Updated second page body");
+        let upd = ams_eng.compile_incremental(ams_edited.as_bytes(), &vfs);
+        assert!(upd.stats.was_incremental);
+        let mut ams_oracle = IncrementalEngine::new(&vfs);
+        ams_oracle.compile_cold(ams_edited.as_bytes(), &vfs);
+        assert_eq!(ams_eng.pages().len(), ams_oracle.pages().len());
+        for (a, b) in ams_eng.pages().iter().zip(ams_oracle.pages().iter()) {
+            assert_eq!(a.content_hash, b.content_hash);
+        }
+
+        // 2. spconf on article: switches to 2-column conference geometry.
+        let spconf_src = r#"\documentclass{article}
+\usepackage{spconf}
+\begin{document}
+Column one text.
+\newpage
+Column two text on the same shipped page.
+\end{document}
+"#;
+        let mut sp_eng = IncrementalEngine::new(&vfs);
+        sp_eng.compile_cold(spconf_src.as_bytes(), &vfs);
+        assert_eq!(
+            sp_eng.pages().len(),
+            1,
+            "spconf two-column mode should place two columns on page 1"
+        );
+
+        // 3. geometry.sty left/right/top/bottom options + subsequent \setlength{\textwidth} override.
+        let mut eq = Eqtb::new();
+        eq.set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295), true);
+        eq.set_dimen(DimenReg::PDF_PAGE_HEIGHT, Scaled::from_pt_f64(794.97), true);
+        let geom_pre = br#"\documentclass[12pt]{article}
+\usepackage[left=1in, right=1in, top=1in, bottom=1in]{geometry}
+\begin{document}"#;
+        configure_preamble_layout(geom_pre, &mut eq);
+        let tw_pt = eq.dimen(DimenReg::FULL_TEXTWIDTH).to_pt_f64();
+        let th_pt = eq.dimen(DimenReg::VSIZE).to_pt_f64();
+        assert!((tw_pt - (614.295 - 144.54)).abs() < 0.05, "tw={tw_pt}");
+        assert!((th_pt - (794.97 - 144.54)).abs() < 0.05, "th={th_pt}");
+
+        let mut eq2 = Eqtb::new();
+        eq2.set_dimen(DimenReg::PDF_PAGE_WIDTH, Scaled::from_pt_f64(614.295), true);
+        eq2.set_dimen(DimenReg::PDF_PAGE_HEIGHT, Scaled::from_pt_f64(794.97), true);
+        eq2.set_dimen(DimenReg::FULL_TEXTWIDTH, Scaled::from_pt_f64(433.62), true);
+        let geom_override = br#"\documentclass[12pt]{article}
+\usepackage[left=3.5cm, right=2cm, top=3.5cm, bottom=3cm]{geometry}
+\setlength{\textwidth}{6in}
+\begin{document}"#;
+        configure_preamble_layout(geom_override, &mut eq2);
+        assert!(
+            (eq2.dimen(DimenReg::FULL_TEXTWIDTH).to_pt_f64() - 433.62).abs() < 0.05,
+            "subsequent \\setlength{{\\textwidth}} must not be overwritten by earlier \\usepackage{{geometry}}"
+        );
     }
 }
