@@ -393,6 +393,14 @@ impl<'a> TexVm<'a> {
                 })
             }
             PrimId::Qquad => {
+                if self.bound_prim_name(cs_id) == "and" && self.in_maketitle_eval() {
+                    return Some(StomachCommand::Char {
+                        ch: '\u{1F}',
+                        font: self.eqtb.font(),
+                        color_rgba: self.eqtb.color_rgba(),
+                        span,
+                    });
+                }
                 let q = self.fonts.em_quad(self.eqtb.font());
                 Some(StomachCommand::HSkip {
                     glue: GlueSpec::fixed(q + q),
@@ -792,15 +800,21 @@ impl<'a> TexVm<'a> {
             PrimId::DocumentClass => self.prim_document_class(span),
             PrimId::UsePackage => self.prim_use_package(span),
             PrimId::Title => {
-                self.title_text = self.read_braced_or_word_text();
+                let _ = self.try_read_bracket_tokens();
+                let raw = self.read_macro_arg();
+                self.set_title_tokens(raw, span);
                 None
             }
             PrimId::Author => {
-                self.author_text = self.read_braced_or_word_text();
+                let opt = self.try_read_bracket_tokens();
+                let raw = self.read_macro_arg();
+                self.set_or_append_author_tokens(opt, raw, None, span);
                 None
             }
             PrimId::Date => {
-                self.date_text = self.read_braced_or_word_text();
+                let _ = self.try_read_bracket_tokens();
+                let raw = self.read_macro_arg();
+                self.set_date_tokens(raw, span);
                 self.eqtb.set_count(4238, self.eqtb.count(4238) | 256, true);
                 None
             }
@@ -825,12 +839,7 @@ impl<'a> TexVm<'a> {
                     spanning_header: true,
                 })
             }
-            PrimId::MakeTitle => Some(StomachCommand::MakeTitle {
-                title: self.title_text.clone(),
-                author: self.author_text.clone(),
-                date: self.date_text.clone(),
-                span,
-            }),
+            PrimId::MakeTitle => Some(self.make_title_command(span)),
             PrimId::Section
             | PrimId::Subsection
             | PrimId::Subsubsection
@@ -1687,23 +1696,30 @@ impl<'a> TexVm<'a> {
             PrimId::Include => self.prim_include(span),
             PrimId::Affiliation => {
                 let cname = self.interner.resolve(cs_id).to_string();
-                let _ = self.try_read_bracket_tokens();
+                let opt = self.try_read_bracket_tokens();
                 if cname == "ccsdesc" {
                     let _ = self.read_macro_arg();
-                } else {
-                    let txt = self.read_braced_or_word_text();
-                    let trimmed = txt.trim();
-                    if matches!(cname.as_str(), "affiliation" | "institute")
-                        && !trimmed.is_empty()
-                        && !self.author_text.contains(trimmed)
-                    {
-                        if !self.author_text.is_empty() {
-                            self.author_text.push('\n');
-                        }
-                        // U+001E marks an affiliation row (set in italics).
-                        self.author_text.push('\u{1E}');
-                        self.author_text.push_str(trimmed);
+                } else if cname == "thanks" {
+                    let body = self.read_macro_arg();
+                    if self.in_maketitle_eval() {
+                        return self.emit_thanks_in_eval(body, span);
                     }
+                    let txt = self.tokens_to_plain_text(&body);
+                    if self.in_document && !txt.trim().is_empty() {
+                        self.in_hmode_hint = true;
+                        return Some(StomachCommand::Footnote {
+                            marker: String::from("*"),
+                            inline_superscript: true,
+                            text: txt.trim().to_string(),
+                            font_size: Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0)),
+                            span,
+                        });
+                    }
+                } else if matches!(cname.as_str(), "affiliation" | "institute") {
+                    let raw = self.read_macro_arg();
+                    self.append_affiliation_tokens(opt, raw, span);
+                } else {
+                    let _ = self.read_macro_arg();
                 }
                 None
             }
@@ -2166,6 +2182,7 @@ impl<'a> TexVm<'a> {
             PrimId::Wave4MiscPkgCmd | PrimId::Wave4MiscPkgCmd2 => {
                 self.handle_wave4_misc_pkg_cmd(cs_id, span)
             }
+            PrimId::LocalPkgCmd => self.handle_local_pkg_cmd(cs_id, span),
             _ => None,
         }
     }

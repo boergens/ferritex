@@ -38,6 +38,74 @@ pub struct AlgorithmicLine {
     pub comment: Option<TableCell>,
 }
 
+/// Font style of a rich inline text span inside `\title`, `\author`, or `\date`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum RichStyleKind {
+    /// Inherit the enclosing block's base font style (`Roman` in `article` title,
+    /// `Bold` in `llncs`/`amsart` title, `Italic` in affiliation rows).
+    #[default]
+    Inherit,
+    Roman,
+    Bold,
+    Italic,
+    BoldItalic,
+    Typewriter,
+    /// Character from `cmsy` / `cmmi` (`FontStyle::MathSymbol` / `FontStyle::MathItalic`).
+    MathSym(FontStyle),
+    /// Character from TS1 (`tcrm...`) using the resolved slot id in `FontSystem`.
+    Ts1(u16),
+}
+
+/// Pre-evaluated rich inline item carried in `StomachCommand::MakeTitle`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TitleInline {
+    Text {
+        text: String,
+        style: RichStyleKind,
+        /// Relative font size scale in permille of the block's base size (`1000` = `1.0x`).
+        scale_permille: u16,
+        color_rgba: Option<u32>,
+    },
+    Space {
+        non_breaking: bool,
+    },
+    HSkip {
+        glue: GlueSpec,
+        /// Non-zero when scaled to `1em` of the target block font (`1000` = `1em`, `2000` = `2em`).
+        em_permille: i32,
+    },
+    HKern {
+        width: Scaled,
+    },
+    ItalicCorrection,
+    MaybeItalicCorrection,
+    DiscretionaryHyphen,
+    /// LaTeX's `\_` / `\textunderscore` rule (`0.3em` wide, `0.4pt` thick).
+    UnderscoreRule,
+    LineBreak {
+        extra_vspace: Scaled,
+    },
+    Math(MathFormula),
+    Thanks {
+        marker: String,
+        items: Vec<TitleInline>,
+    },
+}
+
+/// One line inside an author column (`\author{Name \\ Affiliation}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct AuthorRow {
+    pub items: Vec<TitleInline>,
+    pub is_affiliation: bool,
+    pub plain_text: String,
+}
+
+/// Structured author columns (separated by `\and`), each containing one or more rows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct AuthorBlock {
+    pub columns: Vec<Vec<AuthorRow>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -237,6 +305,9 @@ pub enum StomachCommand {
         title: String,
         author: String,
         date: String,
+        rich_title: Vec<TitleInline>,
+        rich_author: AuthorBlock,
+        rich_date: Vec<TitleInline>,
         span: SourceSpan,
     },
     SectionHeading {

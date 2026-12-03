@@ -18,6 +18,12 @@ pub trait VirtualFileSystem: Send + Sync {
         self.read_file(path).is_some()
     }
 
+    /// Read a paper/workspace-local file (e.g. a bundled `.sty` or `.cls`),
+    /// NEVER resolving against system TeX Live (`texmf`) trees.
+    fn read_local_file(&self, _path: &str) -> Option<Arc<[u8]>> {
+        None
+    }
+
     /// Read a binary TeX Font Metric (`.tfm`) file by font basename (e.g. `"cmr10"`).
     fn read_tfm(&self, font_name: &str) -> Option<Arc<[u8]>>;
 
@@ -209,6 +215,18 @@ impl VirtualFileSystem for MemoryVfs {
             }
         }
         found
+    }
+
+    fn read_local_file(&self, path: &str) -> Option<Arc<[u8]>> {
+        let clean = path.trim().trim_start_matches("./");
+        if clean.is_empty() || clean.starts_with('/') {
+            return None;
+        }
+        let guard = self.files.read().unwrap();
+        guard
+            .get(clean)
+            .cloned()
+            .or_else(|| guard.get(path.trim()).cloned())
     }
 
     fn read_tfm(&self, font_name: &str) -> Option<Arc<[u8]>> {
@@ -709,6 +727,41 @@ pub mod native {
             )
         }
 
+        fn read_local_file(&self, path: &str) -> Option<Arc<[u8]>> {
+            let key = path.trim();
+            if key.is_empty() || key.starts_with('/') {
+                return None;
+            }
+            if let Some(buf) = self.overlay.read_local_file(key) {
+                return Some(buf);
+            }
+            let rel = normalize_http_asset_path(key)?;
+            let eff_root = if self.root_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                self.root_dir.as_path()
+            };
+            let cand = eff_root.join(&rel);
+            let _stamp = FileStamp::of(&cand)?;
+            let canonical = std::fs::canonicalize(&cand).ok()?;
+            let canon_root = std::fs::canonicalize(eff_root).ok()?;
+            if !canonical.starts_with(&canon_root) {
+                return None;
+            }
+            for (tree, _) in TEXMF_TREES {
+                let tp = Path::new(tree);
+                if canonical.starts_with(tp)
+                    || std::fs::canonicalize(tp)
+                        .ok()
+                        .is_some_and(|ct| canonical.starts_with(ct))
+                {
+                    return None;
+                }
+            }
+            let bytes = std::fs::read(&canonical).ok()?;
+            Some(Arc::from(bytes.into_boxed_slice()))
+        }
+
         fn read_tfm(&self, font_name: &str) -> Option<Arc<[u8]>> {
             let key = font_name.trim().trim_end_matches(".tfm");
             if let Some(buf) = self.overlay.tfms.read().unwrap().get(key).cloned() {
@@ -1004,5 +1057,34 @@ mod native_tests {
         assert_eq!(text(vfs.read_file("article.cls")).as_deref(), Some("local"));
         std::fs::remove_file(tmp.path().join("article.cls")).unwrap();
         assert_eq!(vfs.read_file("article.cls").as_deref(), Some(&system[..]));
+    }
+
+    #[test]
+    fn read_local_file_never_resolves_tex_live_or_records_missing() {
+        use crate::MemoryVfs;
+        let mem = MemoryVfs::new();
+        assert_eq!(mem.read_local_file("nonexistent.sty"), None);
+        assert!(mem.peek_missing_assets().is_empty());
+        mem.insert_file("mymacros.sty", &b"\\def\\x{1}"[..]);
+        assert_eq!(
+            mem.read_local_file("./mymacros.sty").as_deref(),
+            Some(&b"\\def\\x{1}"[..])
+        );
+        assert_eq!(mem.read_local_file("/etc/passwd"), None);
+
+        let tmp = TempDir::new("local_only");
+        write(&tmp.path().join("mymacros.sty"), "\\newcommand{\\foo}{bar}");
+        let vfs = NativeVfs::new(tmp.path());
+        assert_eq!(
+            text(vfs.read_local_file("mymacros.sty")).as_deref(),
+            Some("\\newcommand{\\foo}{bar}")
+        );
+        // Must NEVER fall back to TeX Live's `article.cls` or escape via `..`!
+        assert_eq!(vfs.read_local_file("article.cls"), None);
+        assert_eq!(vfs.read_local_file("../mymacros.sty"), None);
+        assert_eq!(
+            vfs.read_local_file("/usr/share/texlive/texmf-dist/tex/latex/base/article.cls"),
+            None
+        );
     }
 }

@@ -666,12 +666,7 @@ impl<'a> TexVm<'a> {
                 self.title_text = self.read_braced_or_word_text();
             }
             "maketitleabstract" => {
-                return Some(StomachCommand::MakeTitle {
-                    title: self.title_text.clone(),
-                    author: self.author_text.clone(),
-                    date: self.date_text.clone(),
-                    span,
-                });
+                return Some(self.make_title_command(span));
             }
             "authorcr" => {
                 self.push_tex_snippet("\\\\", span);

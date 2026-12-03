@@ -1292,12 +1292,7 @@ impl<'a> TexVm<'a> {
             | "stackText" | "endequation" | "endgather" | "endalign" | "endmultline"
             | "endflalign" | "endeqnarray" => {}
             "makezeustitle" => {
-                return Some(StomachCommand::MakeTitle {
-                    title: self.title_text.clone(),
-                    author: self.author_text.clone(),
-                    date: self.date_text.clone(),
-                    span,
-                });
+                return Some(self.make_title_command(span));
             }
             "mdfdefinestyle" | "DeclareCaptionFont" | "defstackgap" | "setstackgap"
             | "hyper@linkstart" | "altaffiltext" => {

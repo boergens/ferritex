@@ -546,6 +546,445 @@ impl StomachBuilder {
         self.try_ship_pages(eqtb, fonts, false);
     }
 
+    fn resolve_rich_inline_font(
+        base_font: FontKey,
+        style: ferritex_vm::vm::RichStyleKind,
+        scale_permille: u16,
+    ) -> FontKey {
+        use ferritex_vm::vm::RichStyleKind;
+        let size_sp = if scale_permille == 1000 {
+            base_font.size_sp
+        } else {
+            Scaled::round_xn_over_d(base_font.size_sp.sp(), scale_permille as i64, 1000)
+        };
+        match style {
+            RichStyleKind::Inherit => FontKey::styled(base_font.style, size_sp),
+            RichStyleKind::Roman => FontKey::styled(FontStyle::Roman, size_sp),
+            RichStyleKind::Bold => {
+                let st = if matches!(base_font.style, FontStyle::Italic | FontStyle::BoldItalic) {
+                    FontStyle::BoldItalic
+                } else {
+                    FontStyle::Bold
+                };
+                FontKey::styled(st, size_sp)
+            }
+            RichStyleKind::Italic => {
+                let st = if matches!(base_font.style, FontStyle::Bold | FontStyle::BoldItalic) {
+                    FontStyle::BoldItalic
+                } else {
+                    FontStyle::Italic
+                };
+                FontKey::styled(st, size_sp)
+            }
+            RichStyleKind::BoldItalic => FontKey::styled(FontStyle::BoldItalic, size_sp),
+            RichStyleKind::Typewriter => FontKey::styled(FontStyle::Typewriter, size_sp),
+            RichStyleKind::MathSym(ms) => FontKey::styled(ms, size_sp),
+            RichStyleKind::Ts1(slot) => FontKey {
+                style: FontStyle::Roman,
+                size_sp,
+                tfm_id: slot,
+                expand_permille: 0,
+            },
+        }
+    }
+
+    fn scale_formula_to_size(
+        formula: &ferritex_vm::MathFormula,
+        target_size_sp: Scaled,
+    ) -> ferritex_vm::MathFormula {
+        let mut f = formula.clone();
+        if f.env.fam_slots[0][0] == 0 {
+            f.env.sizes = ferritex_vm::math_ast::latex_math_sizes(target_size_sp);
+        }
+        f
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_thanks_footnote(
+        &mut self,
+        marker: &str,
+        items: &[ferritex_vm::vm::TitleInline],
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let fn_pt = match class_pt {
+            11 => 9.0,
+            12 => 10.0,
+            _ => 8.0,
+        };
+        let fn_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(fn_pt));
+        let mut fn_items: Vec<HItem> = Vec::new();
+        if !marker.is_empty() {
+            let sup_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(6.5));
+            let mut mbox = self.text_box(marker, sup_fk, eqtb.color_rgba(), span, fonts);
+            for el in &mut mbox.elements {
+                if let LayoutElement::GlyphRun { baseline_y, .. } = el {
+                    *baseline_y -= Scaled::from_pt_f64(2.8);
+                }
+            }
+            let box_w = Scaled::from_pt_f64(14.4);
+            let lead = (box_w - mbox.width).max(Scaled::from_pt_f64(4.0));
+            fn_items.push(HItem::Kern {
+                width: lead,
+                explicit: true,
+            });
+            fn_items.push(HItem::Box(mbox));
+        }
+
+        let saved_hlist = core::mem::take(&mut self.hlist);
+        let saved_run = core::mem::take(&mut self.char_run);
+        let saved_run_font = self.char_run_font;
+        self.hlist = fn_items;
+        self.push_rich_inlines_to_current_hlist(
+            items,
+            fn_fk,
+            false,
+            false,
+            fn_hsize,
+            eqtb,
+            fonts,
+            hyphen,
+            span,
+        );
+        self.flush_char_run(fonts);
+        let built_fn_items = core::mem::take(&mut self.hlist);
+        self.hlist = saved_hlist;
+        self.char_run = saved_run;
+        self.char_run_font = saved_run_font;
+
+        let fn_params = ParagraphParams {
+            hsize: fn_hsize,
+            left_margin: Scaled::ZERO,
+            right_margin: Scaled::ZERO,
+            first_line_indent: Scaled::ZERO,
+            pretolerance: 100,
+            tolerance: 400,
+            emergency_stretch: Scaled::from_pt_int(12),
+            line_penalty: 10,
+            hyphen_penalty: 50,
+            left_hyphen_min: 2,
+            right_hyphen_min: 3,
+            centered: false,
+            protrude_chars: eqtb.count(CountReg::PDF_PROTRUDE_CHARS) > 0,
+            adjust_spacing: eqtb.count(CountReg::PDF_ADJUST_SPACING) > 0,
+            expand_stretch_milli: eqtb.count(CountReg::FONT_EXPAND_STRETCH).max(0),
+            expand_shrink_milli: eqtb.count(CountReg::FONT_EXPAND_SHRINK).max(0),
+            expand_step_milli: eqtb.count(CountReg::FONT_EXPAND_STEP).max(1),
+            ..ParagraphParams::default()
+        }
+        .with_eqtb_extras(eqtb);
+
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        eqtb.set_skip(
+            SkipReg::BASELINESKIP,
+            GlueSpec::fixed(Scaled::from_pt_f64(fn_pt + 1.5)),
+            false,
+        );
+        let fn_lines = break_paragraph_with_eqtb(
+            &built_fn_items,
+            &fn_params,
+            Some(hyphen),
+            Some(fonts),
+            Some(eqtb),
+        );
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+
+        if !fn_lines.is_empty() {
+            if self.carryover.pending_footnotes.is_empty() {
+                self.carryover.footnote_height += Scaled::from_pt_f64(12.0);
+            }
+            for fl in fn_lines {
+                self.carryover.footnote_height +=
+                    (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+                self.carryover.pending_footnotes.push(fl);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rich_inlines_to_current_hlist(
+        &mut self,
+        inlines: &[ferritex_vm::vm::TitleInline],
+        base_font: FontKey,
+        uppercase_text: bool,
+        in_hbox_mode: bool,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        use ferritex_vm::vm::TitleInline;
+        let default_color = eqtb.color_rgba();
+        let mut cur_font = base_font;
+        for item in inlines {
+            match item {
+                TitleInline::Text {
+                    text,
+                    style,
+                    scale_permille,
+                    color_rgba,
+                } => {
+                    let fk = Self::resolve_rich_inline_font(base_font, *style, *scale_permille);
+                    cur_font = fk;
+                    let col = color_rgba.unwrap_or(default_color);
+                    if uppercase_text {
+                        for ch in text.to_uppercase().chars() {
+                            self.push_char_with_lig_kern(ch, fk, col, span, fonts);
+                        }
+                    } else {
+                        for ch in text.chars() {
+                            self.push_char_with_lig_kern(ch, fk, col, span, fonts);
+                        }
+                    }
+                }
+                TitleInline::Space { non_breaking } => {
+                    self.flush_char_run(fonts);
+                    let g = fonts.space_glue(base_font);
+                    if *non_breaking {
+                        self.hlist.push(HItem::Penalty { penalty: 10_000 });
+                    }
+                    self.hlist.push(HItem::Glue { spec: g, span });
+                }
+                TitleInline::HSkip { glue, em_permille } => {
+                    self.flush_char_run(fonts);
+                    let spec = if *em_permille != 0 {
+                        let em = fonts.em_quad(base_font);
+                        GlueSpec::fixed(Scaled::round_xn_over_d(
+                            em.sp(),
+                            *em_permille as i64,
+                            1000,
+                        ))
+                    } else {
+                        *glue
+                    };
+                    self.hlist.push(HItem::Glue { spec, span });
+                }
+                TitleInline::HKern { width } => {
+                    self.flush_char_run(fonts);
+                    self.hlist.push(HItem::Kern {
+                        width: *width,
+                        explicit: true,
+                    });
+                }
+                TitleInline::ItalicCorrection => {
+                    self.flush_char_run(fonts);
+                    self.push_italic_correction(fonts);
+                }
+                TitleInline::MaybeItalicCorrection => {
+                    self.flush_char_run(fonts);
+                    let mut tail = Vec::new();
+                    if matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                        tail.push(self.hlist.pop().unwrap());
+                    }
+                    if matches!(self.hlist.last(), Some(HItem::Penalty { .. })) {
+                        tail.push(self.hlist.pop().unwrap());
+                    }
+                    self.push_italic_correction(fonts);
+                    while let Some(it) = tail.pop() {
+                        self.hlist.push(it);
+                    }
+                }
+                TitleInline::DiscretionaryHyphen => {
+                    self.flush_char_run(fonts);
+                    if let Some(hc) = ligkern::hyphen_char(cur_font, fonts) {
+                        if fonts.tfm_for_key(cur_font).char_exists(hc) {
+                            let gm = fonts.glyph(cur_font, hc);
+                            self.hlist.push(HItem::Disc {
+                                pre: vec![HItem::Glyph {
+                                    ch: hc as char,
+                                    tfm_code: hc,
+                                    font: cur_font,
+                                    width: gm.width,
+                                    height: gm.height,
+                                    depth: gm.depth,
+                                    color_rgba: default_color,
+                                    span,
+                                    lig: None,
+                                }],
+                                post: Vec::new(),
+                                replace_count: 0,
+                            });
+                        }
+                    }
+                }
+                TitleInline::UnderscoreRule => {
+                    self.flush_char_run(fonts);
+                    let em = fonts.em_quad(cur_font);
+                    let lead = Scaled::round_xn_over_d(em.sp(), 60, 1000);
+                    let rw = Scaled::round_xn_over_d(em.sp(), 300, 1000);
+                    let rh = Scaled::from_pt_f64(0.4);
+                    self.hlist.push(HItem::Kern {
+                        width: lead,
+                        explicit: true,
+                    });
+                    self.hlist.push(HItem::Box(LayoutBox {
+                        width: rw,
+                        height: rh,
+                        depth: Scaled::ZERO,
+                        elements: vec![LayoutElement::Rule {
+                            x: Scaled::ZERO,
+                            top_y: -rh,
+                            width: rw,
+                            height: rh,
+                            color_rgba: default_color,
+                            span,
+                        }],
+                        span,
+                    }));
+                }
+                TitleInline::LineBreak { extra_vspace } => {
+                    self.flush_char_run(fonts);
+                    if !in_hbox_mode {
+                        self.hlist.push(HItem::Glue {
+                            spec: GlueSpec::hfil(),
+                            span,
+                        });
+                        self.hlist.push(HItem::Penalty { penalty: -10_000 });
+                        if extra_vspace.sp() != 0 {
+                            self.hlist.push(HItem::VAdjust {
+                                glue: GlueSpec::fixed(*extra_vspace),
+                                star: true,
+                                span,
+                            });
+                        }
+                    }
+                }
+                TitleInline::Math(formula) => {
+                    self.flush_char_run(fonts);
+                    let scaled = Self::scale_formula_to_size(formula, cur_font.size_sp);
+                    if in_hbox_mode {
+                        let mbox = layout_formula(&scaled, false, default_color, fonts, span);
+                        self.hlist.push(HItem::Box(mbox));
+                    } else {
+                        let mitems = inline_math_items(&scaled, default_color, fonts, span);
+                        self.hlist.extend(mitems);
+                    }
+                }
+                TitleInline::Thanks { marker, items } => {
+                    self.flush_char_run(fonts);
+                    if !marker.is_empty() {
+                        let sup_sz = Scaled::round_xn_over_d(base_font.size_sp.sp(), 680, 1000);
+                        let shift = Scaled::round_xn_over_d(base_font.size_sp.sp(), 380, 1000);
+                        let sup_fk = FontKey::styled(FontStyle::Roman, sup_sz);
+                        let mut mbox =
+                            self.text_box(marker, sup_fk, default_color, span, fonts);
+                        for el in &mut mbox.elements {
+                            if let LayoutElement::GlyphRun { baseline_y, .. } = el {
+                                *baseline_y -= shift;
+                            }
+                        }
+                        mbox.height += shift;
+                        self.hlist.push(HItem::Box(mbox));
+                    }
+                    self.emit_thanks_footnote(
+                        marker, items, fn_hsize, eqtb, fonts, hyphen, span,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn typeset_rich_standalone_block(
+        &mut self,
+        inlines: &[ferritex_vm::vm::TitleInline],
+        font: FontKey,
+        baselineskip: Scaled,
+        centered: bool,
+        uppercase_text: bool,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        if inlines.is_empty() {
+            return;
+        }
+        let saved_font = eqtb.font();
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        let saved_center = self.carryover.centering;
+        let saved_noind = self.carryover.suppress_next_indent;
+
+        eqtb.set_font(font, false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(baselineskip), false);
+        self.carryover.centering = centered;
+        self.carryover.suppress_next_indent = true;
+
+        self.push_rich_inlines_to_current_hlist(
+            inlines,
+            font,
+            uppercase_text,
+            false,
+            fn_hsize,
+            eqtb,
+            fonts,
+            hyphen,
+            span,
+        );
+        self.flush_paragraph(eqtb, fonts, hyphen);
+
+        self.carryover.centering = saved_center;
+        self.carryover.suppress_next_indent = saved_noind;
+        eqtb.set_font(saved_font, false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rich_inline_hbox(
+        &mut self,
+        inlines: &[ferritex_vm::vm::TitleInline],
+        font: FontKey,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) -> LayoutBox {
+        if inlines.is_empty() {
+            return LayoutBox {
+                width: Scaled::ZERO,
+                height: Scaled::ZERO,
+                depth: Scaled::ZERO,
+                elements: Vec::new(),
+                span,
+            };
+        }
+        let saved_hlist = core::mem::take(&mut self.hlist);
+        let saved_run = core::mem::take(&mut self.char_run);
+        let saved_run_font = self.char_run_font;
+        self.box_stack.push(OpenLayoutBox {
+            kind: BoxKind::H,
+            spec: BoxSpec::Natural,
+            saved_hlist: Vec::new(),
+            saved_vlist: None,
+            saved_space_factor: 1000,
+        });
+        self.push_rich_inlines_to_current_hlist(
+            inlines,
+            font,
+            false,
+            true,
+            fn_hsize,
+            eqtb,
+            fonts,
+            hyphen,
+            span,
+        );
+        self.flush_char_run(fonts);
+        self.box_stack.pop();
+        let items = core::mem::take(&mut self.hlist);
+        self.hlist = saved_hlist;
+        self.char_run = saved_run;
+        self.char_run_font = saved_run_font;
+        pack_hitems_natural(items, span)
+    }
+
     /// article.cls's `\@maketitle`: `\null\vskip 2em`, a `center` environment with
     /// `{\LARGE title\par}\vskip 1.5em`, the authors in `\large` tabulars (`\and` between
     /// them: `\hskip 1em plus .17fil`), `\vskip 1em{\large date}`, then `\vskip 1.5em`.
@@ -555,17 +994,23 @@ impl StomachBuilder {
         title: &str,
         author: &str,
         date: &str,
+        rich_title: &[ferritex_vm::vm::TitleInline],
+        rich_author: &ferritex_vm::vm::AuthorBlock,
+        rich_date: &[ferritex_vm::vm::TitleInline],
+        fn_hsize: Scaled,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
         hyphen: &HyphenationDict,
         span: SourceSpan,
     ) {
+        use ferritex_vm::vm::{RichStyleKind, TitleInline};
+        let _ = (title, author);
         let class_pt = eqtb.count(CountReg::CLASS_PT);
         let pt = Scaled::from_pt_f64;
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         if cls_kind == 5 {
             // amsart.cls \@maketitle (measured from pdflatex):
-            // 25pt top glue, 10pt Bold UPPERCASE centered title, 20pt glue,
+            // 25pt top glue, 10pt Bold UPPERCASE centered title (keeping math intact!), 20pt glue,
             // 8pt Roman UPPERCASE centered authors, addresses deferred to \end{document}.
             if !self.carryover.has_boxes_on_page {
                 if !self.in_spanning_header {
@@ -582,23 +1027,25 @@ impl StomachBuilder {
                 12 => (12.0, 14.0),
                 _ => (10.0, 12.0),
             };
-            if !title.trim().is_empty() {
-                self.typeset_standalone_block(
-                    &title.trim().to_uppercase(),
+            if !rich_title.is_empty() {
+                self.typeset_rich_standalone_block(
+                    rich_title,
                     FontKey::styled(FontStyle::Bold, pt(normal_pt)),
                     pt(normal_bls),
                     true,
+                    true,
+                    fn_hsize,
                     eqtb,
                     fonts,
                     hyphen,
                     span,
                 );
             }
-            let mut names: Vec<String> = Vec::new();
-            for col in author.split('\u{1F}') {
-                for row in col.split('\n') {
-                    if let Some(aff) = row.strip_prefix('\u{1E}') {
-                        let t = aff.trim();
+            let mut name_runs: Vec<Vec<TitleInline>> = Vec::new();
+            for col in &rich_author.columns {
+                for row in col {
+                    if row.is_affiliation {
+                        let t = row.plain_text.trim();
                         if !t.is_empty()
                             && !self
                                 .carryover
@@ -608,26 +1055,48 @@ impl StomachBuilder {
                         {
                             self.carryover.deferred_end_addresses.push(t.to_string());
                         }
-                    } else {
-                        let t = row.trim();
-                        if !t.is_empty() {
-                            names.push(t.to_uppercase());
-                        }
+                    } else if !row.items.is_empty() {
+                        name_runs.push(row.items.clone());
                     }
                 }
             }
-            if !names.is_empty() {
+            if !name_runs.is_empty() {
                 self.push_vertical_glue(GlueSpec::fixed(pt(20.0)), false, span);
-                let auth_line = match names.len() {
-                    1 => names[0].clone(),
-                    2 => format!("{} AND {}", names[0], names[1]),
-                    n => format!("{}, AND {}", names[..n - 1].join(", "), names[n - 1]),
-                };
-                self.typeset_standalone_block(
-                    &auth_line,
+                let mut combined_auth: Vec<TitleInline> = Vec::new();
+                let n = name_runs.len();
+                for (i, run) in name_runs.into_iter().enumerate() {
+                    if i > 0 {
+                        let sep = if n == 2 {
+                            " AND "
+                        } else if i + 1 == n {
+                            ", AND "
+                        } else {
+                            ", "
+                        };
+                        for ch in sep.chars() {
+                            if ch == ' ' {
+                                combined_auth.push(TitleInline::Space {
+                                    non_breaking: false,
+                                });
+                            } else {
+                                combined_auth.push(TitleInline::Text {
+                                    text: ch.to_string(),
+                                    style: RichStyleKind::Inherit,
+                                    scale_permille: 1000,
+                                    color_rgba: None,
+                                });
+                            }
+                        }
+                    }
+                    combined_auth.extend(run);
+                }
+                self.typeset_rich_standalone_block(
+                    &combined_auth,
                     FontKey::styled(FontStyle::Roman, pt(8.0)),
                     pt(10.0),
                     true,
+                    true,
+                    fn_hsize,
                     eqtb,
                     fonts,
                     hyphen,
@@ -654,56 +1123,77 @@ impl StomachBuilder {
                 self.carryover.prev_depth = Scaled::ZERO;
                 eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
             }
-            if !title.trim().is_empty() {
-                self.typeset_standalone_block(
-                    title.trim(),
+            if !rich_title.is_empty() {
+                self.typeset_rich_standalone_block(
+                    rich_title,
                     FontKey::styled(FontStyle::Bold, pt(14.4)),
                     pt(17.28),
                     true,
+                    false,
+                    fn_hsize,
                     eqtb,
                     fonts,
                     hyphen,
                     span,
                 );
             }
-            let mut names: Vec<String> = Vec::new();
-            let mut insts: Vec<String> = Vec::new();
-            for col in author.split('\u{1F}') {
-                for row in col.split('\n') {
-                    if let Some(aff) = row.strip_prefix('\u{1E}') {
-                        let t = aff.trim();
-                        if !t.is_empty() {
-                            insts.push(t.to_string());
-                        }
+            let mut name_runs: Vec<Vec<TitleInline>> = Vec::new();
+            let mut inst_runs: Vec<Vec<TitleInline>> = Vec::new();
+            for col in &rich_author.columns {
+                for row in col {
+                    if row.items.is_empty() {
+                        continue;
+                    }
+                    if row.is_affiliation {
+                        inst_runs.push(row.items.clone());
                     } else {
-                        let t = row.trim();
-                        if !t.is_empty() {
-                            names.push(t.to_string());
-                        }
+                        name_runs.push(row.items.clone());
                     }
                 }
             }
-            if !names.is_empty() {
+            if !name_runs.is_empty() {
                 self.push_vertical_glue(GlueSpec::fixed(pt(22.76)), false, span);
-                self.typeset_standalone_block(
-                    &names.join(" \u{00B7} "),
+                let mut combined_names: Vec<TitleInline> = Vec::new();
+                for (i, run) in name_runs.into_iter().enumerate() {
+                    if i > 0 {
+                        combined_names.push(TitleInline::Space {
+                            non_breaking: false,
+                        });
+                        combined_names.push(TitleInline::Text {
+                            text: String::from("\u{00B7}"),
+                            style: RichStyleKind::Inherit,
+                            scale_permille: 1000,
+                            color_rgba: None,
+                        });
+                        combined_names.push(TitleInline::Space {
+                            non_breaking: false,
+                        });
+                    }
+                    combined_names.extend(run);
+                }
+                self.typeset_rich_standalone_block(
+                    &combined_names,
                     FontKey::styled(FontStyle::Roman, pt(10.0)),
                     pt(12.0),
                     true,
+                    false,
+                    fn_hsize,
                     eqtb,
                     fonts,
                     hyphen,
                     span,
                 );
             }
-            if !insts.is_empty() {
+            if !inst_runs.is_empty() {
                 self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
-                for inst in &insts {
-                    self.typeset_standalone_block(
+                for inst in &inst_runs {
+                    self.typeset_rich_standalone_block(
                         inst,
                         FontKey::styled(FontStyle::Roman, pt(9.0)),
                         pt(11.0),
                         true,
+                        false,
+                        fn_hsize,
                         eqtb,
                         fonts,
                         hyphen,
@@ -754,12 +1244,14 @@ impl StomachBuilder {
         };
         self.push_vertical_glue(GlueSpec::fixed(top_title_glue), false, span);
 
-        if !title.trim().is_empty() {
-            self.typeset_standalone_block(
-                title.trim(),
+        if !rich_title.is_empty() {
+            self.typeset_rich_standalone_block(
+                rich_title,
                 FontKey::styled(FontStyle::Roman, pt(title_pt)),
                 pt(title_bls),
                 true,
+                false,
+                fn_hsize,
                 eqtb,
                 fonts,
                 hyphen,
@@ -776,22 +1268,24 @@ impl StomachBuilder {
         let strut_h = pt(large_bls * 0.7);
         let strut_d = pt(large_bls * 0.3);
         let tabcolsep = pt(6.0);
-        let color = eqtb.color_rgba();
         let mut columns: Vec<(Scaled, Vec<(LayoutBox, Scaled, Scaled)>)> = Vec::new();
-        for col in author.split('\u{1F}') {
+        for col in &rich_author.columns {
             let mut rows = Vec::new();
             let mut w = Scaled::ZERO;
-            for row in col.split('\n') {
-                let (key, text) = match row.strip_prefix('\u{1E}') {
-                    Some(aff) => (large_it, aff.trim()),
-                    None => (large_key, row.trim()),
+            for row in col {
+                let key = if row.is_affiliation {
+                    large_it
+                } else {
+                    large_key
                 };
-                let b = self.text_box(text, key, color, span, fonts);
+                let b = self.rich_inline_hbox(
+                    &row.items, key, fn_hsize, eqtb, fonts, hyphen, span,
+                );
                 w = w.max(b.width);
                 let (h, d) = (b.height.max(strut_h), b.depth.max(strut_d));
                 rows.push((b, h, d));
             }
-            if rows.iter().all(|r| r.0.width.sp() == 0) && col.trim().is_empty() {
+            if rows.is_empty() || rows.iter().all(|r| r.0.width.sp() == 0) {
                 continue;
             }
             columns.push((w + tabcolsep + tabcolsep, rows));
@@ -870,14 +1364,16 @@ impl StomachBuilder {
         // so its lines use the normal \baselineskip.
         let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        if standard || !date.trim().is_empty() {
+        if standard || !date.trim().is_empty() || !rich_date.is_empty() {
             self.push_vertical_glue(GlueSpec::fixed(em_f(1.0)), false, span);
-            if !date.trim().is_empty() {
-                self.typeset_standalone_block(
-                    date.trim(),
+            if !rich_date.is_empty() {
+                self.typeset_rich_standalone_block(
+                    rich_date,
                     large_key,
                     pt(normal_bls),
                     true,
+                    false,
+                    fn_hsize,
                     eqtb,
                     fonts,
                     hyphen,
@@ -945,5 +1441,126 @@ pub(in crate::engine) fn class_float_seps(cls_kind: i32, class_pt: i32) -> (Glue
         3 => (g(12.0, 6.0, 4.0), g(15.0, 8.0, 5.0), g(12.0, 6.0, 4.0)),
         _ if class_pt == 12 => (g(12.0, 2.0, 4.0), g(20.0, 2.0, 4.0), g(14.0, 4.0, 4.0)),
         _ => (g(12.0, 2.0, 2.0), g(20.0, 2.0, 4.0), g(12.0, 2.0, 2.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferritex_vfs::MemoryVfs;
+
+    #[test]
+    fn rich_maketitle_typesets_math_fonts_thanks_and_matches_cold_incrementally() {
+        let vfs = MemoryVfs::new();
+        vfs.insert_file(
+            "mymacros.sty",
+            &br#"\ProvidesPackage{mymacros}
+\newcommand{\myfield}{\mathbf{R}}
+\newcommand{\grantname}{ERC-2026}
+"#[..],
+        );
+
+        let make_doc = |body_word: &str| {
+            format!(
+                r#"\documentclass[10pt]{{article}}
+\usepackage{{mymacros}}
+\title{{Bounds on $\alpha^2 \in \myfield$ via \textbf{{Bold}} and \textit{{Italic}} \texttt{{Code}}}}
+\author{{Alice Smith\thanks{{Supported by \grantname.}}\\Dept.\ of $\myfield^n$ \and Bob Jones}}
+\date{{December $2^5$, 2026}}
+\begin{{document}}
+\maketitle
+\section{{Introduction}}
+First page paragraph with {body_word} text.
+\newpage
+Second page paragraph.
+\end{{document}}
+"#
+            )
+        };
+
+        let v1 = make_doc("initial");
+        let v2 = make_doc("updated");
+
+        let mut engine = IncrementalEngine::new(&vfs);
+        let cold1 = engine.compile_cold(v1.as_bytes(), &vfs);
+        let errs: Vec<_> = cold1
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ferritex_vm::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(engine.pages().len(), 2);
+
+        let p1 = &engine.pages()[0];
+        let runs: Vec<(&str, FontStyle)> = p1
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { text, font, .. } => Some((text.as_str(), font.style)),
+                _ => None,
+            })
+            .collect();
+        // Title bold, italic, typewriter, math alpha, and thanks footnote text must all appear
+        // without literal `$` signs!
+        assert!(
+            !runs.iter().any(|(t, _)| t.contains('$')),
+            "literal $ leaked into glyphs: {runs:?}"
+        );
+        assert!(runs.iter().any(|&(t, s)| t.contains("Bold") && s == FontStyle::Bold));
+        assert!(runs.iter().any(|&(t, s)| t.contains("Italic") && s == FontStyle::Italic));
+        assert!(runs.iter().any(|&(t, s)| t.contains("Code") && s == FontStyle::Typewriter));
+        assert!(runs.iter().any(|&(_, s)| s == FontStyle::MathItalic));
+        assert!(runs.iter().any(|(t, _)| t.contains("ERC-2026")));
+
+        // Incremental edit on page 1 must equal cold compile page-for-page!
+        let _inc = engine.compile_incremental(v2.as_bytes(), &vfs);
+        let mut oracle = IncrementalEngine::new(&vfs);
+        oracle.compile_cold(v2.as_bytes(), &vfs);
+        assert_eq!(engine.pages().len(), oracle.pages().len());
+        for (a, b) in engine.pages().iter().zip(oracle.pages().iter()) {
+            assert_eq!(a.content_hash, b.content_hash);
+        }
+    }
+
+    #[test]
+    fn amsart_maketitle_uppercases_text_while_keeping_math_intact() {
+        let vfs = MemoryVfs::new();
+        let src = br#"\documentclass{amsart}
+\title{Bounds on $\alpha^2$ via \textbf{Bold} Methods}
+\author{Alice $\beta$ Smith}
+\begin{document}
+\maketitle
+Body.
+\end{document}
+"#;
+        let mut engine = IncrementalEngine::new(&vfs);
+        let res = engine.compile_cold(src, &vfs);
+        let errs: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ferritex_vm::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        let p1 = &engine.pages()[0];
+        let all_text: String = p1
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(all_text.contains("BOUNDS"), "all_text={all_text}");
+        assert!(all_text.contains("METHODS"), "all_text={all_text}");
+        assert!(all_text.contains("ALICE"), "all_text={all_text}");
+        assert!(!all_text.contains('$'), "all_text={all_text}");
+        // Math italic alpha & beta remain math glyphs (not uppercased into text).
+        let math_it_count = p1
+            .elements
+            .iter()
+            .filter(|e| matches!(e, LayoutElement::GlyphRun { font, .. } if font.style == FontStyle::MathItalic))
+            .count();
+        assert!(math_it_count >= 2, "expected math italic glyphs for alpha and beta");
     }
 }

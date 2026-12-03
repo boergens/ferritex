@@ -73,12 +73,7 @@ impl<'a> TexVm<'a> {
                     self.env_stack.push(String::from("__ftx_titled_fm"));
                     let mut reopen = self.tokenize_tex_snippet("\\begin{abstract}", span);
                     self.push_tokens(reopen.drain(..).collect());
-                    return Some(StomachCommand::MakeTitle {
-                        title: self.title_text.clone(),
-                        author: self.author_text.clone(),
-                        date: self.date_text.clone(),
-                        span,
-                    });
+                    return Some(self.make_title_command(span));
                 }
                 self.open_group();
                 self.env_stack.push(env.clone());
@@ -893,12 +888,7 @@ impl<'a> TexVm<'a> {
                     if self.env_stack.iter().any(|e| e == "frontmatter") {
                         self.env_stack.push(String::from("__ftx_titled_fm"));
                     }
-                    Some(StomachCommand::MakeTitle {
-                        title: self.title_text.clone(),
-                        author: self.author_text.clone(),
-                        date: self.date_text.clone(),
-                        span,
-                    })
+                    Some(self.make_title_command(span))
                 } else {
                     None
                 }
@@ -909,12 +899,7 @@ impl<'a> TexVm<'a> {
                     self.env_stack.remove(pos);
                     None
                 } else if !self.title_text.is_empty() {
-                    Some(StomachCommand::MakeTitle {
-                        title: self.title_text.clone(),
-                        author: self.author_text.clone(),
-                        date: self.date_text.clone(),
-                        span,
-                    })
+                    Some(self.make_title_command(span))
                 } else {
                     None
                 }

@@ -423,6 +423,9 @@ impl StomachBuilder {
                 title,
                 author,
                 date,
+                rich_title,
+                rich_author,
+                rich_date,
                 span,
             } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
@@ -436,6 +439,11 @@ impl StomachBuilder {
                 } else {
                     ""
                 };
+                let eff_rich_date: &[ferritex_vm::vm::TitleInline] = if standard || explicit_date {
+                    &rich_date
+                } else {
+                    &[]
+                };
                 if !standard
                     && eqtb.count(CountReg::COLUMN_COUNT) >= 2
                     && !self.in_spanning_header
@@ -445,7 +453,19 @@ impl StomachBuilder {
                     let saved_ctx = self.save_vlist_context(full_tw);
                     eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
                     self.in_spanning_header = true;
-                    self.layout_maketitle(&title, &author, eff_date, eqtb, fonts, hyphen, span);
+                    self.layout_maketitle(
+                        &title,
+                        &author,
+                        eff_date,
+                        &rich_title,
+                        &rich_author,
+                        eff_rich_date,
+                        saved_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
                     if cls_kind == 2 && !self.deferred_abstract_vitems.is_empty() {
                         let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
                         self.carryover.pending_vitems.extend(abs_items);
@@ -468,7 +488,24 @@ impl StomachBuilder {
                     self.recompute_carryover_totals();
                     self.inject_top_floats_at_column_start(eqtb);
                 } else {
-                    self.layout_maketitle(&title, &author, eff_date, eqtb, fonts, hyphen, span);
+                    let fn_hsize = if self.in_spanning_header && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                        eqtb.dimen(DimenReg::COLUMNWIDTH).max(Scaled::from_pt_int(100))
+                    } else {
+                        eqtb.dimen(DimenReg::HSIZE)
+                    };
+                    self.layout_maketitle(
+                        &title,
+                        &author,
+                        eff_date,
+                        &rich_title,
+                        &rich_author,
+                        eff_rich_date,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
                     if !self.deferred_abstract_vitems.is_empty() {
                         let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
                         self.carryover.pending_vitems.extend(abs_items);

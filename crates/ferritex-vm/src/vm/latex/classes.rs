@@ -1650,7 +1650,10 @@ impl<'a> TexVm<'a> {
         let cls_base = cls_clean.rsplit('/').next().unwrap_or(cls_clean);
         let cls_lower = cls_base.to_ascii_lowercase();
 
-        if !is_supported_class_name(&cls_lower) {
+        let loaded_local_cls = !is_supported_class_name(&cls_lower)
+            && cls_lower != "book"
+            && self.try_load_local_class(cls_clean, span);
+        if !is_supported_class_name(&cls_lower) && !loaded_local_cls {
             self.report(
                 Severity::Warning,
                 span,

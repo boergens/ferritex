@@ -7,6 +7,7 @@ mod document;
 mod environments;
 mod floats;
 mod graphics;
+mod local_files;
 mod math_decls;
 mod programming;
 mod references;

@@ -475,6 +475,8 @@ pub enum PrimId {
     Wave4AstroClassPlotCmd,
     Wave4MiscPkgCmd,
     Wave4MiscPkgCmd2,
+    // Track C: paper-local .sty/.cls loader, option/header hooks, and rich title markers
+    LocalPkgCmd,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -2583,6 +2585,56 @@ pub(in crate::vm) static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("appendixtables", PrimId::Wave4MiscPkgCmd2),
     ("appendixfigures", PrimId::Wave4MiscPkgCmd2),
     ("noappendix", PrimId::Wave4MiscPkgCmd2),
+    ("__ferritex_end_local_file", PrimId::LocalPkgCmd),
+    ("__ferritex_restore_at", PrimId::LocalPkgCmd),
+    ("__ferritex_affil_row", PrimId::LocalPkgCmd),
+    ("__ferritex_and_col", PrimId::LocalPkgCmd),
+    ("NeedsTeXFormat", PrimId::LocalPkgCmd),
+    ("ProvidesPackage", PrimId::LocalPkgCmd),
+    ("ProvidesClass", PrimId::LocalPkgCmd),
+    ("ProvidesFile", PrimId::LocalPkgCmd),
+    ("DeclareOption", PrimId::LocalPkgCmd),
+    ("ExecuteOptions", PrimId::LocalPkgCmd),
+    ("ProcessOptions", PrimId::LocalPkgCmd),
+    ("PassOptionsToPackage", PrimId::LocalPkgCmd),
+    ("PassOptionsToClass", PrimId::LocalPkgCmd),
+    ("AtEndOfPackage", PrimId::LocalPkgCmd),
+    ("AtEndOfClass", PrimId::LocalPkgCmd),
+    ("LoadClass", PrimId::LocalPkgCmd),
+    ("LoadClassWithOptions", PrimId::LocalPkgCmd),
+    ("RequirePackageWithOptions", PrimId::LocalPkgCmd),
+    ("@options", PrimId::LocalPkgCmd),
+    ("DeclareVoidOption", PrimId::LocalPkgCmd),
+    ("DeclareBoolOption", PrimId::LocalPkgCmd),
+    ("DeclareStringOption", PrimId::LocalPkgCmd),
+    ("ProcessKeyvalOptions", PrimId::LocalPkgCmd),
+    ("SetupKeyvalOptions", PrimId::LocalPkgCmd),
+    ("DeclareOldFontCommand", PrimId::LocalPkgCmd),
+    ("DeclareFixedFont", PrimId::LocalPkgCmd),
+    ("DeclareMathSizes", PrimId::LocalPkgCmd),
+    ("@setsize", PrimId::LocalPkgCmd),
+    ("@nomath", PrimId::LocalPkgCmd),
+    ("@settopoint", PrimId::LocalPkgCmd),
+    ("@ifdefinable", PrimId::LocalPkgCmd),
+    ("@definecounter", PrimId::LocalPkgCmd),
+    ("ClassInfo", PrimId::LocalPkgCmd),
+    ("PackageInfo", PrimId::LocalPkgCmd),
+    ("ClassWarningNoLine", PrimId::LocalPkgCmd),
+    ("PackageWarningNoLine", PrimId::LocalPkgCmd),
+    ("@warning", PrimId::LocalPkgCmd),
+    ("@latex@warning@no@line", PrimId::LocalPkgCmd),
+    ("AddToShipoutPicture", PrimId::LocalPkgCmd),
+    ("AddToShipoutPictureBG", PrimId::LocalPkgCmd),
+    ("ClearShipoutPicture", PrimId::LocalPkgCmd),
+    ("protected@edef", PrimId::LocalPkgCmd),
+    ("protected@xdef", PrimId::LocalPkgCmd),
+    ("protected@write", PrimId::LocalPkgCmd),
+    ("DeclareOptionX", PrimId::LocalPkgCmd),
+    ("ExecuteOptionsX", PrimId::LocalPkgCmd),
+    ("ProcessOptionsX", PrimId::LocalPkgCmd),
+    ("contentsmargin", PrimId::LocalPkgCmd),
+    ("titlecontents", PrimId::LocalPkgCmd),
+    ("titlerule", PrimId::LocalPkgCmd),
 ];
 
 pub(in crate::vm) static COUNT_PARAMS: &[(&str, usize)] = &[
@@ -2946,7 +2998,7 @@ pub(in crate::vm) fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::Wave4MiscPkgCmd2;
+    pub const LAST: PrimId = PrimId::LocalPkgCmd;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);

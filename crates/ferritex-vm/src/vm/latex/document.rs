@@ -15,7 +15,9 @@ impl<'a> TexVm<'a> {
         }
         let opt_str = if let Some(opts) = self.try_read_bracket_tokens() {
             let expanded = self.expand_token_vec(opts);
-            self.tokens_to_serialized_tex(&expanded)
+            let s = self.tokens_to_serialized_tex(&expanded);
+            self.record_document_class_options(&s, span);
+            s
         } else {
             String::new()
         };
@@ -29,11 +31,14 @@ impl<'a> TexVm<'a> {
         let pkg = self.read_braced_or_word_text();
         let mut switched_twocol = false;
         let mut cached_expanded_opts: Option<String> = None;
+        let pkg_list: Vec<&str> = pkg
+            .split(',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
 
-        for single_pkg in pkg.split(',').map(|p| p.trim()) {
-            if single_pkg.is_empty() {
-                continue;
-            }
+        for (idx, &single_pkg) in pkg_list.iter().enumerate() {
+            self.mark_multi_author_package(single_pkg, span);
             let base_pkg = single_pkg.rsplit('/').next().unwrap_or(single_pkg);
             let pkg_lower = base_pkg.to_ascii_lowercase();
 
@@ -68,6 +73,14 @@ impl<'a> TexVm<'a> {
                 && !Self::is_emulated_package(base_pkg)
                 && !Self::is_emulated_package(&pkg_lower)
             {
+                if self.try_load_local_package(
+                    single_pkg,
+                    opts.as_deref(),
+                    &pkg_list[idx + 1..],
+                    span,
+                ) {
+                    break;
+                }
                 self.report(
                     Severity::Warning,
                     span,
@@ -205,12 +218,7 @@ impl<'a> TexVm<'a> {
             "printAffiliationsAndNotice" => {
                 let _ = self.read_macro_arg();
                 if !self.title_text.is_empty() {
-                    return Some(StomachCommand::MakeTitle {
-                        title: self.title_text.clone(),
-                        author: self.author_text.clone(),
-                        date: self.date_text.clone(),
-                        span,
-                    });
+                    return Some(self.make_title_command(span));
                 }
             }
             _ => {
@@ -269,54 +277,73 @@ impl<'a> TexVm<'a> {
             "nipsfinalcopy" | "iclrfinalcopy" | "ijcaifinalcopy" | "nocopyright"
             | "printccsdesc" | "noaffiliation" | "theendnotes" => {}
             "Author" => {
-                let a = self.read_braced_or_word_text();
+                let raw = self.read_macro_arg();
                 if self.author_text.is_empty() {
-                    self.author_text = a;
+                    self.set_or_append_author_tokens(None, raw, None, span);
                 }
             }
             "Name" | "AuthorNames" | "affiliations" | "emails" | "Address" => {
                 let _ = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
-                if self.in_document {
+                if self.in_document || self.in_hmode_hint {
                     self.push_tokens(body);
                 }
             }
             "twoauthors" => {
-                let a1 = self.read_braced_or_word_text();
-                let _aff1 = self.read_macro_arg();
-                let a2 = self.read_braced_or_word_text();
-                let _aff2 = self.read_macro_arg();
-                self.author_text = format!("{}, {}", a1.trim(), a2.trim());
+                let mut a1 = self.read_macro_arg();
+                let aff1 = self.read_macro_arg();
+                let mut a2 = self.read_macro_arg();
+                let aff2 = self.read_macro_arg();
+                let aff_cs = self.interner.intern("__ferritex_affil_row");
+                let and_cs = self.interner.intern("__ferritex_and_col");
+                a1.push(Token::new(TokenKind::ControlSeq(aff_cs), span));
+                a1.extend(aff1);
+                a1.push(Token::new(TokenKind::ControlSeq(and_cs), span));
+                a2.push(Token::new(TokenKind::ControlSeq(aff_cs), span));
+                a2.extend(aff2);
+                a1.extend(a2);
+                self.set_or_append_author_tokens(None, a1, None, span);
             }
             "threeauthors" => {
-                let a1 = self.read_braced_or_word_text();
-                let _aff1 = self.read_macro_arg();
-                let a2 = self.read_braced_or_word_text();
-                let _aff2 = self.read_macro_arg();
-                let a3 = self.read_braced_or_word_text();
-                let _aff3 = self.read_macro_arg();
-                self.author_text = format!("{}, {}, {}", a1.trim(), a2.trim(), a3.trim());
+                let aff_cs = self.interner.intern("__ferritex_affil_row");
+                let and_cs = self.interner.intern("__ferritex_and_col");
+                let mut combined = Vec::new();
+                for idx in 0..3 {
+                    if idx > 0 {
+                        combined.push(Token::new(TokenKind::ControlSeq(and_cs), span));
+                    }
+                    combined.extend(self.read_macro_arg());
+                    combined.push(Token::new(TokenKind::ControlSeq(aff_cs), span));
+                    combined.extend(self.read_macro_arg());
+                }
+                self.set_or_append_author_tokens(None, combined, None, span);
             }
             "fourauthors" => {
-                let mut names = Vec::new();
-                for _ in 0..4 {
-                    names.push(self.read_braced_or_word_text().trim().to_string());
-                    let _ = self.read_macro_arg();
+                let aff_cs = self.interner.intern("__ferritex_affil_row");
+                let and_cs = self.interner.intern("__ferritex_and_col");
+                let mut combined = Vec::new();
+                for idx in 0..4 {
+                    if idx > 0 {
+                        combined.push(Token::new(TokenKind::ControlSeq(and_cs), span));
+                    }
+                    combined.extend(self.read_macro_arg());
+                    combined.push(Token::new(TokenKind::ControlSeq(aff_cs), span));
+                    combined.extend(self.read_macro_arg());
                 }
-                self.author_text = names.join(", ");
+                self.set_or_append_author_tokens(None, combined, None, span);
             }
             "twoaffiliations" | "icmlsetsymbol" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
             }
             "authorinfo" => {
-                let aname = self.read_braced_or_word_text();
-                let _aff = self.read_macro_arg();
+                let mut aname = self.read_macro_arg();
+                let aff = self.read_macro_arg();
                 let _email = self.read_macro_arg();
-                if !self.author_text.is_empty() {
-                    self.author_text.push_str(", ");
-                }
-                self.author_text.push_str(aname.trim());
+                let aff_cs = self.interner.intern("__ferritex_affil_row");
+                aname.push(Token::new(TokenKind::ControlSeq(aff_cs), span));
+                aname.extend(aff);
+                self.set_or_append_author_tokens(None, aname, Some("\\__ferritex_and_col "), span);
             }
             "jmlrheading" => {
                 for _ in 0..6 {
@@ -335,7 +362,11 @@ impl<'a> TexVm<'a> {
             }
             "endnote" | "sthanks" | "authornote" | "titlenote" | "subtitlenote" => {
                 let _ = self.try_read_bracket_tokens();
-                let txt = self.read_braced_or_word_text();
+                let body = self.read_macro_arg();
+                if name != "endnote" && self.in_maketitle_eval() {
+                    return self.emit_thanks_in_eval(body, span);
+                }
+                let txt = self.tokens_to_plain_text(&body);
                 if self.in_document && !txt.trim().is_empty() {
                     let n = self.eqtb.count(CountReg::FOOTNOTE_NO) + 1;
                     self.eqtb.set_count(CountReg::FOOTNOTE_NO, n, true);
@@ -538,9 +569,8 @@ impl<'a> TexVm<'a> {
 
     pub(in crate::vm) fn handle_author_meta_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
-        let opt_s = self
-            .try_read_bracket_tokens()
-            .map(|t| self.tokens_to_plain_text(&t));
+        let opt_toks = self.try_read_bracket_tokens();
+        let opt_s = opt_toks.as_ref().map(|t| self.tokens_to_plain_text(t));
         match name.as_str() {
             "ead" => {
                 let email = self.read_verbatim_url_arg(false);
@@ -570,21 +600,50 @@ impl<'a> TexVm<'a> {
                 }
                 None
             }
-            "IEEEauthorblockN" | "IEEEauthorblockA" | "IEEEmembership" => {
+            "IEEEauthorblockN" => {
                 let body = self.read_macro_arg();
-                let txt = self.tokens_to_plain_text(&body);
-                let trimmed = txt.trim();
-                // Inside `\author{...}` this is expanded/serialized, or at top level add to author_text
                 if self.in_hmode_hint {
-                    self.push_tokens(body);
-                } else if !trimmed.is_empty() && !self.author_text.contains(trimmed) {
-                    if !self.author_text.is_empty() {
-                        self.author_text.push('\n');
-                    }
-                    if name != "IEEEauthorblockN" {
-                        self.author_text.push('\u{1E}');
-                    }
-                    self.author_text.push_str(trimmed);
+                    let mut seq = vec![Token::new(
+                        TokenKind::Char {
+                            ch: '\u{1D}',
+                            cat: CatCode::Other,
+                        },
+                        span,
+                    )];
+                    seq.extend(body);
+                    self.push_tokens(seq);
+                } else {
+                    self.set_or_append_author_tokens(None, body, None, span);
+                }
+                None
+            }
+            "IEEEauthorblockA" => {
+                let body = self.read_macro_arg();
+                if self.in_hmode_hint {
+                    let aff_cs = self.interner.intern("__ferritex_affil_row");
+                    let mut seq = vec![Token::new(TokenKind::ControlSeq(aff_cs), span)];
+                    seq.extend(body);
+                    self.push_tokens(seq);
+                } else {
+                    self.append_affiliation_tokens(opt_toks, body, span);
+                }
+                None
+            }
+            "IEEEmembership" => {
+                let body = self.read_macro_arg();
+                if self.in_hmode_hint {
+                    let mut seq = self.tokenize_tex_snippet("\\,\\textit{", span);
+                    seq.extend(body);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(seq);
+                } else {
+                    self.append_affiliation_tokens(opt_toks, body, span);
                 }
                 None
             }
@@ -597,22 +656,32 @@ impl<'a> TexVm<'a> {
                 None
             }
             "name" => {
-                let txt = self.read_braced_or_word_text();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    self.author_text = trimmed.to_string();
+                let raw = self.read_macro_arg();
+                if !raw.is_empty() {
+                    self.set_or_append_author_tokens(opt_toks, raw, None, span);
                 }
                 None
             }
-            "address" | "affil" | "institution" => {
-                let txt = self.read_braced_or_word_text();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() && !self.author_text.contains(trimmed) {
-                    if !self.author_text.is_empty() {
-                        self.author_text.push('\n');
-                    }
-                    self.author_text.push('\u{1E}');
-                    self.author_text.push_str(trimmed);
+            "address" | "affil" => {
+                let raw = self.read_macro_arg();
+                if self.in_hmode_hint {
+                    let mut seq = Self::str_to_other_tokens(" ", span);
+                    seq.extend(raw);
+                    self.push_tokens(seq);
+                } else {
+                    self.append_affiliation_tokens(opt_toks, raw, span);
+                }
+                None
+            }
+            "institution" | "department" | "streetaddress" | "city" | "state" | "postcode"
+            | "country" => {
+                let raw = self.read_macro_arg();
+                if self.in_hmode_hint {
+                    let mut seq = Self::str_to_other_tokens(" ", span);
+                    seq.extend(raw);
+                    self.push_tokens(seq);
+                } else if name == "institution" {
+                    self.append_affiliation_tokens(opt_toks, raw, span);
                 }
                 None
             }

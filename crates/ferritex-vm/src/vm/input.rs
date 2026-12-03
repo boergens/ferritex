@@ -396,6 +396,58 @@ impl<'a> TexVm<'a> {
         self.vfs.read_file(norm)
     }
 
+    /// Look up a file strictly in the paper's own directory (or current source file's
+    /// subdirectory, or `\begin{filecontents}` scratch files) — NEVER in system TeX Live trees.
+    pub(in crate::vm) fn lookup_local_only_bytes(&self, filename: &str) -> Option<(String, Arc<[u8]>)> {
+        let trimmed = filename.trim();
+        if trimmed.is_empty() || trimmed.starts_with("[]") || trimmed.starts_with(':') || trimmed.starts_with('/') {
+            return None;
+        }
+        let norm = Self::normalize_scratch_filename(trimmed);
+        if norm.is_empty() || norm.contains("..") {
+            return None;
+        }
+        let read_one = |cand: &str| -> Option<Arc<[u8]>> {
+            if let Some(lines) = self.scratch_files.get(cand) {
+                let mut joined = lines.join("\n");
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                return Some(Arc::from(joined.as_bytes()));
+            }
+            self.vfs.read_local_file(cand)
+        };
+        // Check current innermost open source file's directory first (if nested in a subdirectory).
+        for frame in self.input_stack.iter().rev() {
+            if let InputFrame::Source {
+                file_id,
+                snippet: false,
+                ..
+            } = frame
+            {
+                let cur_file = if *file_id == FileId::MAIN {
+                    Some(self.main_file_name.as_str())
+                } else {
+                    let idx = (file_id.0 as usize).checked_sub(1);
+                    idx.and_then(|i| self.input_files.get(i).map(String::as_str))
+                };
+                if let Some(cf) = cur_file {
+                    if let Some((dir, _)) = cf.rsplit_once('/') {
+                        let clean_dir = dir.trim_start_matches("./");
+                        if !clean_dir.is_empty() && !clean_dir.starts_with('/') && !clean_dir.contains("..") {
+                            let sub_cand = format!("{clean_dir}/{norm}");
+                            if let Some(bytes) = read_one(&sub_cand) {
+                                return Some((sub_cand, bytes));
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        read_one(norm).map(|bytes| (norm.to_string(), bytes))
+    }
+
     pub(in crate::vm) fn read_input_filename(&mut self) -> String {
         // Supports both `\input{foo}` (LaTeX) and `\input hyphen ` (Plain TeX space-delimited!)
         while let Some(tok) = self.next_expanded_token() {
