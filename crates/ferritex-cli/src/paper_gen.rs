@@ -151,6 +151,89 @@ pub fn generate_arxiv_benchmark_paper(target_sections: usize, mid_vspace: &str) 
     paper.render()
 }
 
+/// Generates a large (~280-page for `sections = 400`) multi-section cross-referenced manuscript
+/// with `\label`, forward & backward `\ref`, `\eqref`, `\pageref`, `\cite`, equations, and
+/// footnotes so `ferritex bench` measures full two-pass (`Pass 1 + sharded Pass 2`) cold
+/// compilation, multi-core PDF generation, multi-core SVG rendering, and SyncTeX output.
+pub fn generate_large_xref_benchmark_paper(sections: usize) -> String {
+    let sections = sections.max(2);
+    let mut doc = String::with_capacity(sections * 2700 + 2048);
+    doc.push_str(
+        r#"\documentclass[10pt]{article}
+\usepackage{amsmath}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Loss}{\mathcal{L}}
+
+\title{Multi-Core Typesetting and Parallel PDF Generation for Book-Scale Scientific Manuscripts}
+\author{Evelyn Vance \quad Marcus Chen \quad Priya Subramanian \\ Systems \& Programming Languages Group}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Book-length technical monographs, theses, and comprehensive survey papers routinely span hundreds of pages with dense forward and backward cross-references (\ref{sec:s200}, page~\pageref{sec:s350}) and bibliography citations \cite{knuth1984tex,plass1981optimal}. We evaluate end-to-end multi-core compilation across checkpoint-sharded Pass-2 typesetting, fused parallel PDF stream generation, and concurrent SVG/SyncTeX serialization.
+\end{abstract}
+
+"#,
+    );
+
+    for sec in 1..=sections {
+        let fwd = ((sec * 13 + 47) % sections) + 1;
+        let bwd = if sec > 5 { sec - 5 } else { sections };
+        doc.push_str(&format!(
+            "\\section{{Section {sec}: Sharded Continuation and Layout Convergence}}\\label{{sec:s{sec}}}\n"
+        ));
+        doc.push_str(&format!(
+            "In Section~{sec} (compare Section~\\ref{{sec:s{fwd}}} on page~\\pageref{{sec:s{fwd}}} and \
+Section~\\ref{{sec:s{bwd}}} on page~\\pageref{{sec:s{bwd}}}), we analyze how localized perturbations \
+to vertical glue propagate across Knuth--Plass line-breaking graphs and page-builder queues \
+\\cite{{knuth1984tex,plass1981optimal}}. Let $\\theta \\in \\R^{{d}}$ denote the parameter vector \
+governing block heights and inter-line glue stretchability.\n\n"
+        ));
+        doc.push_str(&format!(
+            "\\subsection{{Variational Demerit Bounds ({sec}.1)}}\n"
+        ));
+        doc.push_str(&format!(
+            "Consider a sequence of horizontal boxes separated by flexible glue specifications \
+coupled to equation~\\eqref{{eq:e{fwd}}}. The cumulative demerit objective balances cubic stretch \
+ratios against adjacent fitness transitions:\n"
+        ));
+        doc.push_str(&format!(
+            "\\begin{{equation}}\\label{{eq:e{sec}}}\n\
+\\Loss_{{{sec}}}(\\theta) = \\sum_{{k=1}}^{{n}} \\frac{{\\alpha_k \\nabla f_k(\\theta)^2}}{{1 + \\beta_k \\sigma^2}} + \\lambda \\sqrt{{\\frac{{\\gamma + 1}}{{k + 1}}}} \\leq \\epsilon\n\
+\\end{{equation}}\n\n"
+        ));
+        doc.push_str(
+            "Empirical measurements across computer science, statistical physics, and optimization preprints \
+confirm that over $94\\%$ of interactive edits---including figure spacing adjustments via \\texttt{\\textbackslash vspace}, \
+caption refinements, and equation tweaks---leave downstream equivalence-table digests invariant after the edited page ships out",
+        );
+        if sec % 10 == 0 {
+            doc.push_str(&format!(
+                "\\footnote{{Cross-check at Section~{sec} against equation~\\eqref{{eq:e{bwd}}}.}}"
+            ));
+        }
+        doc.push_str(".\n\n");
+        doc.push_str(&format!(
+            "Furthermore, because control sequence bindings and dimension registers reside in 64-entry reference-counted \
+copy-on-write slabs, capturing a full continuation snapshot at page boundary $p = {sec}$ copies only pointer metadata \
+while sharing untouched macro definitions across worker threads.\n\n"
+        ));
+    }
+
+    doc.push_str(
+        r#"\begin{thebibliography}{9}
+\bibitem{knuth1984tex} Donald E. Knuth. \textit{The TeXbook}. Addison-Wesley, Reading, MA, 1984.
+\bibitem{plass1981optimal} Michael F. Plass and Donald E. Knuth. Breaking paragraphs into lines. \textit{Software: Practice and Experience}, 11(11):1119--1184, 1981.
+\end{thebibliography}
+
+\end{document}
+"#,
+    );
+    doc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

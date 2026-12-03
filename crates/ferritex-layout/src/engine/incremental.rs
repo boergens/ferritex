@@ -164,11 +164,33 @@ impl IncrementalEngine {
         source: &[u8],
         vfs: &dyn VirtualFileSystem,
     ) -> IncrementalUpdate {
+        self.compile_cold_with_parallel(source, vfs, parallel::parallel_pass2_enabled())
+    }
+
+    /// Cold compile with Pass 2 forced onto the single-threaded serial path (reference oracle).
+    pub fn compile_cold_serial(
+        &mut self,
+        source: &[u8],
+        vfs: &dyn VirtualFileSystem,
+    ) -> IncrementalUpdate {
+        self.compile_cold_with_parallel(source, vfs, false)
+    }
+
+    /// Cold compile allowing explicit control over multi-core checkpoint-sharded Pass 2.
+    pub fn compile_cold_with_parallel(
+        &mut self,
+        source: &[u8],
+        vfs: &dyn VirtualFileSystem,
+        allow_parallel_pass2: bool,
+    ) -> IncrementalUpdate {
         let total_clock = PerfClock::start();
         let src_arc: Arc<[u8]> = Arc::from(source);
         self.current_source = Arc::clone(&src_arc);
         self.timeline.clear();
         self.pages.clear();
+
+        let base_macros = self.macros.clone();
+        let base_fonts = self.fonts.clone();
 
         let eqtb = self
             .base_eqtb
@@ -202,10 +224,17 @@ impl IncrementalEngine {
 
         let mut stomach = StomachBuilder::new(0);
         let mut new_checkpoints: Vec<Checkpoint<EngineCarryover>> = Vec::new();
+        let mut pass1_meta: Vec<parallel::Pass1CpMeta> = Vec::new();
+        let mut meta_tracker = parallel::Pass1MetaTracker::new(&base_fonts);
+        let mut in_document_seen = false;
+        let mut post_begin_doc_slots_len = base_fonts.slots().len();
         if has_preloaded_format {
             // Plain TeX starts typesetting immediately at byte 0 without `\begin{document}`
             let co = snapshot_carryover(&stomach, &vm, ScannerState::NewLine);
             new_checkpoints.push(Checkpoint::capture(0, 0, 1, &vm.eqtb, co));
+            if allow_parallel_pass2 {
+                pass1_meta.push(meta_tracker.capture(&vm, in_document_seen));
+            }
         }
 
         let mut first_page_us = 0u64;
@@ -214,8 +243,10 @@ impl IncrementalEngine {
             let is_end = matches!(cmd, StomachCommand::EndDocument);
             let is_begin_doc = matches!(cmd, StomachCommand::BeginDocument { .. });
             if is_begin_doc {
+                in_document_seen = true;
                 configure_preamble_layout(source, &mut vm.eqtb);
                 activate_class_fonts(&mut vm.eqtb, vm.fonts, vfs);
+                post_begin_doc_slots_len = vm.fonts.slots().len();
             }
             stomach.process_command(
                 cmd,
@@ -236,9 +267,15 @@ impl IncrementalEngine {
                 if let Some((off, line, sc_state)) = top_level_cursor(&vm) {
                     if new_checkpoints.last().map_or(false, |c| c.after_page == 0) {
                         new_checkpoints.pop();
+                        if allow_parallel_pass2 {
+                            pass1_meta.pop();
+                        }
                     }
                     let co = snapshot_carryover(&stomach, &vm, sc_state);
                     new_checkpoints.push(Checkpoint::capture(0, off, line, &vm.eqtb, co));
+                    if allow_parallel_pass2 {
+                        pass1_meta.push(meta_tracker.capture(&vm, in_document_seen));
+                    }
                 }
             } else if stomach.shipped_since_last_check > 0
                 && stomach.at_safe_point()
@@ -247,7 +284,19 @@ impl IncrementalEngine {
                     stomach.shipped_since_last_check = 0;
                     let after_page = stomach.total_shipped_count();
                     let co = snapshot_carryover(&stomach, &vm, sc_state);
-                    new_checkpoints.push(Checkpoint::capture(after_page, off, line, &vm.eqtb, co));
+                    let cp = Checkpoint::capture(after_page, off, line, &vm.eqtb, co);
+                    if new_checkpoints.last().is_some_and(|c| c.after_page == after_page) {
+                        *new_checkpoints.last_mut().unwrap() = cp;
+                        if allow_parallel_pass2 {
+                            *pass1_meta.last_mut().unwrap() =
+                                meta_tracker.capture(&vm, in_document_seen);
+                        }
+                    } else {
+                        new_checkpoints.push(cp);
+                        if allow_parallel_pass2 {
+                            pass1_meta.push(meta_tracker.capture(&vm, in_document_seen));
+                        }
+                    }
                 }
             }
 
@@ -287,14 +336,44 @@ impl IncrementalEngine {
         self.record_input_deps(&inputs, vfs);
         self.file_table = inputs;
 
+        let pass1_page_count = stomach.shipped_pages.len();
+        if !limit_hit && refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if allow_parallel_pass2 && pass1_page_count >= parallel::MIN_PARALLEL_PASS2_PAGES {
+                if let Some(upd) = self.try_compile_cold_second_pass_parallel(
+                    source,
+                    vfs,
+                    &total_clock,
+                    &base_macros,
+                    &base_fonts,
+                    pass1_page_count,
+                    &new_checkpoints,
+                    &pass1_meta,
+                    &meta_tracker.label_history,
+                    &meta_tracker.kind_history,
+                    in_document_seen,
+                ) {
+                    return upd;
+                }
+            }
+            let _ = (
+                &allow_parallel_pass2,
+                &pass1_meta,
+                &meta_tracker,
+                &in_document_seen,
+                pass1_page_count,
+            );
+            self.macros = base_macros;
+            if self.fonts.slots().len() != post_begin_doc_slots_len {
+                self.fonts = base_fonts;
+            }
+            return self.compile_cold_second_pass(source, vfs, total_clock);
+        }
+
         for cp in new_checkpoints {
             self.timeline.push(cp);
         }
         self.pages = stomach.shipped_pages;
-
-        if !limit_hit && refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()) {
-            return self.compile_cold_second_pass(source, vfs, total_clock);
-        }
 
         let total_us = total_clock.elapsed_us();
         let total_pages = self.pages.len();

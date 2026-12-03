@@ -66,7 +66,7 @@ type LoadedFontResult = Option<(String, Arc<ParsedPfb>, Arc<Type1Program>)>;
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<LoadedFontResult> {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = files.len().div_ceil(3).min(avail).min(8);
+    let workers = files.len().div_ceil(2).min(avail).min(16);
     if workers <= 1 || files.len() < 3 {
         return files
             .into_iter()
@@ -100,9 +100,12 @@ fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<LoadedFontResult> {
         .collect()
 }
 
+type PackedFontAndCmap = (Vec<u8>, usize, usize, usize, Vec<u8>);
+
 /// The subsetted font program of `f`, packed for `/FontFile` (zlib, with the incompressible
-/// eexec part stored), and its Length1/2/3 (the decoded segment sizes, PDF 1.7 §9.9).
-fn packed_font_program(f: &EmbeddedFont) -> (Vec<u8>, usize, usize, usize) {
+/// eexec part stored), its Length1/2/3 (the decoded segment sizes, PDF 1.7 §9.9), and its
+/// Flate-compressed `/ToUnicode` CMap stream.
+fn packed_font_program(f: &EmbeddedFont) -> PackedFontAndCmap {
     let keep: BTreeSet<String> = f.codes.iter().flatten().cloned().collect();
     let (data, l1, l2, l3) = crate::type1::subset_program(&f.pfb, &f.program, &keep)
         .unwrap_or_else(|| {
@@ -116,13 +119,14 @@ fn packed_font_program(f: &EmbeddedFont) -> (Vec<u8>, usize, usize, usize) {
     let (p1, rest) = data.split_at(l1.min(data.len()));
     let (p2, p3) = rest.split_at(l2.min(rest.len()));
     let packed = ferritex_core::zlib_compress_parts(&[(p1, true), (p2, false), (p3, true)]);
-    (packed, l1, l2, l3)
+    let cmap = ferritex_core::zlib_compress(to_unicode_cmap(&f.unicode).as_bytes());
+    (packed, l1, l2, l3, cmap)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, usize)> {
+fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<PackedFontAndCmap> {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = fonts.len().div_ceil(3).min(avail).min(8);
+    let workers = fonts.len().div_ceil(2).min(avail).min(16);
     if workers <= 1 || fonts.len() < 3 {
         return fonts.iter().map(packed_font_program).collect();
     }
@@ -140,7 +144,7 @@ fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, u
 }
 
 #[cfg(target_arch = "wasm32")]
-fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, usize)> {
+fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<PackedFontAndCmap> {
     fonts.iter().map(packed_font_program).collect()
 }
 
@@ -735,6 +739,34 @@ impl<'a> PdfFonts<'a> {
         (gm.height.to_pt_f64(), if xh > 0.0 { xh } else { 431.0 }, slant)
     }
 
+    /// Pre-resolve a `FontKey`'s TFM mapping and embedded font slot in deterministic page order
+    /// so Phase-2 workers can borrow `PdfFonts` immutably.
+    pub(crate) fn ensure_key_loaded(&mut self, key: FontKey) {
+        if key.size_sp.to_bp_f64() <= 0.0 {
+            return;
+        }
+        let (tfm, _, _) = self.resolve_key_tfm(key);
+        if self.load(&tfm).is_none() && self.embedded.is_empty() {
+            self.fallback_base14 = true;
+        }
+    }
+
+    /// Pre-resolve `(key, ch)` in deterministic page `0..N` first-occurrence order so glyph codes
+    /// (`/Differences`), fallback TFMs, and `ToUnicode` mappings match single-threaded emission
+    /// bit-for-bit.
+    pub(crate) fn ensure_glyph_resolved(&mut self, key: FontKey, ch: char) {
+        let size = key.size_sp.to_bp_f64();
+        if size <= 0.0 || ch == ' ' {
+            return;
+        }
+        let (tfm, tfm_id, vf_slot) = self.resolve_key_tfm(key);
+        if self.load(&tfm).is_none() && self.embedded.is_empty() {
+            self.fallback_base14 = true;
+            return;
+        }
+        let _ = self.resolve(tfm_id, vf_slot, &tfm, size, ch);
+    }
+
     /// Emit a glyph run: one text object, glyphs grouped into strings per font, every group
     /// placed absolutely; spaces become positioning gaps of the TFM's interword space.
     pub fn emit_run(
@@ -750,11 +782,41 @@ impl<'a> PdfFonts<'a> {
         if size <= 0.0 || text.is_empty() {
             return;
         }
-        let hz = 1.0 + (key.expand_permille as f64) / 1000.0;
         let (tfm, tfm_id, vf_slot) = self.resolve_key_tfm(key);
         if self.load(&tfm).is_none() && self.embedded.is_empty() {
-            // No Type 1 fonts available at all (no TeX Live): fall back to base-14 Times.
             self.fallback_base14 = true;
+        } else {
+            for ch in text.chars() {
+                if ch != ' ' {
+                    let _ = self.resolve(tfm_id, vf_slot, &tfm, size, ch);
+                }
+            }
+        }
+        self.emit_run_readonly(s, used, key, text, x_bp, y_bp);
+    }
+
+    /// Lock-free read-only glyph-run emission used by Phase-2 parallel page content-stream workers
+    /// after Phase 1 has deterministically populated `key_tfm_cache` and `memo`.
+    pub fn emit_run_readonly(
+        &self,
+        s: &mut String,
+        used: &mut BTreeSet<usize>,
+        key: FontKey,
+        text: &str,
+        x_bp: f64,
+        y_bp: f64,
+    ) {
+        let size = key.size_sp.to_bp_f64();
+        if size <= 0.0 || text.is_empty() {
+            return;
+        }
+        let hz = 1.0 + (key.expand_permille as f64) / 1000.0;
+        let k = (key.style as u8, key.tfm_id, key.size_sp.sp());
+        let Some((tfm, tfm_id, vf_slot)) = self.key_tfm_cache.get(&k) else {
+            return;
+        };
+        if self.by_tfm.get(tfm.as_ref()) == Some(&None) && self.embedded.is_empty() {
+            // No Type 1 fonts available at all (no TeX Live): fall back to base-14 Times.
             let mut lit = Vec::with_capacity(text.len());
             for ch in text.chars() {
                 lit.push(crate::win_ansi_byte(ch).unwrap_or(b'?'));
@@ -773,6 +835,8 @@ impl<'a> PdfFonts<'a> {
             s.push_str(" Tj ET\n");
             return;
         }
+        let tfm_id = *tfm_id;
+        let vf_slot_key = vf_slot.unwrap_or(u16::MAX);
         let space_w = self
             .fonts
             .map(|fs| fs.space_glue(key).width.to_bp_f64())
@@ -802,7 +866,7 @@ impl<'a> PdfFonts<'a> {
                 cur_x += space_w * hz;
                 continue;
             }
-            let Some(ri) = self.resolve(tfm_id, vf_slot, &tfm, size, ch) else {
+            let Some(ri) = self.memo.get(&(tfm_id, vf_slot_key, ch)).copied().flatten() else {
                 flush(s, &mut open);
                 cur_x += size * 0.5 * hz;
                 continue;
@@ -960,7 +1024,7 @@ impl<'a> PdfFonts<'a> {
             pdf.extend_from_slice(desc.as_bytes());
 
             offsets[file_id] = pdf.len();
-            let (packed, l1, l2, l3) = programs.next().expect("one program per font");
+            let (packed, l1, l2, l3, cmap) = programs.next().expect("one program per font");
             let hdr = format!(
                 "{file_id} 0 obj\n<< /Length {} /Length1 {l1} /Length2 {l2} /Length3 {l3} /Filter /FlateDecode >>\nstream\n",
                 packed.len()
@@ -969,7 +1033,6 @@ impl<'a> PdfFonts<'a> {
             pdf.extend_from_slice(&packed);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
-            let cmap = ferritex_core::zlib_compress(to_unicode_cmap(&f.unicode).as_bytes());
             offsets[tou_id] = pdf.len();
             let hdr = format!(
                 "{tou_id} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",

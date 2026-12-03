@@ -32,6 +32,7 @@ mod incremental;
 mod latex_blocks;
 mod pack;
 mod pages;
+mod parallel;
 mod paragraphs;
 mod tables;
 use geometry::*;

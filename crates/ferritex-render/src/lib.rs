@@ -223,6 +223,63 @@ pub fn render_page_svg_with_vfs(
     svg
 }
 
+/// Render a slice of `ShippedPage`s to SVG strings, using multi-core `std::thread::scope`
+/// workers when `pages.len() >= 8` on native targets (output is byte-for-byte identical to
+/// calling `render_page_svg` in `0..N` order).
+pub fn render_pages_svg(pages: &[ShippedPage]) -> Vec<String> {
+    render_pages_svg_with_vfs(pages, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_pages_svg_with_vfs(
+    pages: &[ShippedPage],
+    vfs: Option<&dyn VirtualFileSystem>,
+) -> Vec<String> {
+    if pages.len() < 8 {
+        return pages
+            .iter()
+            .map(|p| render_page_svg_with_vfs(p, vfs))
+            .collect();
+    }
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = pages.len().div_ceil(4).min(avail).min(16);
+    if workers <= 1 {
+        return pages
+            .iter()
+            .map(|p| render_page_svg_with_vfs(p, vfs))
+            .collect();
+    }
+    let chunk_size = pages.len().div_ceil(workers);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = pages
+            .chunks(chunk_size)
+            .map(|chunk| {
+                sc.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| render_page_svg_with_vfs(p, vfs))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("svg page render thread"))
+            .collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn render_pages_svg_with_vfs(
+    pages: &[ShippedPage],
+    vfs: Option<&dyn VirtualFileSystem>,
+) -> Vec<String> {
+    pages
+        .iter()
+        .map(|p| render_page_svg_with_vfs(p, vfs))
+        .collect()
+}
+
 fn render_page_svg_into(
     svg: &mut String,
     page: &ShippedPage,
@@ -831,29 +888,8 @@ pub fn serialize_live_delta_json_with_vfs(
     push_u64(&mut out, st.timings.total_compile_us);
     out.push_str(r#"},"dirty_pages":["#);
 
-    let mut svg_buf = String::new();
-    let mut first = true;
-    for &idx in &update.dirty_page_indices {
-        if let Some(page) = all_pages.get(idx) {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            svg_buf.clear();
-            let est = page.elements.len() * 120 + 384;
-            if svg_buf.capacity() < est {
-                svg_buf.reserve(est - svg_buf.capacity());
-            }
-            render_page_svg_into(&mut svg_buf, page, vfs);
-            out.push_str(r#"{"index":"#);
-            push_usize(&mut out, idx);
-            out.push_str(r#","page_number":"#);
-            push_usize(&mut out, page.page_number);
-            out.push_str(r#","svg":""#);
-            push_json_escaped(&mut out, &svg_buf);
-            out.push_str(r#""}"#);
-        }
-    }
+    append_dirty_pages_json(&mut out, &update.dirty_page_indices, all_pages, vfs);
+
     out.push_str(r#"],"diagnostics":["#);
     for (i, d) in update.diagnostics.iter().take(10).enumerate() {
         if i > 0 {
@@ -951,5 +987,154 @@ pub fn push_json_escaped(out: &mut String, s: &str) {
         out.push_str(s);
     } else if last < bytes.len() {
         out.push_str(&s[last..]);
+    }
+}
+
+fn append_dirty_pages_json_serial(
+    out: &mut String,
+    dirty_indices: &[usize],
+    all_pages: &[ShippedPage],
+    vfs: Option<&dyn VirtualFileSystem>,
+) {
+    let mut svg_buf = String::new();
+    let mut first = true;
+    for &idx in dirty_indices {
+        if let Some(page) = all_pages.get(idx) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            svg_buf.clear();
+            let est = page.elements.len() * 120 + 384;
+            if svg_buf.capacity() < est {
+                svg_buf.reserve(est - svg_buf.capacity());
+            }
+            render_page_svg_into(&mut svg_buf, page, vfs);
+            out.push_str(r#"{"index":"#);
+            push_usize(out, idx);
+            out.push_str(r#","page_number":"#);
+            push_usize(out, page.page_number);
+            out.push_str(r#","svg":""#);
+            push_json_escaped(out, &svg_buf);
+            out.push_str(r#""}"#);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_dirty_pages_json(
+    out: &mut String,
+    dirty_indices: &[usize],
+    all_pages: &[ShippedPage],
+    vfs: Option<&dyn VirtualFileSystem>,
+) {
+    if dirty_indices.len() < 8 {
+        append_dirty_pages_json_serial(out, dirty_indices, all_pages, vfs);
+        return;
+    }
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = dirty_indices.len().div_ceil(4).min(avail).min(16);
+    if workers <= 1 {
+        append_dirty_pages_json_serial(out, dirty_indices, all_pages, vfs);
+        return;
+    }
+    let chunk_size = dirty_indices.len().div_ceil(workers);
+    let fragments: Vec<String> = std::thread::scope(|sc| {
+        let handles: Vec<_> = dirty_indices
+            .chunks(chunk_size)
+            .map(|chunk| {
+                sc.spawn(move || {
+                    let mut frag = String::with_capacity(chunk.len() * 16_384);
+                    append_dirty_pages_json_serial(&mut frag, chunk, all_pages, vfs);
+                    frag
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("svg delta json thread"))
+            .filter(|f| !f.is_empty())
+            .collect()
+    });
+    for (i, frag) in fragments.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(frag);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn append_dirty_pages_json(
+    out: &mut String,
+    dirty_indices: &[usize],
+    all_pages: &[ShippedPage],
+    vfs: Option<&dyn VirtualFileSystem>,
+) {
+    append_dirty_pages_json_serial(out, dirty_indices, all_pages, vfs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferritex_core::{FileId, FontKey, Scaled, SourceSpan};
+    use ferritex_layout::{CompileStats, IncrementalUpdate};
+    use ferritex_vm::Transcript;
+
+    #[test]
+    fn parallel_svg_pages_and_delta_json_match_serial_byte_for_byte() {
+        let font = FontKey {
+            style: FontStyle::Roman,
+            size_sp: Scaled::from_pt_f64(10.0),
+            tfm_id: 0,
+            expand_permille: 0,
+        };
+        let pages: Vec<ShippedPage> = (1..=20)
+            .map(|p| ShippedPage {
+                page_number: p,
+                display_number: p as i32,
+                page_width: Scaled::from_pt_f64(612.0),
+                page_height: Scaled::from_pt_f64(792.0),
+                page_bg_rgba: None,
+                elements: vec![
+                    LayoutElement::GlyphRun {
+                        x: Scaled::from_pt_f64(72.0),
+                        baseline_y: Scaled::from_pt_f64(120.0),
+                        text: format!("Page {p} — \u{FB01}rst & <escaped> \"quote\""),
+                        font,
+                        width: Scaled::from_pt_f64(180.0),
+                        color_rgba: 0x0000_00ff,
+                        span: SourceSpan::new(FileId::MAIN, (p * 10) as u32, (p * 10 + 8) as u32, p as u32),
+                    },
+                    LayoutElement::Rule {
+                        x: Scaled::from_pt_f64(72.0),
+                        top_y: Scaled::from_pt_f64(140.0),
+                        width: Scaled::from_pt_f64(200.0),
+                        height: Scaled::from_pt_f64(0.8),
+                        color_rgba: 0x1d4e_d8ff,
+                        span: SourceSpan::new(FileId::MAIN, (p * 10 + 9) as u32, (p * 10 + 10) as u32, p as u32),
+                    },
+                ],
+                outlines: Vec::new(),
+                content_hash: p as u128,
+            })
+            .collect();
+
+        let par_svgs = render_pages_svg(&pages);
+        let ser_svgs: Vec<String> = pages.iter().map(render_page_svg).collect();
+        assert_eq!(par_svgs, ser_svgs);
+
+        let upd = IncrementalUpdate {
+            dirty_page_indices: (0..pages.len()).collect(),
+            stats: CompileStats::default(),
+            diagnostics: Vec::new(),
+            approximation_count: 0,
+            transcript: Transcript::new(),
+        };
+        let mut us = 0;
+        let par_json = serialize_live_delta_json(&upd, &pages, &mut us);
+        let mut expected_dirty = String::new();
+        append_dirty_pages_json_serial(&mut expected_dirty, &upd.dirty_page_indices, &pages, None);
+        assert!(par_json.contains(&expected_dirty));
     }
 }

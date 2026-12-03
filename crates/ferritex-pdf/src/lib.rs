@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use ferritex_core::{
     decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes, ArrowKind, DashStyle,
-    DecodedPngData, ExtractedPdfForm, GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry,
-    Scaled, VectorOp,
+    DecodedPngData, FontKey, GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, Scaled,
+    VectorOp,
 };
 use ferritex_fonts::FontSystem;
 use ferritex_layout::{LayoutElement, ShippedPage};
@@ -53,6 +53,19 @@ fn write_pdf_inner(
     pages: &[ShippedPage],
     pf: &mut pdffonts::PdfFonts,
     vfs: Option<&dyn VirtualFileSystem>,
+) -> Vec<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel_pages = pages.len() >= 12;
+    #[cfg(target_arch = "wasm32")]
+    let parallel_pages = false;
+    write_pdf_inner_mode(pages, pf, vfs, parallel_pages)
+}
+
+fn write_pdf_inner_mode(
+    pages: &[ShippedPage],
+    pf: &mut pdffonts::PdfFonts,
+    vfs: Option<&dyn VirtualFileSystem>,
+    parallel_pages: bool,
 ) -> Vec<u8> {
     let mut pdf: Vec<u8> = Vec::with_capacity(pages.len() * 4096 + 65_536);
     pdf.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
@@ -131,30 +144,12 @@ fn write_pdf_inner(
     }
 
     // Content streams first (they decide which glyphs each font needs), then the fonts.
-    // Parse every font program the pages use up front, in parallel, in order of first use.
-    {
-        let mut tfms: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<ferritex_core::FontKey> = std::collections::HashSet::new();
-        for page in pages {
-            for el in &page.elements {
-                if let LayoutElement::GlyphRun { font, .. } = el {
-                    if seen.insert(*font) {
-                        pf.collect_preload_tfms(*font, &mut tfms);
-                    }
-                }
-            }
-        }
-        pf.preload(&tfms);
-    }
-    let mut streams: Vec<(Vec<u8>, BTreeSet<usize>)> = Vec::with_capacity(pages.len());
-    for page in pages {
-        let mut used = BTreeSet::new();
-        let w_bp = page.page_width.to_bp_f64();
-        let h_bp = page.page_height.to_bp_f64();
-        let bytes = build_page_content_stream(page, w_bp, h_bp, pf, &mut used, &xobj_map);
-        streams.push((bytes, used));
-    }
-    let packed_streams = compress_page_streams(&streams);
+    // For `< 12` pages, run zero-overhead single-threaded resolution + stream building;
+    // for `>= 12` pages on native targets, Phase 1 scans chunks in parallel to pre-resolve
+    // every unique `(FontKey, char)` in deterministic page `0..N` order, and Phase 2 fuses
+    // read-only stream building + `zlib_compress` in parallel across up to 16 threads!
+    let packed_and_used: Vec<(Vec<u8>, BTreeSet<usize>)> =
+        build_and_compress_all_pages(pages, pf, &xobj_map, parallel_pages);
     let (font_ids, base14_id) = pf.write_fonts(&mut pdf, &mut offsets);
 
     // Emit Page + Content Stream + `/Annots` Link objects
@@ -164,8 +159,7 @@ fn write_pdf_inner(
 
         let w_bp = page.page_width.to_bp_f64();
         let h_bp = page.page_height.to_bp_f64();
-        let (_, used_fonts) = &streams[p_idx];
-        let packed = &packed_streams[p_idx];
+        let (packed, used_fonts) = &packed_and_used[p_idx];
         let mut font_res_entries = String::new();
         for &fi in used_fonts {
             let _ = write!(font_res_entries, "/{} {} 0 R ", pf.alias(fi), font_ids[fi]);
@@ -353,10 +347,166 @@ fn write_pdf_inner(
     pdf
 }
 
+fn build_and_compress_pages_serial(
+    pages: &[ShippedPage],
+    pf: &mut pdffonts::PdfFonts,
+    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
+    let mut tfms: Vec<String> = Vec::new();
+    let mut seen: HashSet<FontKey> = HashSet::new();
+    for page in pages {
+        for el in &page.elements {
+            if let LayoutElement::GlyphRun { font, .. } = el {
+                if seen.insert(*font) {
+                    pf.collect_preload_tfms(*font, &mut tfms);
+                }
+            }
+        }
+    }
+    pf.preload(&tfms);
+
+    let mut raw_streams: Vec<(Vec<u8>, BTreeSet<usize>)> = Vec::with_capacity(pages.len());
+    for page in pages {
+        let mut used = BTreeSet::new();
+        let w_bp = page.page_width.to_bp_f64();
+        let h_bp = page.page_height.to_bp_f64();
+        let bytes = build_page_content_stream(page, w_bp, h_bp, pf, &mut used, xobj_map);
+        raw_streams.push((bytes, used));
+    }
+    let compressed = compress_page_streams(&raw_streams);
+    compressed
+        .into_iter()
+        .zip(raw_streams)
+        .map(|(packed, (_, used))| (packed, used))
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_and_compress_all_pages(
+    pages: &[ShippedPage],
+    pf: &mut pdffonts::PdfFonts,
+    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    parallel_pages: bool,
+) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
+    if !parallel_pages || pages.len() < 12 {
+        return build_and_compress_pages_serial(pages, pf, xobj_map);
+    }
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = pages.len().div_ceil(8).min(avail).min(16);
+    if workers <= 1 {
+        return build_and_compress_pages_serial(pages, pf, xobj_map);
+    }
+
+    let chunk_size = pages.len().div_ceil(workers);
+
+    // Phase 1: Scan page chunks in parallel to collect first-occurrence `FontKey`s and
+    // `(FontKey, char)` requests per chunk.
+    let chunk_scans: Vec<(Vec<FontKey>, Vec<(FontKey, char)>)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = pages
+            .chunks(chunk_size)
+            .map(|chunk| {
+                sc.spawn(move || {
+                    let mut seen_keys: HashSet<FontKey> = HashSet::with_capacity(32);
+                    let mut ordered_keys: Vec<FontKey> = Vec::with_capacity(32);
+                    let mut seen_glyphs: HashSet<(FontKey, char)> = HashSet::with_capacity(512);
+                    let mut ordered_glyphs: Vec<(FontKey, char)> = Vec::with_capacity(512);
+                    for page in chunk {
+                        for el in &page.elements {
+                            if let LayoutElement::GlyphRun { font, text, .. } = el {
+                                if seen_keys.insert(*font) {
+                                    ordered_keys.push(*font);
+                                }
+                                if font.size_sp.to_bp_f64() > 0.0 && !text.is_empty() {
+                                    for ch in text.chars() {
+                                        if ch != ' ' && seen_glyphs.insert((*font, ch)) {
+                                            ordered_glyphs.push((*font, ch));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (ordered_keys, ordered_glyphs)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("pdf glyph scan thread"))
+            .collect()
+    });
+
+    // Deterministically preload TFMs/PFBs and assign glyph codes in exact page `0..N` order!
+    let mut tfms: Vec<String> = Vec::new();
+    let mut global_preload_keys: HashSet<FontKey> = HashSet::with_capacity(64);
+    for (keys, _) in &chunk_scans {
+        for &k in keys {
+            if global_preload_keys.insert(k) {
+                pf.collect_preload_tfms(k, &mut tfms);
+            }
+        }
+    }
+    pf.preload(&tfms);
+
+    let mut global_loaded_keys: HashSet<FontKey> = HashSet::with_capacity(64);
+    let mut global_seen_glyphs: HashSet<(FontKey, char)> = HashSet::with_capacity(1024);
+    for (keys, glyphs) in &chunk_scans {
+        for &k in keys {
+            if global_loaded_keys.insert(k) {
+                pf.ensure_key_loaded(k);
+            }
+        }
+        for &(k, ch) in glyphs {
+            if global_seen_glyphs.insert((k, ch)) {
+                pf.ensure_glyph_resolved(k, ch);
+            }
+        }
+    }
+
+    // Phase 2: Borrow `pf: &PdfFonts` immutably and fuse `build_page_content_stream_readonly`
+    // + `zlib_compress` across up to 16 worker threads!
+    let pf_ref: &pdffonts::PdfFonts = &*pf;
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = pages
+            .chunks(chunk_size)
+            .map(|chunk| {
+                sc.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for page in chunk {
+                        let mut used = BTreeSet::new();
+                        let w_bp = page.page_width.to_bp_f64();
+                        let h_bp = page.page_height.to_bp_f64();
+                        let raw = build_page_content_stream_readonly(
+                            page, w_bp, h_bp, pf_ref, &mut used, xobj_map,
+                        );
+                        let packed = ferritex_core::zlib_compress(&raw);
+                        out.push((packed, used));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("pdf page stream build+compress thread"))
+            .collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_and_compress_all_pages(
+    pages: &[ShippedPage],
+    pf: &mut pdffonts::PdfFonts,
+    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    _parallel_pages: bool,
+) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
+    build_and_compress_pages_serial(pages, pf, xobj_map)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn compress_page_streams(streams: &[(Vec<u8>, BTreeSet<usize>)]) -> Vec<Vec<u8>> {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = streams.len().div_ceil(4).min(avail).min(8);
+    let workers = streams.len().div_ceil(4).min(avail).min(16);
     if workers <= 1 || streams.len() < 6 {
         return streams
             .iter()
@@ -390,10 +540,67 @@ fn compress_page_streams(streams: &[(Vec<u8>, BTreeSet<usize>)]) -> Vec<Vec<u8>>
         .collect()
 }
 
+struct PdfTemplate {
+    bytes: Vec<u8>,
+    /// Sorted `(byte_pos_in_bytes, relative_slot)` markers where `{base_obj_id + slot} 0 R` is emitted.
+    refs: Vec<(usize, usize)>,
+}
+
+impl PdfTemplate {
+    fn stamp_into(&self, base_obj_id: usize, out: &mut Vec<u8>) {
+        let mut last = 0usize;
+        let mut num_buf = [0u8; 20];
+        for &(pos, slot) in &self.refs {
+            out.extend_from_slice(&self.bytes[last..pos]);
+            let mut n = base_obj_id + slot;
+            let mut p = num_buf.len();
+            if n == 0 {
+                p -= 1;
+                num_buf[p] = b'0';
+            } else {
+                while n > 0 {
+                    p -= 1;
+                    num_buf[p] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+            }
+            out.extend_from_slice(&num_buf[p..]);
+            out.extend_from_slice(b" 0 R");
+            last = pos + 1;
+        }
+        out.extend_from_slice(&self.bytes[last..]);
+    }
+}
+
+enum PreparedPdfResObj {
+    Body(PdfTemplate),
+    Stream { dict: PdfTemplate, data: Vec<u8> },
+    Null,
+}
+
+struct PreparedPdfXObject {
+    bbox_bp: [f64; 4],
+    packed_content: Vec<u8>,
+    resources_dict: Option<PdfTemplate>,
+    objects: Vec<PreparedPdfResObj>,
+}
+
 enum PreparedXObject {
     Jpeg(GraphicMetadata),
     Png(DecodedPngData),
-    Pdf(ExtractedPdfForm),
+    Pdf(PreparedPdfXObject),
+}
+
+fn prepare_pdf_xobject(bytes: &[u8]) -> Option<PreparedPdfXObject> {
+    let form = extract_pdf_page_form(bytes)?;
+    let packed_content = ferritex_core::zlib_compress(&form.content_stream);
+    let (resources_dict, objects) = prepare_embedded_pdf_resources(bytes);
+    Some(PreparedPdfXObject {
+        bbox_bp: form.bbox_bp,
+        packed_content,
+        resources_dict,
+        objects,
+    })
 }
 
 fn prepare_xobject_asset(bytes: &[u8]) -> Option<PreparedXObject> {
@@ -404,14 +611,14 @@ fn prepare_xobject_asset(bytes: &[u8]) -> Option<PreparedXObject> {
     match meta.format {
         GraphicFormat::Jpeg => Some(PreparedXObject::Jpeg(meta)),
         GraphicFormat::Png => decode_png_for_pdf(bytes).ok().map(PreparedXObject::Png),
-        GraphicFormat::Pdf => extract_pdf_page_form(bytes).map(PreparedXObject::Pdf),
+        GraphicFormat::Pdf => prepare_pdf_xobject(bytes).map(PreparedXObject::Pdf),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = assets.len().min(avail).min(8);
+    let workers = assets.len().min(avail).min(16);
     if workers <= 1 || assets.len() < 2 {
         return assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect();
     }
@@ -522,17 +729,45 @@ fn write_prepared_xobject(
             }
         }
         PreparedXObject::Pdf(form) => {
-            let res_dict = clone_embedded_pdf_resources(bytes, pdf, offsets);
-            let packed = ferritex_core::zlib_compress(&form.content_stream);
+            let base_obj_id = offsets.len();
+            offsets.resize(base_obj_id + form.objects.len(), 0);
+            let res_dict = if let Some(ref tpl) = form.resources_dict {
+                let mut res_bytes = Vec::with_capacity(tpl.bytes.len() + tpl.refs.len() * 10);
+                tpl.stamp_into(base_obj_id, &mut res_bytes);
+                String::from_utf8(res_bytes).unwrap_or_else(|_| String::from("<< >>"))
+            } else {
+                String::from("<< >>")
+            };
+            for (slot, obj) in form.objects.into_iter().enumerate() {
+                let dst_id = base_obj_id + slot;
+                offsets[dst_id] = pdf.len();
+                let hdr = format!("{dst_id} 0 obj\n");
+                pdf.extend_from_slice(hdr.as_bytes());
+                match obj {
+                    PreparedPdfResObj::Body(tpl) => {
+                        tpl.stamp_into(base_obj_id, pdf);
+                        pdf.extend_from_slice(b"\nendobj\n");
+                    }
+                    PreparedPdfResObj::Stream { dict, data } => {
+                        dict.stamp_into(base_obj_id, pdf);
+                        pdf.extend_from_slice(b"\nstream\n");
+                        pdf.extend_from_slice(&data);
+                        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+                    }
+                    PreparedPdfResObj::Null => {
+                        pdf.extend_from_slice(b"null\nendobj\n");
+                    }
+                }
+            }
             let obj_id = offsets.len();
             offsets.push(pdf.len());
             let [x0, y0, x1, y1] = form.bbox_bp;
             let hdr = format!(
                 "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{x0:.3} {y0:.3} {x1:.3} {y1:.3}] /Resources {res_dict} /Filter /FlateDecode /Length {} >>\nstream\n",
-                packed.len()
+                form.packed_content.len()
             );
             pdf.extend_from_slice(hdr.as_bytes());
-            pdf.extend_from_slice(&packed);
+            pdf.extend_from_slice(&form.packed_content);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
             EmbeddedXObjectInfo {
                 alias,
@@ -958,14 +1193,14 @@ fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
     objs
 }
 
-fn rewrite_pdf_tokens(
+fn compile_pdf_template(
     slice: &[u8],
     override_stream_len: Option<usize>,
     remap: &mut HashMap<u32, usize>,
     queue: &mut Vec<u32>,
-    offsets: &mut Vec<usize>,
-) -> Vec<u8> {
+) -> PdfTemplate {
     let mut out = Vec::with_capacity(slice.len() + 16);
+    let mut refs: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
     let push_sep = |out: &mut Vec<u8>, next_first: u8| {
         if let Some(&last) = out.last() {
@@ -1051,23 +1286,23 @@ fn rewrite_pdf_tokens(
                         (next_pdf_tok(slice, &mut pos), next_pdf_tok(slice, &mut pos))
                     {
                         if parse_ascii_u16(g_s).is_some() {
-                            let dst_id = if let Some(&existing) = remap.get(&src_id) {
-                                existing
+                            let rel_slot = if let Some(&existing) = remap.get(&src_id) {
+                                Some(existing)
                             } else if remap.len() < 4096 {
-                                let nid = offsets.len();
-                                offsets.push(0);
-                                remap.insert(src_id, nid);
+                                let slot = remap.len();
+                                remap.insert(src_id, slot);
                                 queue.push(src_id);
-                                nid
+                                Some(slot)
                             } else {
-                                0
+                                None
                             };
                             push_sep(&mut out, b'0');
-                            if dst_id == 0 {
-                                out.extend_from_slice(b"null");
+                            if let Some(slot) = rel_slot {
+                                refs.push((out.len(), slot));
+                                // Placeholder 'R' so subsequent token spacing matches `<id> 0 R` byte-for-byte.
+                                out.push(b'R');
                             } else {
-                                let s = format!("{dst_id} 0 R");
-                                out.extend_from_slice(s.as_bytes());
+                                out.extend_from_slice(b"null");
                             }
                             continue;
                         }
@@ -1079,20 +1314,19 @@ fn rewrite_pdf_tokens(
             }
         }
     }
-    out
+    PdfTemplate { bytes: out, refs }
 }
 
-/// Extract and clone the first page's `/Resources` dictionary (and all transitively referenced
-/// font, encoding, ToUnicode, ExtGState, ColorSpace, Pattern, Shading, and nested XObject
-/// objects) from an embedded `.pdf` graphic into `(pdf, offsets)`.
-fn clone_embedded_pdf_resources(
+/// Pre-parse and template the first page's `/Resources` dictionary (and all transitively
+/// referenced font, encoding, ToUnicode, ExtGState, ColorSpace, Pattern, Shading, and nested
+/// XObject objects) from an embedded `.pdf` graphic on a worker thread, using relative object
+/// slots `0..K` that are stamped with `base_obj_id + slot` during sequential PDF assembly.
+fn prepare_embedded_pdf_resources(
     src_bytes: &[u8],
-    pdf: &mut Vec<u8>,
-    offsets: &mut Vec<usize>,
-) -> String {
+) -> (Option<PdfTemplate>, Vec<PreparedPdfResObj>) {
     let objs = index_embedded_pdf_objects(src_bytes);
     if objs.is_empty() {
-        return String::from("<< >>");
+        return (None, Vec::new());
     }
 
     // Locate the first `/Type /Page` object (in object-id order for determinism).
@@ -1133,45 +1367,37 @@ fn clone_embedded_pdf_resources(
     }
 
     let Some(res_bytes) = raw_res else {
-        return String::from("<< >>");
+        return (None, Vec::new());
     };
 
     let mut remap: HashMap<u32, usize> = HashMap::new();
     let mut queue: Vec<u32> = Vec::new();
-    let rewritten_res = rewrite_pdf_tokens(&res_bytes, None, &mut remap, &mut queue, offsets);
+    let res_tpl = compile_pdf_template(&res_bytes, None, &mut remap, &mut queue);
 
+    let mut prepared_objs = Vec::with_capacity(queue.len());
     let mut q_idx = 0usize;
     while q_idx < queue.len() {
         let src_id = queue[q_idx];
         q_idx += 1;
-        let dst_id = remap[&src_id];
-        offsets[dst_id] = pdf.len();
         match objs.get(&src_id) {
             Some(SrcPdfObj::Body(body)) => {
-                let rewritten = rewrite_pdf_tokens(body, None, &mut remap, &mut queue, offsets);
-                let hdr = format!("{dst_id} 0 obj\n");
-                pdf.extend_from_slice(hdr.as_bytes());
-                pdf.extend_from_slice(&rewritten);
-                pdf.extend_from_slice(b"\nendobj\n");
+                let tpl = compile_pdf_template(body, None, &mut remap, &mut queue);
+                prepared_objs.push(PreparedPdfResObj::Body(tpl));
             }
             Some(SrcPdfObj::Stream { dict, data }) => {
-                let rewritten =
-                    rewrite_pdf_tokens(dict, Some(data.len()), &mut remap, &mut queue, offsets);
-                let hdr = format!("{dst_id} 0 obj\n");
-                pdf.extend_from_slice(hdr.as_bytes());
-                pdf.extend_from_slice(&rewritten);
-                pdf.extend_from_slice(b"\nstream\n");
-                pdf.extend_from_slice(data);
-                pdf.extend_from_slice(b"\nendstream\nendobj\n");
+                let tpl = compile_pdf_template(dict, Some(data.len()), &mut remap, &mut queue);
+                prepared_objs.push(PreparedPdfResObj::Stream {
+                    dict: tpl,
+                    data: data.clone(),
+                });
             }
             None => {
-                let hdr = format!("{dst_id} 0 obj\nnull\nendobj\n");
-                pdf.extend_from_slice(hdr.as_bytes());
+                prepared_objs.push(PreparedPdfResObj::Null);
             }
         }
     }
 
-    String::from_utf8(rewritten_res).unwrap_or_else(|_| String::from("<< >>"))
+    (Some(res_tpl), prepared_objs)
 }
 
 /// Write one `/FlateDecode` image XObject for decoded PNG samples.
@@ -1230,6 +1456,36 @@ fn build_page_content_stream(
     used_fonts: &mut BTreeSet<usize>,
     xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
 ) -> Vec<u8> {
+    build_page_content_stream_with(page, page_w_bp, page_h_bp, used_fonts, xobj_map, |s, u, f, t, x, y| {
+        pf.emit_run(s, u, f, t, x, y);
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_page_content_stream_readonly(
+    page: &ShippedPage,
+    page_w_bp: f64,
+    page_h_bp: f64,
+    pf: &pdffonts::PdfFonts,
+    used_fonts: &mut BTreeSet<usize>,
+    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+) -> Vec<u8> {
+    build_page_content_stream_with(page, page_w_bp, page_h_bp, used_fonts, xobj_map, |s, u, f, t, x, y| {
+        pf.emit_run_readonly(s, u, f, t, x, y);
+    })
+}
+
+fn build_page_content_stream_with<F>(
+    page: &ShippedPage,
+    page_w_bp: f64,
+    page_h_bp: f64,
+    used_fonts: &mut BTreeSet<usize>,
+    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    mut emit_glyph_run: F,
+) -> Vec<u8>
+where
+    F: FnMut(&mut String, &mut BTreeSet<usize>, FontKey, &str, f64, f64),
+{
     let mut s = String::with_capacity(page.elements.len() * 64 + 128);
     if let Some(bg) = page.page_bg_rgba {
         s.push_str("q\n");
@@ -1255,7 +1511,7 @@ fn build_page_content_stream(
                 }
                 let x_bp = x.to_bp_f64();
                 let y_bp = page_h_bp - baseline_y.to_bp_f64();
-                pf.emit_run(&mut s, used_fonts, *font, text, x_bp, y_bp);
+                emit_glyph_run(&mut s, used_fonts, *font, text, x_bp, y_bp);
             }
             LayoutElement::Rule {
                 x,
@@ -1867,6 +2123,88 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
         assert!(
             !txt.contains("/BaseFont /Helvetica /Parent"),
             "/Parent back-pointer must be stripped from cloned embedded resources: {txt}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_pdf_writer_and_parallel_pass2_match_serial_pdf_byte_for_byte() {
+        use ferritex_layout::IncrementalEngine;
+        use ferritex_vfs::native::NativeVfs;
+
+        let vfs = NativeVfs::new(".");
+        let mut doc = String::with_capacity(380_000);
+        doc.push_str(
+            r#"\documentclass[10pt]{article}
+\usepackage{amsmath,amsthm,hyperref,cleveref}
+\newtheorem{theorem}{Theorem}[section]
+\title{Bit-Exact Multi-Core PDF & Pass-2 Verification}
+\author{Evelyn Vance \and Łódź \& Erdős}
+\date{December 2026}
+\begin{document}
+\maketitle
+"#,
+        );
+        for sec in 1..=360 {
+            let fwd = ((sec * 7 + 19) % 360) + 1;
+            let bwd = if sec > 2 { sec - 2 } else { 360 };
+            doc.push_str(&format!(
+                "\\section{{Section {sec}: Spectral Bounds}}\\label{{sec:s{sec}}}\n\
+In Section~\\ref{{sec:s{fwd}}} (page~\\pageref{{sec:s{bwd}}}), we verify ligatures \
+office, affine, difficult, accents Erd\\H{{o}}s, \\L\\'od\\'z, and math \
+$\\sum_{{k=1}}^{{{sec}}} \\frac{{\\alpha_k^2}}{{1 + \\beta_k}} \\leq \\sqrt{{{sec}}}$ \
+with \\Cref{{eq:e{fwd}}} and \\cite{{knuth84,plass81}}.\n\n\
+\\begin{{equation}}\\label{{eq:e{sec}}}\n\
+\\mathcal{{F}}_{{{sec}}}(x) = \\int_0^1 x^{{{sec}}} \\, dx\n\
+\\end{{equation}}\n\n\
+Paragraph two of section {sec} adds enough running prose to span over 160 shipped pages \
+while exercising Computer Modern optical sizes, math italic/symbol/extension Type~1 subsets, \
+ToUnicode CMaps, internal hyperref Link annotations, and PDF Outlines across multiple columns \
+of numerical estimates and operator resolvent bounds.\n\n\
+Paragraph three of section {sec} continues with bounded operators on Hilbert spaces, \
+resolvent estimates, Sobolev embeddings, spectral projections, and exact scaled-point arithmetic \
+across shard boundaries so that every worker thread exercises multi-font glyph placement.\n\n\
+Paragraph four of section {sec} concludes the local convergence proof by verifying uniform \
+stability of the discretized variational functional under arbitrary mesh refinements.\n\n"
+            ));
+        }
+        doc.push_str(
+            r#"\begin{thebibliography}{9}
+\bibitem{knuth84} D. E. Knuth, \textit{The TeXbook}, 1984.
+\bibitem{plass81} M. F. Plass and D. E. Knuth, Breaking paragraphs into lines, 1981.
+\end{thebibliography}
+\end{document}
+"#,
+        );
+
+        let mut par_eng = IncrementalEngine::new(&vfs);
+        par_eng.compile_cold_with_parallel(doc.as_bytes(), &vfs, true);
+
+        let mut ser_eng = IncrementalEngine::new(&vfs);
+        ser_eng.compile_cold_serial(doc.as_bytes(), &vfs);
+
+        assert!(
+            par_eng.pages().len() >= 160,
+            "expected >= 160 pages, got {}",
+            par_eng.pages().len()
+        );
+        assert_eq!(par_eng.pages(), ser_eng.pages());
+
+        let mut pf_par = pdffonts::PdfFonts::new(Some(&par_eng.fonts), Some(&vfs));
+        let pdf_par = write_pdf_inner_mode(par_eng.pages(), &mut pf_par, Some(&vfs), true);
+
+        let mut pf_ser = pdffonts::PdfFonts::new(Some(&ser_eng.fonts), Some(&vfs));
+        let pdf_ser = write_pdf_inner_mode(ser_eng.pages(), &mut pf_ser, Some(&vfs), false);
+
+        assert_eq!(pf_par.missing, pf_ser.missing);
+        assert_eq!(
+            pdf_par.len(),
+            pdf_ser.len(),
+            "PDF byte length diverged between parallel and serial!"
+        );
+        assert_eq!(
+            pdf_par, pdf_ser,
+            "PDF bytes (and SHA-256) diverged between parallel and serial!"
         );
     }
 }

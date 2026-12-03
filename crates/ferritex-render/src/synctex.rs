@@ -335,152 +335,264 @@ pub fn write_synctex(input_filename: &str, pages: &[ShippedPage]) -> Vec<u8> {
     write_synctex_files(&[input_filename.to_string()], pages)
 }
 
+#[inline]
+fn decimal_digits_usize(mut v: usize) -> usize {
+    let mut d = 1usize;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Format a single `ShippedPage`'s SyncTeX chunk (`!{prev_tail_len}\n` .. `}{page_number}\n`)
+/// and return `(chunk_string, page_record_count)`. Because SyncTeX `!` byte offsets are
+/// strictly local between consecutive marks, every page's chunk depends only on `page` and
+/// the previous page's `page_number`!
+fn format_synctex_page_chunk(
+    page: &ShippedPage,
+    prev_tail_len: usize,
+    files_len: usize,
+) -> (String, usize) {
+    let tag_of = |span: &SourceSpan| -> usize {
+        let i = span.file.0 as usize;
+        if i < files_len { i + 1 } else { 1 }
+    };
+    let mut out = String::with_capacity(page.elements.len() * 40 + 128);
+    let _ = writeln!(out, "!{prev_tail_len}");
+    let body_mark = out.len();
+
+    let pw = page.page_width.0;
+    let ph = page.page_height.0;
+    let _ = writeln!(out, "{{{}", page.page_number);
+    let _ = writeln!(out, "[1,1:0,{ph}:{pw},{ph},0");
+    let mut record_count = 1usize;
+
+    // Group adjacent glyph/box elements sharing `(line, y_sp)` into clean hbox records
+    let mut idx = 0usize;
+    while idx < page.elements.len() {
+        match &page.elements[idx] {
+            LayoutElement::GlyphRun {
+                x,
+                baseline_y,
+                font,
+                width,
+                span,
+                ..
+            } if span.line > 0 => {
+                let line = span.line;
+                let base_sp = baseline_y.0;
+                let mut min_x = x.0;
+                let mut max_x = x.0.saturating_add(width.0);
+                let mut max_h = (font.size_sp.0 as i64 * 4 / 5) as i32;
+                let mut max_d = (font.size_sp.0 as i64 / 5) as i32;
+
+                let mut next = idx + 1;
+                while next < page.elements.len() {
+                    if let LayoutElement::GlyphRun {
+                        x: nx,
+                        baseline_y: nby,
+                        font: nf,
+                        width: nw,
+                        span: nspan,
+                        ..
+                    } = &page.elements[next]
+                    {
+                        if nspan.line == line
+                            && nspan.file == span.file
+                            && (nby.0 - base_sp).abs() <= Scaled::ONE_PT.0
+                        {
+                            min_x = min_x.min(nx.0);
+                            max_x = max_x.max(nx.0.saturating_add(nw.0));
+                            max_h = max_h.max((nf.size_sp.0 as i64 * 4 / 5) as i32);
+                            max_d = max_d.max((nf.size_sp.0 as i64 / 5) as i32);
+                            next += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                let w_sp = (max_x - min_x).max(Scaled::ONE_PT.0);
+                let tag = tag_of(span);
+                let _ = writeln!(out, "({tag},{line}:{min_x},{base_sp}:{w_sp},{max_h},{max_d}");
+                let _ = writeln!(out, "x{tag},{line}:{max_x},{base_sp}");
+                let _ = writeln!(out, ")");
+                record_count += 2;
+                idx = next;
+            }
+            LayoutElement::Rule {
+                x,
+                top_y,
+                width,
+                height,
+                span,
+                ..
+            }
+            | LayoutElement::Image {
+                x,
+                top_y,
+                width,
+                height,
+                span,
+                ..
+            }
+            | LayoutElement::VectorGraphic {
+                x,
+                top_y,
+                width,
+                height,
+                span,
+                ..
+            } if span.line > 0 => {
+                // A rule record (SyncTeX `r<tag>,<line>:<x>,<y>:<W>,<H>,<D>`) for rules,
+                // images and drawings: their box on the page, baseline at the bottom.
+                let bot_sp = top_y.0.saturating_add(height.0);
+                let _ = writeln!(
+                    out,
+                    "r{},{}:{},{}:{},{},0",
+                    tag_of(span),
+                    span.line,
+                    x.0,
+                    bot_sp,
+                    width.0.max(Scaled::ONE_PT.0),
+                    height.0.max(Scaled::ONE_PT.0)
+                );
+                record_count += 1;
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let _ = writeln!(out, "]");
+    let page_delta = out.len() - body_mark;
+    let _ = writeln!(out, "!{page_delta}");
+    let _ = writeln!(out, "}}{}", page.page_number);
+    (out, record_count)
+}
+
 /// SyncTeX for a document made of several files: `files[0]` is the main file and
 /// `files[i]` the file with `FileId(i)`; each gets an `Input:` line with tag `i + 1`.
 pub fn write_synctex_files(files: &[String], pages: &[ShippedPage]) -> Vec<u8> {
-    let tag_of = |span: &SourceSpan| -> usize {
-        let i = span.file.0 as usize;
-        if i < files.len() { i + 1 } else { 1 }
-    };
-    let mut out = String::with_capacity(pages.len() * 2048 + 256);
-    let _ = writeln!(out, "SyncTeX Version:1");
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel = pages.len() >= 8;
+    #[cfg(target_arch = "wasm32")]
+    let parallel = false;
+    write_synctex_files_mode(files, pages, parallel)
+}
+
+fn write_synctex_files_mode(files: &[String], pages: &[ShippedPage], parallel: bool) -> Vec<u8> {
+    let mut header = String::with_capacity(256 + files.len() * 64);
+    let _ = writeln!(header, "SyncTeX Version:1");
     for (i, f) in files.iter().enumerate() {
-        let _ = writeln!(out, "Input:{}:{f}", i + 1);
+        let _ = writeln!(header, "Input:{}:{f}", i + 1);
     }
-    let _ = writeln!(out, "Output:pdf");
-    let _ = writeln!(out, "Magnification:1000");
-    let _ = writeln!(out, "Unit:1");
-    let _ = writeln!(out, "X Offset:0");
-    let _ = writeln!(out, "Y Offset:0");
-    let _ = writeln!(out, "Content:");
+    let _ = writeln!(header, "Output:pdf");
+    let _ = writeln!(header, "Magnification:1000");
+    let _ = writeln!(header, "Unit:1");
+    let _ = writeln!(header, "X Offset:0");
+    let _ = writeln!(header, "Y Offset:0");
+    let _ = writeln!(header, "Content:");
 
-    let mut last_mark_pos = out.len();
-    let mut record_count = 0usize;
+    let files_len = files.len();
 
-    for page in pages {
-        let delta = out.len() - last_mark_pos;
-        let _ = writeln!(out, "!{delta}");
-        last_mark_pos = out.len();
-
-        let pw = page.page_width.0;
-        let ph = page.page_height.0;
-        let _ = writeln!(out, "{{{}", page.page_number);
-        let _ = writeln!(out, "[1,1:0,{ph}:{pw},{ph},0");
-        record_count += 1;
-
-        // Group adjacent glyph/box elements sharing `(line, y_sp)` into clean hbox records
-        let mut idx = 0usize;
-        while idx < page.elements.len() {
-            match &page.elements[idx] {
-                LayoutElement::GlyphRun {
-                    x,
-                    baseline_y,
-                    font,
-                    width,
-                    span,
-                    ..
-                } if span.line > 0 => {
-                    let line = span.line;
-                    let base_sp = baseline_y.0;
-                    let mut min_x = x.0;
-                    let mut max_x = x.0.saturating_add(width.0);
-                    let mut max_h = (font.size_sp.0 as i64 * 4 / 5) as i32;
-                    let mut max_d = (font.size_sp.0 as i64 / 5) as i32;
-
-                    let mut next = idx + 1;
-                    while next < page.elements.len() {
-                        if let LayoutElement::GlyphRun {
-                            x: nx,
-                            baseline_y: nby,
-                            font: nf,
-                            width: nw,
-                            span: nspan,
-                            ..
-                        } = &page.elements[next]
-                        {
-                            if nspan.line == line
-                                && nspan.file == span.file
-                                && (nby.0 - base_sp).abs() <= Scaled::ONE_PT.0
-                            {
-                                min_x = min_x.min(nx.0);
-                                max_x = max_x.max(nx.0.saturating_add(nw.0));
-                                max_h = max_h.max((nf.size_sp.0 as i64 * 4 / 5) as i32);
-                                max_d = max_d.max((nf.size_sp.0 as i64 / 5) as i32);
-                                next += 1;
-                                continue;
-                            }
+    #[cfg(not(target_arch = "wasm32"))]
+    let page_chunks: Vec<(String, usize)> = if parallel && pages.len() >= 8 {
+        let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = pages.len().div_ceil(4).min(avail).min(16);
+        if workers > 1 {
+            let chunk_size = pages.len().div_ceil(workers);
+            std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(workers);
+                for (c_idx, chunk) in pages.chunks(chunk_size).enumerate() {
+                    let base_i = c_idx * chunk_size;
+                    handles.push(sc.spawn(move || {
+                        let mut v = Vec::with_capacity(chunk.len());
+                        for (off, page) in chunk.iter().enumerate() {
+                            let global_i = base_i + off;
+                            let prev_tail = if global_i == 0 {
+                                0
+                            } else {
+                                2 + decimal_digits_usize(pages[global_i - 1].page_number)
+                            };
+                            v.push(format_synctex_page_chunk(page, prev_tail, files_len));
                         }
-                        break;
-                    }
-
-                    let w_sp = (max_x - min_x).max(Scaled::ONE_PT.0);
-                    let tag = tag_of(span);
-                    let _ = writeln!(out, "({tag},{line}:{min_x},{base_sp}:{w_sp},{max_h},{max_d}");
-                    let _ = writeln!(out, "x{tag},{line}:{max_x},{base_sp}");
-                    let _ = writeln!(out, ")");
-                    record_count += 2;
-                    idx = next;
+                        v
+                    }));
                 }
-                LayoutElement::Rule {
-                    x,
-                    top_y,
-                    width,
-                    height,
-                    span,
-                    ..
-                }
-                | LayoutElement::Image {
-                    x,
-                    top_y,
-                    width,
-                    height,
-                    span,
-                    ..
-                }
-                | LayoutElement::VectorGraphic {
-                    x,
-                    top_y,
-                    width,
-                    height,
-                    span,
-                    ..
-                } if span.line > 0 => {
-                    // A rule record (SyncTeX `r<tag>,<line>:<x>,<y>:<W>,<H>,<D>`) for rules,
-                    // images and drawings: their box on the page, baseline at the bottom.
-                    let bot_sp = top_y.0.saturating_add(height.0);
-                    let _ = writeln!(
-                        out,
-                        "r{},{}:{},{}:{},{},0",
-                        tag_of(span),
-                        span.line,
-                        x.0,
-                        bot_sp,
-                        width.0.max(Scaled::ONE_PT.0),
-                        height.0.max(Scaled::ONE_PT.0)
-                    );
-                    record_count += 1;
-                    idx += 1;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("synctex format worker"))
+                    .collect()
+            })
+        } else {
+            pages
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let prev = if i == 0 {
+                        0
+                    } else {
+                        2 + decimal_digits_usize(pages[i - 1].page_number)
+                    };
+                    format_synctex_page_chunk(p, prev, files_len)
+                })
+                .collect()
         }
+    } else {
+        pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let prev = if i == 0 {
+                    0
+                } else {
+                    2 + decimal_digits_usize(pages[i - 1].page_number)
+                };
+                format_synctex_page_chunk(p, prev, files_len)
+            })
+            .collect()
+    };
 
-        let _ = writeln!(out, "]");
-        let page_delta = out.len() - last_mark_pos;
-        let _ = writeln!(out, "!{page_delta}");
-        last_mark_pos = out.len();
-        let _ = writeln!(out, "}}{}", page.page_number);
+    #[cfg(target_arch = "wasm32")]
+    let page_chunks: Vec<(String, usize)> = {
+        let _ = parallel;
+        pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let prev = if i == 0 {
+                    0
+                } else {
+                    2 + decimal_digits_usize(pages[i - 1].page_number)
+                };
+                format_synctex_page_chunk(p, prev, files_len)
+            })
+            .collect()
+    };
+
+    let record_count: usize = page_chunks.iter().map(|(_, r)| *r).sum();
+    let post_delta = pages
+        .last()
+        .map_or(0, |p| 2 + decimal_digits_usize(p.page_number));
+
+    let mut postamble = String::with_capacity(96);
+    let _ = writeln!(postamble, "Postamble:");
+    let _ = writeln!(postamble, "Count:{record_count}");
+    let _ = writeln!(postamble, "!{post_delta}");
+    let _ = writeln!(postamble, "Post Scriptum:");
+
+    let body_bytes: usize = page_chunks.iter().map(|(s, _)| s.len()).sum();
+    let mut out = Vec::with_capacity(header.len() + body_bytes + postamble.len());
+    out.extend_from_slice(header.as_bytes());
+    for (s, _) in &page_chunks {
+        out.extend_from_slice(s.as_bytes());
     }
-
-    let post_delta = out.len() - last_mark_pos;
-    let _ = writeln!(out, "Postamble:");
-    let _ = writeln!(out, "Count:{record_count}");
-    let _ = writeln!(out, "!{post_delta}");
-    let _ = writeln!(out, "Post Scriptum:");
-
-    out.into_bytes()
+    out.extend_from_slice(postamble.as_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -553,5 +665,21 @@ mod tests {
         assert!(text.contains("{1\n"));
         assert!(text.contains("(1,8:"));
         assert!(text.ends_with("Post Scriptum:\n"));
+    }
+
+    #[test]
+    fn parallel_synctex_matches_serial_byte_for_byte_across_many_pages() {
+        let pages: Vec<ShippedPage> = (1..=25)
+            .map(|p| {
+                let mut pg = sample_page();
+                pg.page_number = if p >= 10 { p * 5 } else { p }; // test 1-, 2-, and 3-digit page numbers
+                pg.display_number = pg.page_number as i32;
+                pg
+            })
+            .collect();
+        let files = vec!["main.tex".to_string(), "sec1.tex".to_string()];
+        let par = write_synctex_files_mode(&files, &pages, true);
+        let ser = write_synctex_files_mode(&files, &pages, false);
+        assert_eq!(par, ser);
     }
 }

@@ -306,25 +306,7 @@ fn cmd_build(args: &[String]) {
     if pages == 0 {
         summary.push_str("No pages of output.");
     } else {
-        let pdf_t0 = Instant::now();
-        let (pdf_bytes, pdf_warnings) =
-            write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
-        for w in &pdf_warnings {
-            eprintln!("{}: warning: {w}", in_path.display());
-        }
-        pdf_warning_count = pdf_warnings.len();
-        std::fs::write(&out_path, &pdf_bytes).unwrap_or_else(|e| {
-            eprintln!("error writing {}: {e}", out_path.display());
-            std::process::exit(1);
-        });
-        pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
-        summary.push_str(&format!(
-            "Output written on {} ({pages} page{}, {} bytes).",
-            out_path.display(),
-            if pages == 1 { "" } else { "s" },
-            pdf_bytes.len()
-        ));
-        if emit_synctex {
+        let synctex_prep = emit_synctex.then(|| {
             let synctex_path = out_path.with_extension("synctex");
             // pdfTeX's convention `<absolute directory>/./<name>`: viewers and the `synctex`
             // tool match a relative file name against the part after `/./`.
@@ -346,11 +328,63 @@ fn cmd_build(args: &[String]) {
                     *f = format!("{}/./{}", dir_abs.display(), f);
                 }
             }
-            let synctex_bytes = write_synctex_files(&files, engine.pages());
-            std::fs::write(&synctex_path, &synctex_bytes).unwrap_or_else(|e| {
+            (synctex_path, files)
+        });
+
+        let pdf_t0 = Instant::now();
+        let ((pdf_bytes, pdf_warnings, pdf_write_res), synctex_done) =
+            if let Some((ref synctex_path, ref files)) = synctex_prep {
+                if pages >= 8 {
+                    let all_pages = engine.pages();
+                    let fonts_ref = &engine.fonts;
+                    let vfs_ref = &vfs;
+                    let out_ref = &out_path;
+                    std::thread::scope(|sc| {
+                        let stx_handle = sc.spawn(move || {
+                            let bytes = write_synctex_files(files, all_pages);
+                            std::fs::write(synctex_path, &bytes)
+                        });
+                        let (pbytes, pwarns) =
+                            write_pdf_report(all_pages, Some(fonts_ref), Some(vfs_ref));
+                        let pw_res = std::fs::write(out_ref, &pbytes);
+                        let stx_res = stx_handle.join().expect("synctex writer thread");
+                        ((pbytes, pwarns, pw_res), Some(stx_res))
+                    })
+                } else {
+                    let (pbytes, pwarns) =
+                        write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
+                    let pw_res = std::fs::write(&out_path, &pbytes);
+                    let sbytes = write_synctex_files(files, engine.pages());
+                    let sw_res = std::fs::write(synctex_path, &sbytes);
+                    ((pbytes, pwarns, pw_res), Some(sw_res))
+                }
+            } else {
+                let (pbytes, pwarns) =
+                    write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
+                let pw_res = std::fs::write(&out_path, &pbytes);
+                ((pbytes, pwarns, pw_res), None)
+            };
+
+        for w in &pdf_warnings {
+            eprintln!("{}: warning: {w}", in_path.display());
+        }
+        pdf_warning_count = pdf_warnings.len();
+        if let Err(e) = pdf_write_res {
+            eprintln!("error writing {}: {e}", out_path.display());
+            std::process::exit(1);
+        }
+        pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
+        summary.push_str(&format!(
+            "Output written on {} ({pages} page{}, {} bytes).",
+            out_path.display(),
+            if pages == 1 { "" } else { "s" },
+            pdf_bytes.len()
+        ));
+        if let (Some((synctex_path, _)), Some(stx_res)) = (synctex_prep, synctex_done) {
+            if let Err(e) = stx_res {
                 eprintln!("error writing {}: {e}", synctex_path.display());
                 std::process::exit(1);
-            });
+            }
             summary.push_str(&format!("\nSyncTeX written on {}.", synctex_path.display()));
         }
     }
@@ -658,9 +692,7 @@ fn cmd_bench(args: &[String]) {
         write_pdf_report(engine.pages(), Some(&engine.fonts), Some(&vfs));
     let pdf_ms = pdf_t0.elapsed().as_secs_f64() * 1000.0;
     let svg_t0 = Instant::now();
-    for p in engine.pages() {
-        let _svg = ferritex_render::render_page_svg_with_vfs(p, Some(&vfs));
-    }
+    let _svgs = ferritex_render::render_pages_svg_with_vfs(engine.pages(), Some(&vfs));
     let svg_all_ms = svg_t0.elapsed().as_secs_f64() * 1000.0;
     let mut diags = corpus::DiagnosticCounts::from_diagnostics(&cold_upd.diagnostics);
     for w in pdf_warnings {
@@ -891,6 +923,62 @@ fn cmd_bench(args: &[String]) {
             println!("    (process wall time). The two are not the same work: no PDF is written for an edit.");
         }
     }
+
+    // [5] Large document (10x scale, ~280 pages, cross-referenced two-pass compilation).
+    println!("{thin}");
+    let large_sections = sections.saturating_mul(10).max(465);
+    let large_doc = paper_gen::generate_large_xref_benchmark_paper(large_sections);
+    println!(
+        "[5] Large document ({large_sections} sections, {:.1} KB, cross-referenced 2-pass build, in-process)",
+        large_doc.len() as f64 / 1024.0
+    );
+    let mut large_engine = corpus::new_engine(&vfs, "bench-large.tex");
+    let large_upd = large_engine.compile_cold(large_doc.as_bytes(), &vfs);
+    let large_compile_ms = large_upd.stats.timings.total_compile_us as f64 / 1000.0;
+    let large_pages = large_engine.pages().len();
+    let large_pdf_t0 = Instant::now();
+    let (large_pdf_bytes, large_pdf_warns) =
+        write_pdf_report(large_engine.pages(), Some(&large_engine.fonts), Some(&vfs));
+    let large_pdf_ms = large_pdf_t0.elapsed().as_secs_f64() * 1000.0;
+    let large_svg_t0 = Instant::now();
+    let large_svgs = ferritex_render::render_pages_svg_with_vfs(large_engine.pages(), Some(&vfs));
+    let large_svg_ms = large_svg_t0.elapsed().as_secs_f64() * 1000.0;
+    let large_stx_t0 = Instant::now();
+    let large_stx_bytes = write_synctex_files(&["bench-large.tex".to_string()], large_engine.pages());
+    let large_stx_ms = large_stx_t0.elapsed().as_secs_f64() * 1000.0;
+    let large_errors = large_upd
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    println!(
+        "    {:<60}: {large_compile_ms:>8.2} ms",
+        format!(
+            "cold 2-pass compile ({large_pages} pages, {} checkpoints)",
+            large_engine.timeline.checkpoints().len()
+        )
+    );
+    println!(
+        "    {:<60}: {large_pdf_ms:>8.2} ms",
+        format!(
+            "PDF write ({:.0} KB, {} warnings)",
+            large_pdf_bytes.len() as f64 / 1024.0,
+            large_pdf_warns.len()
+        )
+    );
+    println!(
+        "    {:<60}: {large_svg_ms:>8.2} ms",
+        format!("SVG of all {} pages", large_svgs.len())
+    );
+    println!(
+        "    {:<60}: {large_stx_ms:>8.2} ms",
+        format!("SyncTeX of all {large_pages} pages ({:.0} KB)", large_stx_bytes.len() as f64 / 1024.0)
+    );
+    checks.push(Check::new(
+        "Large cross-referenced document (~280 pages) compiles without errors",
+        large_errors == 0 && large_pages >= 200,
+        format!("{large_pages} pages, {large_errors} error(s)"),
+    ));
 
     println!("{thin}");
     if out_dir.is_some() {
