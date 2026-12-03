@@ -2,10 +2,11 @@
 //!
 //! * [`zlib_decompress_limited`] inflates with a hard output cap and verifies the Adler-32
 //!   trailer, so a decompression bomb or a corrupted stream fails cleanly.
-//! * [`zlib_compress`] is an LZ77 (hash chains, lazy matching) + Huffman encoder that picks
-//!   the smallest of stored / fixed / dynamic coding per block.
+//! * [`zlib_compress`] is an LZ77 (hash chains, lazy/greedy matching) + Huffman encoder that
+//!   picks the smallest of stored / fixed / dynamic coding per block.
 
 use core::fmt;
+use std::sync::OnceLock;
 
 /// Output cap used by [`zlib_decompress`] (e.g. for content streams of embedded PDFs).
 pub const DEFAULT_INFLATE_LIMIT: usize = 256 << 20;
@@ -54,7 +55,14 @@ pub fn adler32(data: &[u8]) -> u32 {
     let mut b = 0u32;
     // 5552 is the largest n with 255 n (n + 1) / 2 + (n + 1) (65520) < 2^32.
     for chunk in data.chunks(5552) {
-        for &x in chunk {
+        let (wide, rem) = chunk.as_chunks::<16>();
+        for w in wide {
+            for &x in w {
+                a += x as u32;
+                b += a;
+            }
+        }
+        for &x in rem {
             a += x as u32;
             b += a;
         }
@@ -64,8 +72,8 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut n = 0;
     while n < 256 {
         let mut c = n as u32;
@@ -78,13 +86,23 @@ const fn crc_table() -> [u32; 256] {
             };
             k += 1;
         }
-        table[n] = c;
+        tables[0][n] = c;
         n += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut n = 0;
+        while n < 256 {
+            let prev = tables[t - 1][n];
+            tables[t][n] = tables[0][(prev & 0xff) as usize] ^ (prev >> 8);
+            n += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC_TABLE: [u32; 256] = crc_table();
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
 /// CRC-32 (ISO 3309, as used for PNG chunks).
 pub fn crc32(data: &[u8]) -> u32 {
@@ -94,8 +112,21 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// Continue a CRC-32 over more data: `crc32_update(crc32(a), b) == crc32(a ++ b)`.
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    for &b in data {
-        c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = c ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        c = CRC_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC_TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[4][(lo >> 24) as usize]
+            ^ CRC_TABLES[3][(hi & 0xff) as usize]
+            ^ CRC_TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
+        c = CRC_TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -119,14 +150,29 @@ const CL_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-fn fixed_lit_lengths() -> [u8; 288] {
+const fn fixed_lit_lengths() -> [u8; 288] {
     let mut ll = [0u8; 288];
-    ll[0..144].fill(8);
-    ll[144..256].fill(9);
-    ll[256..280].fill(7);
-    ll[280..288].fill(8);
+    let mut i = 0;
+    while i < 144 {
+        ll[i] = 8;
+        i += 1;
+    }
+    while i < 256 {
+        ll[i] = 9;
+        i += 1;
+    }
+    while i < 280 {
+        ll[i] = 7;
+        i += 1;
+    }
+    while i < 288 {
+        ll[i] = 8;
+        i += 1;
+    }
     ll
 }
+
+static FIXED_LIT_LENS: [u8; 288] = fixed_lit_lengths();
 
 #[inline]
 fn reverse_bits(code: u32, len: u32) -> u32 {
@@ -158,6 +204,17 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn refill(&mut self) {
+        while self.cnt <= 32 && self.pos + 4 <= self.data.len() {
+            let word = u32::from_le_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+            ]) as u64;
+            self.buf |= word << self.cnt;
+            self.pos += 4;
+            self.cnt += 32;
+        }
         while self.cnt <= 56 && self.pos < self.data.len() {
             self.buf |= (self.data[self.pos] as u64) << self.cnt;
             self.pos += 1;
@@ -168,6 +225,9 @@ impl<'a> BitReader<'a> {
     /// Read `n <= 32` bits.
     #[inline]
     fn bits(&mut self, n: u32) -> Result<u32, InflateError> {
+        if n == 0 {
+            return Ok(0);
+        }
         if self.cnt < n {
             self.refill();
             if self.cnt < n {
@@ -195,10 +255,9 @@ impl<'a> BitReader<'a> {
 
 const FAST_BITS: u32 = 9;
 const FAST_MASK: u64 = (1 << FAST_BITS) - 1;
-const NO_FAST: u16 = u16::MAX;
 
-/// Canonical Huffman decoding table (fast lookup for codes up to `FAST_BITS` bits, canonical
-/// search for longer ones).
+/// Canonical Huffman decoding table. `fast` packs `(code_len << 12) | symbol` for codes up to
+/// `FAST_BITS` bits (`0` = longer than `FAST_BITS` or unassigned); longer codes use canonical search.
 struct Huffman {
     fast: [u16; 1 << FAST_BITS],
     firstcode: [u32; 17],
@@ -211,7 +270,7 @@ struct Huffman {
 impl Huffman {
     fn new(lengths: &[u8]) -> Result<Self, InflateError> {
         let mut h = Huffman {
-            fast: [NO_FAST; 1 << FAST_BITS],
+            fast: [0; 1 << FAST_BITS],
             firstcode: [0; 17],
             firstsymbol: [0; 17],
             maxcode: [0; 18],
@@ -254,9 +313,10 @@ impl Huffman {
             h.size[c] = s as u8;
             h.value[c] = sym as u16;
             if s as u32 <= FAST_BITS {
+                let packed = ((s as u16) << 12) | (sym as u16);
                 let mut j = reverse_bits(next_code[s], s as u32) as usize;
                 while j < (1 << FAST_BITS) {
-                    h.fast[j] = c as u16;
+                    h.fast[j] = packed;
                     j += 1 << s;
                 }
             }
@@ -271,30 +331,30 @@ impl Huffman {
             br.refill();
         }
         let f = self.fast[(br.buf & FAST_MASK) as usize];
-        let (idx, s) = if f != NO_FAST {
-            (f as usize, self.size[f as usize] as u32)
-        } else {
-            let k = reverse_bits((br.buf & 0xffff) as u32, 16);
-            let mut s = FAST_BITS + 1;
-            while k >= self.maxcode[s as usize] {
-                s += 1;
+        if f != 0 {
+            let s = (f >> 12) as u32;
+            if s > br.cnt {
+                return Err(InflateError::Truncated);
             }
-            if s >= 16 {
-                return Err(InflateError::Corrupt("invalid Huffman code"));
-            }
-            let idx = ((k >> (16 - s)) + self.firstsymbol[s as usize])
-                .wrapping_sub(self.firstcode[s as usize]) as usize;
-            if idx >= 288 || self.size[idx] as u32 != s {
-                return Err(InflateError::Corrupt("invalid Huffman code"));
-            }
-            (idx, s)
-        };
-        if s == 0 || s > br.cnt {
-            return Err(if s == 0 {
-                InflateError::Corrupt("invalid Huffman code")
-            } else {
-                InflateError::Truncated
-            });
+            br.buf >>= s;
+            br.cnt -= s;
+            return Ok(f & 0x0fff);
+        }
+        let k = reverse_bits((br.buf & 0xffff) as u32, 16);
+        let mut s = FAST_BITS + 1;
+        while k >= self.maxcode[s as usize] {
+            s += 1;
+        }
+        if s >= 16 {
+            return Err(InflateError::Corrupt("invalid Huffman code"));
+        }
+        let idx = ((k >> (16 - s)) + self.firstsymbol[s as usize])
+            .wrapping_sub(self.firstcode[s as usize]) as usize;
+        if idx >= 288 || self.size[idx] as u32 != s {
+            return Err(InflateError::Corrupt("invalid Huffman code"));
+        }
+        if s > br.cnt {
+            return Err(InflateError::Truncated);
         }
         br.buf >>= s;
         br.cnt -= s;
@@ -302,10 +362,19 @@ impl Huffman {
     }
 }
 
+fn fixed_huffman_tables() -> &'static (Huffman, Huffman) {
+    static FIXED: OnceLock<(Huffman, Huffman)> = OnceLock::new();
+    FIXED.get_or_init(|| {
+        let lit = Huffman::new(&FIXED_LIT_LENS).expect("valid fixed lit");
+        let dist = Huffman::new(&[5u8; 30]).expect("valid fixed dist");
+        (lit, dist)
+    })
+}
+
 /// Inflate a raw DEFLATE stream; returns the output and the number of input bytes consumed.
 fn inflate_raw(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), InflateError> {
     let mut br = BitReader::new(data);
-    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).min(max_out));
+    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).min(max_out).min(16 << 20));
     loop {
         let bfinal = br.bits(1)?;
         match br.bits(2)? {
@@ -333,9 +402,8 @@ fn inflate_raw(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), InflateE
                 br.pos += left;
             }
             1 => {
-                let lit = Huffman::new(&fixed_lit_lengths())?;
-                let dist = Huffman::new(&[5u8; 30])?;
-                inflate_block(&mut br, &mut out, &lit, &dist, max_out)?;
+                let (lit, dist) = fixed_huffman_tables();
+                inflate_block(&mut br, &mut out, lit, dist, max_out)?;
             }
             2 => {
                 let hlit = br.bits(5)? as usize + 257;
@@ -389,6 +457,25 @@ fn inflate_raw(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), InflateE
     Ok((out, br.consumed()))
 }
 
+#[inline]
+fn copy_match(out: &mut Vec<u8>, d: usize, len: usize) {
+    let start = out.len() - d;
+    if d >= len {
+        out.extend_from_within(start..start + len);
+    } else if d == 1 {
+        let b = out[start];
+        out.resize(out.len() + len, b);
+    } else {
+        out.reserve(len);
+        let mut rem = len;
+        while rem > 0 {
+            let step = (out.len() - start).min(rem);
+            out.extend_from_within(start..start + step);
+            rem -= step;
+        }
+    }
+}
+
 fn inflate_block(
     br: &mut BitReader<'_>,
     out: &mut Vec<u8>,
@@ -396,6 +483,92 @@ fn inflate_block(
     dist: &Huffman,
     max_out: usize,
 ) -> Result<(), InflateError> {
+    // Fast loop when plenty of input bytes and output headroom remain.
+    while br.pos + 8 <= br.data.len() && out.len().saturating_add(258) <= max_out {
+        while br.cnt <= 32 {
+            let word = u32::from_le_bytes([
+                br.data[br.pos],
+                br.data[br.pos + 1],
+                br.data[br.pos + 2],
+                br.data[br.pos + 3],
+            ]) as u64;
+            br.buf |= word << br.cnt;
+            br.pos += 4;
+            br.cnt += 32;
+        }
+        let f = lit.fast[(br.buf & FAST_MASK) as usize];
+        if f != 0 {
+            let s = (f >> 12) as u32;
+            let sym = (f & 0x0fff) as usize;
+            br.buf >>= s;
+            br.cnt -= s;
+            if sym < 256 {
+                out.push(sym as u8);
+                continue;
+            }
+            if sym == 256 {
+                return Ok(());
+            }
+            let li = sym - 257;
+            if li >= 29 {
+                return Err(InflateError::Corrupt("invalid length code"));
+            }
+            let le = LEN_EXTRA[li] as u32;
+            let len = LEN_BASE[li] as usize + ((br.buf & ((1u64 << le) - 1)) as usize);
+            br.buf >>= le;
+            br.cnt -= le;
+
+            let df = dist.fast[(br.buf & FAST_MASK) as usize];
+            let ds = if df != 0 {
+                let ds_len = (df >> 12) as u32;
+                br.buf >>= ds_len;
+                br.cnt -= ds_len;
+                (df & 0x0fff) as usize
+            } else {
+                dist.decode(br)? as usize
+            };
+            if ds >= 30 {
+                return Err(InflateError::Corrupt("invalid distance code"));
+            }
+            let de = DIST_EXTRA[ds] as u32;
+            let d = if br.cnt >= de {
+                let v = (br.buf & ((1u64 << de) - 1)) as usize;
+                br.buf >>= de;
+                br.cnt -= de;
+                DIST_BASE[ds] as usize + v
+            } else {
+                DIST_BASE[ds] as usize + br.bits(de)? as usize
+            };
+            if d > out.len() {
+                return Err(InflateError::Corrupt("distance too far back"));
+            }
+            copy_match(out, d, len);
+            continue;
+        }
+        // Longer Huffman literal/length code (> 9 bits): fall through to single-step decode.
+        let sym = lit.decode(br)? as usize;
+        if sym < 256 {
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return Ok(());
+        } else {
+            let li = sym - 257;
+            if li >= 29 {
+                return Err(InflateError::Corrupt("invalid length code"));
+            }
+            let len = LEN_BASE[li] as usize + br.bits(LEN_EXTRA[li] as u32)? as usize;
+            let ds = dist.decode(br)? as usize;
+            if ds >= 30 {
+                return Err(InflateError::Corrupt("invalid distance code"));
+            }
+            let d = DIST_BASE[ds] as usize + br.bits(DIST_EXTRA[ds] as u32)? as usize;
+            if d > out.len() {
+                return Err(InflateError::Corrupt("distance too far back"));
+            }
+            copy_match(out, d, len);
+        }
+    }
+
     loop {
         let sym = lit.decode(br)? as usize;
         if sym < 256 {
@@ -422,15 +595,7 @@ fn inflate_block(
             if len > max_out - out.len() {
                 return Err(InflateError::OutputLimit(max_out));
             }
-            let start = out.len() - d;
-            if d >= len {
-                out.extend_from_within(start..start + len);
-            } else {
-                for k in 0..len {
-                    let b = out[start + k];
-                    out.push(b);
-                }
-            }
+            copy_match(out, d, len);
         }
     }
 }
@@ -475,7 +640,6 @@ pub fn zlib_decompress(input: &[u8]) -> Option<Vec<u8>> {
 // Deflate
 // ---------------------------------------------------------------------------------------------
 
-/// Wrap raw bytes in a valid zlib stream of stored (uncompressed) blocks.
 #[cfg(test)]
 mod parts_tests {
     use super::*;
@@ -483,7 +647,9 @@ mod parts_tests {
     #[test]
     fn mixed_stored_and_compressed_parts_round_trip() {
         let a = b"%!PS-AdobeFont-1.0: CMR10 ".repeat(40);
-        let b: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let b: Vec<u8> = (0..70_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         let c = vec![b'0'; 512];
         let z = zlib_compress_parts(&[(&a, true), (&b, false), (&c, true)]);
         let mut all = a.clone();
@@ -494,6 +660,7 @@ mod parts_tests {
     }
 }
 
+/// Wrap raw bytes in a valid zlib stream of stored (uncompressed) blocks.
 pub fn zlib_wrap_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + (data.len() / 65535 + 1) * 5 + 6);
     // CMF = 0x78 (deflate, 32K window), FLG = 0x01 (0x7801 % 31 == 0)
@@ -529,12 +696,20 @@ pub fn zlib_compress_parts(parts: &[(&[u8], bool)]) -> Vec<u8> {
     out.push(0x78);
     out.push(0x9c);
     let mut w = BitWriter::new(out);
-    let mut all = Vec::with_capacity(total);
+    let mut a = 1u32;
+    let mut b = 0u32;
     for &(data, compress) in parts {
         if data.is_empty() {
             continue;
         }
-        all.extend_from_slice(data);
+        for chunk in data.chunks(5552) {
+            for &x in chunk {
+                a += x as u32;
+                b += a;
+            }
+            a %= 65521;
+            b %= 65521;
+        }
         if compress {
             let mut enc = Encoder::new(data, w);
             enc.run(false);
@@ -545,7 +720,7 @@ pub fn zlib_compress_parts(parts: &[(&[u8], bool)]) -> Vec<u8> {
     }
     write_stored(&mut w, &[], true);
     let mut out = w.finish();
-    out.extend_from_slice(&adler32(&all).to_be_bytes());
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
     out
 }
 
@@ -569,14 +744,19 @@ impl BitWriter {
     fn put(&mut self, bits: u32, n: u32) {
         self.buf |= (bits as u64) << self.cnt;
         self.cnt += n;
+        if self.cnt >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.cnt -= 32;
+        }
+    }
+
+    fn align_to_byte(&mut self) {
         while self.cnt >= 8 {
             self.out.push(self.buf as u8);
             self.buf >>= 8;
             self.cnt -= 8;
         }
-    }
-
-    fn align_to_byte(&mut self) {
         if self.cnt > 0 {
             self.out.push(self.buf as u8);
             self.buf = 0;
@@ -632,10 +812,13 @@ fn huffman_lengths(freq: &[u32], limit: u32) -> Vec<u8> {
 
     // Huffman tree over the sorted leaves (two-queue method); depth of every leaf.
     let n = used.len();
-    let mut weight: Vec<u64> = used.iter().map(|&(f, _)| f as u64).collect();
-    let mut parent = vec![usize::MAX; 2 * n - 1];
+    let mut weight = [0u64; 576];
+    let mut parent = [usize::MAX; 576];
+    let mut depth = [0u32; 576];
+    for (idx, &(f, _)) in used.iter().enumerate() {
+        weight[idx] = f as u64;
+    }
     let (mut leaf, mut node) = (0usize, n);
-    weight.resize(2 * n - 1, 0);
     for next in n..2 * n - 1 {
         let mut pick = || {
             if leaf < n && (node >= next || weight[leaf] <= weight[node]) {
@@ -652,7 +835,6 @@ fn huffman_lengths(freq: &[u32], limit: u32) -> Vec<u8> {
         parent[a] = next;
         parent[b] = next;
     }
-    let mut depth = vec![0u32; 2 * n - 1];
     for i in (0..2 * n - 2).rev() {
         depth[i] = depth[parent[i]] + 1;
     }
@@ -691,7 +873,7 @@ fn huffman_lengths(freq: &[u32], limit: u32) -> Vec<u8> {
 }
 
 /// Bit-reversed canonical codes for `lens`, ready for LSB-first output.
-fn canonical_codes(lens: &[u8]) -> Vec<u16> {
+fn canonical_codes<const N: usize>(lens: &[u8]) -> [u16; N] {
     let mut count = [0u32; 16];
     for &l in lens {
         count[l as usize] += 1;
@@ -703,17 +885,15 @@ fn canonical_codes(lens: &[u8]) -> Vec<u16> {
         code = (code + count[bits - 1]) << 1;
         next[bits] = code;
     }
-    lens.iter()
-        .map(|&l| {
-            if l == 0 {
-                0
-            } else {
-                let c = next[l as usize];
-                next[l as usize] += 1;
-                reverse_bits(c, l as u32) as u16
-            }
-        })
-        .collect()
+    let mut out = [0u16; N];
+    for (i, &l) in lens.iter().enumerate() {
+        if l != 0 {
+            let c = next[l as usize];
+            next[l as usize] += 1;
+            out[i] = reverse_bits(c, l as u32) as u16;
+        }
+    }
+    out
 }
 
 #[inline]
@@ -743,14 +923,12 @@ fn dist_symbol(dist: usize) -> usize {
 }
 
 const WSIZE: usize = 1 << 15;
-const WMASK: usize = WSIZE - 1;
-const HASH_BITS: u32 = 15;
 const NIL: u32 = u32::MAX;
 const MAX_MATCH: usize = 258;
 const MIN_MATCH: usize = 3;
-const MAX_CHAIN: usize = 128;
-const NICE_MATCH: usize = 128;
-const LAZY_LIMIT: usize = 32;
+const MAX_CHAIN: usize = 16;
+const NICE_MATCH: usize = 32;
+const LAZY_LIMIT: usize = 12;
 /// Symbols per block before the block is flushed with its own Huffman tables.
 const BLOCK_SYMBOLS: usize = 1 << 15;
 const MATCH_FLAG: u32 = 1 << 31;
@@ -760,6 +938,8 @@ struct Encoder<'a> {
     w: BitWriter,
     head: Vec<u32>,
     prev: Vec<u32>,
+    hash_shift: u32,
+    prev_mask: usize,
     /// Literal (`byte`) or match (`MATCH_FLAG | (len - 3) << 16 | (dist - 1)`).
     syms: Vec<u32>,
     /// First input byte covered by `syms`.
@@ -770,12 +950,22 @@ struct Encoder<'a> {
 
 impl<'a> Encoder<'a> {
     fn new(data: &'a [u8], w: BitWriter) -> Self {
+        let hash_bits: u32 = if data.len() <= 4096 {
+            12
+        } else if data.len() <= 16384 {
+            13
+        } else {
+            15
+        };
+        let prev_size = data.len().next_power_of_two().clamp(256, WSIZE);
         Self {
             data,
             w,
-            head: vec![NIL; 1 << HASH_BITS],
-            prev: vec![NIL; WSIZE],
-            syms: Vec::with_capacity(BLOCK_SYMBOLS),
+            head: vec![NIL; 1 << hash_bits],
+            prev: vec![NIL; prev_size],
+            hash_shift: 32 - hash_bits,
+            prev_mask: prev_size - 1,
+            syms: Vec::with_capacity(data.len().clamp(64, BLOCK_SYMBOLS)),
             block_start: 0,
             covered: 0,
         }
@@ -784,8 +974,8 @@ impl<'a> Encoder<'a> {
     #[inline]
     fn hash(&self, i: usize) -> usize {
         let d = self.data;
-        let v = (d[i] as u32) | (d[i + 1] as u32) << 8 | (d[i + 2] as u32) << 16;
-        (v.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
+        let v = (d[i] as u32) | ((d[i + 1] as u32) << 8) | ((d[i + 2] as u32) << 16);
+        (v.wrapping_mul(0x9e37_79b1) >> self.hash_shift) as usize
     }
 
     /// Insert position `i` into the hash chains; returns the previous chain head.
@@ -796,44 +986,90 @@ impl<'a> Encoder<'a> {
         }
         let h = self.hash(i);
         let old = self.head[h];
-        self.prev[i & WMASK] = old;
+        self.prev[i & self.prev_mask] = old;
         self.head[h] = i as u32;
         old
     }
 
     /// Longest match for position `i` along the chain starting at `cand`.
-    fn longest_match(&self, i: usize, mut cand: u32, prev_len: usize) -> (usize, usize) {
+    #[inline]
+    fn longest_match(
+        &self,
+        i: usize,
+        mut cand: u32,
+        prev_len: usize,
+        max_chain: usize,
+        nice: usize,
+    ) -> (usize, usize) {
         let d = self.data;
         let max_len = MAX_MATCH.min(d.len() - i);
         if max_len < MIN_MATCH {
             return (0, 0);
         }
-        let max_chain = if d.len() > 1_000_000 { 8 } else { MAX_CHAIN };
-        let nice = if d.len() > 1_000_000 { 32 } else { NICE_MATCH };
         let mut best = prev_len.max(MIN_MATCH - 1);
+        if best >= max_len {
+            return (0, 0);
+        }
         let mut best_dist = 0;
         let mut chain = 0;
+        let nice_cap = nice.min(max_len);
+        let i01 = u16::from_le_bytes([d[i], d[i + 1]]);
+        let mut best_end = u16::from_le_bytes([d[i + best - 1], d[i + best]]);
+        let window_limit = self.prev.len().min(WSIZE);
+
         while cand != NIL && chain < max_chain {
             let c = cand as usize;
-            // `prev` is a ring of WSIZE entries: a distance of WSIZE would read the slot that
-            // position `i` itself just overwrote.
-            if c >= i || i - c >= WSIZE {
+            if c >= i || i - c >= window_limit {
                 break;
             }
-            if best < max_len && d[c + best] == d[i + best] && d[c] == d[i] {
-                let mut l = 0;
-                while l < max_len && d[c + l] == d[i + l] {
-                    l += 1;
+            if best < max_len
+                && u16::from_le_bytes([d[c + best - 1], d[c + best]]) == best_end
+                && u16::from_le_bytes([d[c], d[c + 1]]) == i01
+            {
+                let mut l = 2usize;
+                while l + 8 <= max_len {
+                    let a = u64::from_le_bytes([
+                        d[c + l],
+                        d[c + l + 1],
+                        d[c + l + 2],
+                        d[c + l + 3],
+                        d[c + l + 4],
+                        d[c + l + 5],
+                        d[c + l + 6],
+                        d[c + l + 7],
+                    ]);
+                    let b = u64::from_le_bytes([
+                        d[i + l],
+                        d[i + l + 1],
+                        d[i + l + 2],
+                        d[i + l + 3],
+                        d[i + l + 4],
+                        d[i + l + 5],
+                        d[i + l + 6],
+                        d[i + l + 7],
+                    ]);
+                    let diff = a ^ b;
+                    if diff != 0 {
+                        l += (diff.trailing_zeros() / 8) as usize;
+                        break;
+                    }
+                    l += 8;
+                }
+                if l + 8 > max_len {
+                    while l < max_len && d[c + l] == d[i + l] {
+                        l += 1;
+                    }
                 }
                 if l > best {
                     best = l;
                     best_dist = i - c;
-                    if l >= nice.min(max_len) {
+                    if l >= nice_cap {
                         break;
                     }
+                    best_end = u16::from_le_bytes([d[i + best - 1], d[i + best]]);
                 }
             }
-            cand = self.prev[c & WMASK];
+            cand = self.prev[c & self.prev_mask];
             chain += 1;
         }
         if best_dist == 0 {
@@ -865,22 +1101,21 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// zlib-style lazy matching: a match found at `i - 1` is emitted only if the match at
-    /// `i` is not longer.
+    /// Greedy LZ77 on large buffers (`> 256 KB`), lazy matching on smaller streams.
     fn run(&mut self, last: bool) {
         let n = self.data.len();
-        if n > 1_000_000 {
+        if n > 256_000 {
             let mut i = 0;
             while i < n {
                 let cand = self.insert(i);
                 let (len, dist) = if cand != NIL {
-                    self.longest_match(i, cand, 0)
+                    self.longest_match(i, cand, 0, 8, 32)
                 } else {
                     (0, 0)
                 };
                 if len >= MIN_MATCH {
                     self.matched(len, dist);
-                    if len <= 8 {
+                    if len <= 6 {
                         for p in i + 1..i + len {
                             self.insert(p);
                         }
@@ -902,7 +1137,7 @@ impl<'a> Encoder<'a> {
             let cand = self.insert(i);
             let prev_len = pending.map_or(0, |p| p.0);
             let (len, dist) = if cand != NIL && prev_len < LAZY_LIMIT {
-                self.longest_match(i, cand, 0)
+                self.longest_match(i, cand, prev_len, MAX_CHAIN, NICE_MATCH)
             } else {
                 (0, 0)
             };
@@ -910,15 +1145,15 @@ impl<'a> Encoder<'a> {
                 Some((plen, pdist)) if len <= plen => {
                     // Emit the match that starts at i - 1; i is already hashed.
                     self.matched(plen, pdist);
-                    if plen <= 32 {
+                    if plen <= 16 {
                         for p in i + 1..i - 1 + plen {
                             self.insert(p);
                         }
                     } else {
-                        for p in i + 1..(i + 15).min(i - 1 + plen) {
+                        for p in i + 1..(i + 8).min(i - 1 + plen) {
                             self.insert(p);
                         }
-                        let tail = (i - 1 + plen).saturating_sub(2).max(i + 15);
+                        let tail = (i - 1 + plen).saturating_sub(2).max(i + 8);
                         for p in tail..i - 1 + plen {
                             self.insert(p);
                         }
@@ -982,9 +1217,10 @@ impl<'a> Encoder<'a> {
         let dist_lens = huffman_lengths(&dist_freq, 15);
         let hlit = 257.max(lit_lens.iter().rposition(|&l| l > 0).map_or(0, |p| p + 1));
         let hdist = 1.max(dist_lens.iter().rposition(|&l| l > 0).map_or(0, |p| p + 1));
-        let mut all = lit_lens[..hlit].to_vec();
-        all.extend_from_slice(&dist_lens[..hdist]);
-        let rle = rle_code_lengths(&all);
+        let mut all = [0u8; 286 + 30];
+        all[..hlit].copy_from_slice(&lit_lens[..hlit]);
+        all[hlit..hlit + hdist].copy_from_slice(&dist_lens[..hdist]);
+        let rle = rle_code_lengths(&all[..hlit + hdist]);
         let mut cl_freq = [0u32; 19];
         for &(sym, _) in &rle {
             cl_freq[sym as usize] += 1;
@@ -1002,8 +1238,7 @@ impl<'a> Encoder<'a> {
             .sum();
         let dyn_bits = 3 + 14 + 3 * hclen as u64 + rle_bits + cost(&lit_lens, &dist_lens);
 
-        let fixed_lit = fixed_lit_lengths();
-        let fixed_bits = 3 + cost(&fixed_lit[..286], &[5u8; 30]);
+        let fixed_bits = 3 + cost(&FIXED_LIT_LENS[..286], &[5u8; 30]);
         let chunks = raw.len().div_ceil(65535).max(1) as u64;
         let stored_bits = (raw.len() as u64 + 5 * chunks) * 8 + 7;
 
@@ -1012,9 +1247,9 @@ impl<'a> Encoder<'a> {
         } else if fixed_bits <= dyn_bits {
             self.w.put(last as u32, 1);
             self.w.put(1, 2);
-            let lc = canonical_codes(&fixed_lit);
-            let dc = canonical_codes(&[5u8; 30]);
-            self.write_symbols(&syms, &lc, &fixed_lit, &dc, &[5u8; 30]);
+            let lc = canonical_codes::<288>(&FIXED_LIT_LENS);
+            let dc = canonical_codes::<30>(&[5u8; 30]);
+            self.write_symbols(&syms, &lc, &FIXED_LIT_LENS, &dc, &[5u8; 30]);
         } else {
             let w = &mut self.w;
             w.put(last as u32, 1);
@@ -1025,13 +1260,16 @@ impl<'a> Encoder<'a> {
             for &i in &CL_ORDER[..hclen] {
                 w.put(cl_lens[i] as u32, 3);
             }
-            let clc = canonical_codes(&cl_lens);
+            let clc = canonical_codes::<19>(&cl_lens);
             for &(sym, extra) in &rle {
                 w.put(clc[sym as usize] as u32, cl_lens[sym as usize] as u32);
-                w.put(extra as u32, rle_extra_bits(sym));
+                let eb = rle_extra_bits(sym);
+                if eb > 0 {
+                    w.put(extra as u32, eb);
+                }
             }
-            let lc = canonical_codes(&lit_lens);
-            let dc = canonical_codes(&dist_lens);
+            let lc = canonical_codes::<286>(&lit_lens);
+            let dc = canonical_codes::<30>(&dist_lens);
             self.write_symbols(&syms, &lc, &lit_lens, &dc, &dist_lens);
         }
 
@@ -1050,17 +1288,24 @@ impl<'a> Encoder<'a> {
                 let len = ((s >> 16) & 0xff) as usize + MIN_MATCH;
                 let dist = (s & 0xffff) as usize + 1;
                 let ls = len_symbol(len);
-                w.put(lc[ls] as u32, ll[ls] as u32);
+                let mut code = lc[ls] as u32;
+                let mut bits = ll[ls] as u32;
                 let le = LEN_EXTRA[ls - 257] as u32;
                 if le > 0 {
-                    w.put((len - LEN_BASE[ls - 257] as usize) as u32, le);
+                    code |= ((len - LEN_BASE[ls - 257] as usize) as u32) << bits;
+                    bits += le;
                 }
+                w.put(code, bits);
+
                 let ds = dist_symbol(dist);
-                w.put(dc[ds] as u32, dl[ds] as u32);
+                let mut dcode = dc[ds] as u32;
+                let mut dbits = dl[ds] as u32;
                 let de = DIST_EXTRA[ds] as u32;
                 if de > 0 {
-                    w.put((dist - DIST_BASE[ds] as usize) as u32, de);
+                    dcode |= ((dist - DIST_BASE[ds] as usize) as u32) << dbits;
+                    dbits += de;
                 }
+                w.put(dcode, dbits);
             }
         }
         w.put(lc[256] as u32, ll[256] as u32);
@@ -1068,6 +1313,7 @@ impl<'a> Encoder<'a> {
 }
 
 /// Extra bits after a code-length symbol.
+#[inline]
 fn rle_extra_bits(sym: u8) -> u32 {
     match sym {
         16 => 2,
@@ -1080,7 +1326,7 @@ fn rle_extra_bits(sym: u8) -> u32 {
 /// Run-length code a sequence of code lengths with the code-length alphabet (0-15 literal,
 /// 16 = repeat previous 3-6, 17 = 3-10 zeros, 18 = 11-138 zeros).
 fn rle_code_lengths(lens: &[u8]) -> Vec<(u8, u8)> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(lens.len());
     let mut i = 0;
     while i < lens.len() {
         let l = lens[i];

@@ -3,12 +3,14 @@ mod glyphs;
 mod pdffonts;
 mod type1;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use ferritex_core::{
     decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes, ArrowKind, DashStyle,
-    GraphicFormat, LinkTarget, OutlineEntry, Scaled, VectorOp,
+    DecodedPngData, ExtractedPdfForm, GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry,
+    Scaled, VectorOp,
 };
 use ferritex_fonts::FontSystem;
 use ferritex_layout::{LayoutElement, ShippedPage};
@@ -73,27 +75,33 @@ fn write_pdf_inner(
     let mut next_xobj_num = 1u32;
 
     if let Some(v) = vfs {
+        let mut seen_assets: HashSet<&str> = HashSet::new();
+        let mut todo_assets: Vec<(String, Arc<[u8]>)> = Vec::new();
         for page in pages {
             for el in &page.elements {
                 if let LayoutElement::Image { asset_path, .. } = el {
-                    if xobj_map.contains_key(asset_path) {
-                        continue;
-                    }
-                    if let Some(bytes) = v.read_file(asset_path) {
-                        if let Some(info) = embed_xobject_asset(
-                            &bytes,
-                            next_xobj_num,
-                            &font_res_entries,
-                            &mut pdf,
-                            &mut offsets,
-                        ) {
-                            let _ = write!(xobj_res_entries, "/{} {} 0 R ", info.alias, info.obj_id);
-                            xobj_map.insert(asset_path.clone(), info);
-                            next_xobj_num += 1;
+                    if seen_assets.insert(asset_path.as_str()) {
+                        if let Some(bytes) = v.read_file(asset_path) {
+                            todo_assets.push((asset_path.clone(), bytes));
                         }
                     }
                 }
             }
+        }
+        let prepared = prepare_xobject_assets(&todo_assets);
+        for ((asset_path, bytes), prep_opt) in todo_assets.into_iter().zip(prepared) {
+            let Some(prep) = prep_opt else { continue };
+            let info = write_prepared_xobject(
+                prep,
+                &bytes,
+                next_xobj_num,
+                &font_res_entries,
+                &mut pdf,
+                &mut offsets,
+            );
+            let _ = write!(xobj_res_entries, "/{} {} 0 R ", info.alias, info.obj_id);
+            xobj_map.insert(asset_path, info);
+            next_xobj_num += 1;
         }
     }
 
@@ -151,6 +159,7 @@ fn write_pdf_inner(
         let bytes = build_page_content_stream(page, w_bp, h_bp, pf, &mut used, &xobj_map);
         streams.push((bytes, used));
     }
+    let packed_streams = compress_page_streams(&streams);
     let (font_ids, base14_id) = pf.write_fonts(&mut pdf, &mut offsets);
 
     // Emit Page + Content Stream + `/Annots` Link objects
@@ -160,7 +169,8 @@ fn write_pdf_inner(
 
         let w_bp = page.page_width.to_bp_f64();
         let h_bp = page.page_height.to_bp_f64();
-        let (stream_bytes, used_fonts) = &streams[p_idx];
+        let (_, used_fonts) = &streams[p_idx];
+        let packed = &packed_streams[p_idx];
         let mut font_res_entries = String::new();
         for &fi in used_fonts {
             let _ = write!(font_res_entries, "/{} {} 0 R ", pf.alias(fi), font_ids[fi]);
@@ -245,13 +255,12 @@ fn write_pdf_inner(
         pdf.extend_from_slice(page_dict.as_bytes());
 
         offsets[stream_obj_id] = pdf.len();
-        let packed = ferritex_core::zlib_compress(stream_bytes);
         let hdr = format!(
             "{stream_obj_id} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
             packed.len()
         );
         pdf.extend_from_slice(hdr.as_bytes());
-        pdf.extend_from_slice(&packed);
+        pdf.extend_from_slice(packed);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
@@ -331,9 +340,14 @@ fn write_pdf_inner(
     let xref_offset = pdf.len();
     let xref_hdr = format!("xref\n0 {}\n0000000000 65535 f \n", total_objs + 1);
     pdf.extend_from_slice(xref_hdr.as_bytes());
+    let mut row = *b"0000000000 00000 n \n";
     for &off in &offsets[1..] {
-        let row = format!("{off:010} 00000 n \n");
-        pdf.extend_from_slice(row.as_bytes());
+        let mut v = off;
+        for d in (0..10).rev() {
+            row[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        pdf.extend_from_slice(&row);
     }
 
     let trailer = format!(
@@ -344,6 +358,94 @@ fn write_pdf_inner(
     pdf
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_page_streams(streams: &[(Vec<u8>, BTreeSet<usize>)]) -> Vec<Vec<u8>> {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = streams.len().div_ceil(4).min(avail).min(8);
+    if workers <= 1 || streams.len() < 6 {
+        return streams
+            .iter()
+            .map(|(b, _)| ferritex_core::zlib_compress(b))
+            .collect();
+    }
+    let chunk = streams.len().div_ceil(workers);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = streams
+            .chunks(chunk)
+            .map(|c| {
+                sc.spawn(move || {
+                    c.iter()
+                        .map(|(b, _)| ferritex_core::zlib_compress(b))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("page stream compress thread"))
+            .collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compress_page_streams(streams: &[(Vec<u8>, BTreeSet<usize>)]) -> Vec<Vec<u8>> {
+    streams
+        .iter()
+        .map(|(b, _)| ferritex_core::zlib_compress(b))
+        .collect()
+}
+
+enum PreparedXObject {
+    Jpeg(GraphicMetadata),
+    Png(DecodedPngData),
+    Pdf(ExtractedPdfForm),
+}
+
+fn prepare_xobject_asset(bytes: &[u8]) -> Option<PreparedXObject> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_for_pdf(bytes).ok().map(PreparedXObject::Png);
+    }
+    let meta = inspect_graphic_bytes(bytes)?;
+    match meta.format {
+        GraphicFormat::Jpeg => Some(PreparedXObject::Jpeg(meta)),
+        GraphicFormat::Png => decode_png_for_pdf(bytes).ok().map(PreparedXObject::Png),
+        GraphicFormat::Pdf => extract_pdf_page_form(bytes).map(PreparedXObject::Pdf),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = assets.len().min(avail).min(8);
+    if workers <= 1 || assets.len() < 2 {
+        return assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect();
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<PreparedXObject>>> =
+        (0..assets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= assets.len() {
+                    break;
+                }
+                let prep = prepare_xobject_asset(&assets[i].1);
+                *results[i].lock().unwrap() = prep;
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
+    assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect()
+}
+
 struct EmbeddedXObjectInfo {
     alias: String,
     obj_id: usize,
@@ -351,18 +453,18 @@ struct EmbeddedXObjectInfo {
     form_bbox_bp: Option<[f64; 4]>,
 }
 
-fn embed_xobject_asset(
+fn write_prepared_xobject(
+    prep: PreparedXObject,
     bytes: &[u8],
     xobj_num: u32,
     font_res_entries: &str,
     pdf: &mut Vec<u8>,
     offsets: &mut Vec<usize>,
-) -> Option<EmbeddedXObjectInfo> {
-    let meta = inspect_graphic_bytes(bytes)?;
+) -> EmbeddedXObjectInfo {
     let alias = format!("Im{xobj_num}");
 
-    match meta.format {
-        GraphicFormat::Jpeg => {
+    match prep {
+        PreparedXObject::Jpeg(meta) => {
             let obj_id = offsets.len();
             offsets.push(pdf.len());
             let cs = match meta.color_components {
@@ -386,16 +488,13 @@ fn embed_xobject_asset(
             pdf.extend_from_slice(hdr.as_bytes());
             pdf.extend_from_slice(bytes);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
-            Some(EmbeddedXObjectInfo {
+            EmbeddedXObjectInfo {
                 alias,
                 obj_id,
                 form_bbox_bp: None,
-            })
+            }
         }
-        GraphicFormat::Png => {
-            // A PNG that fails to decode (corrupt, truncated, decompression bomb) is not
-            // embedded at all rather than embedded as garbage.
-            let png = decode_png_for_pdf(bytes).ok()?;
+        PreparedXObject::Png(png) => {
             let smask_ref = png.smask.as_ref().map(|m| {
                 let smask_id = offsets.len();
                 offsets.push(pdf.len());
@@ -422,14 +521,13 @@ fn embed_xobject_asset(
             write_png_image_object(
                 pdf, obj_id, png.width, png.height, &cs_spec, &extra, &png.color,
             );
-            Some(EmbeddedXObjectInfo {
+            EmbeddedXObjectInfo {
                 alias,
                 obj_id,
                 form_bbox_bp: None,
-            })
+            }
         }
-        GraphicFormat::Pdf => {
-            let form = extract_pdf_page_form(bytes)?;
+        PreparedXObject::Pdf(form) => {
             let obj_id = offsets.len();
             offsets.push(pdf.len());
             let [x0, y0, x1, y1] = form.bbox_bp;
@@ -440,11 +538,11 @@ fn embed_xobject_asset(
             pdf.extend_from_slice(hdr.as_bytes());
             pdf.extend_from_slice(&form.content_stream);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
-            Some(EmbeddedXObjectInfo {
+            EmbeddedXObjectInfo {
                 alias,
                 obj_id,
                 form_bbox_bp: Some(form.bbox_bp),
-            })
+            }
         }
     }
 }
@@ -548,7 +646,14 @@ fn build_page_content_stream(
                 let h_bp = height.to_bp_f64().max(0.25);
                 let y_bp = page_h_bp - top_y.to_bp_f64() - h_bp;
                 let w_bp = width.to_bp_f64().max(0.25);
-                let _ = write!(s, "{x_bp:.3} {y_bp:.3} {w_bp:.3} {h_bp:.3} re f\n");
+                push_f3(&mut s, x_bp);
+                s.push(' ');
+                push_f3(&mut s, y_bp);
+                s.push(' ');
+                push_f3(&mut s, w_bp);
+                s.push(' ');
+                push_f3(&mut s, h_bp);
+                s.push_str(" re f\n");
             }
             LayoutElement::Image {
                 x,
@@ -955,7 +1060,64 @@ fn push_pdf_rgb(out: &mut String, rgba: u32) {
     let r = ((rgba >> 24) & 0xff) as f64 / 255.0;
     let g = ((rgba >> 16) & 0xff) as f64 / 255.0;
     let b = ((rgba >> 8) & 0xff) as f64 / 255.0;
-    let _ = writeln!(out, "{r:.3} {g:.3} {b:.3} rg {r:.3} {g:.3} {b:.3} RG");
+    push_f3(out, r);
+    out.push(' ');
+    push_f3(out, g);
+    out.push(' ');
+    push_f3(out, b);
+    out.push_str(" rg ");
+    push_f3(out, r);
+    out.push(' ');
+    push_f3(out, g);
+    out.push(' ');
+    push_f3(out, b);
+    out.push_str(" RG\n");
+}
+
+#[inline]
+pub(crate) fn push_u64(s: &mut String, mut n: u64) {
+    if n == 0 {
+        s.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    s.push_str(core::str::from_utf8(&buf[pos..]).unwrap());
+}
+
+#[inline]
+pub(crate) fn push_i64(s: &mut String, n: i64) {
+    if n < 0 {
+        s.push('-');
+        push_u64(s, n.unsigned_abs());
+    } else {
+        push_u64(s, n as u64);
+    }
+}
+
+#[inline]
+pub(crate) fn push_f3(s: &mut String, v: f64) {
+    if !v.is_finite() || v.abs() > 1e12 {
+        let _ = write!(s, "{v:.3}");
+        return;
+    }
+    let mut scaled = (v * 1000.0).round() as i64;
+    if scaled < 0 {
+        s.push('-');
+        scaled = -scaled;
+    }
+    let u = scaled as u64;
+    push_u64(s, u / 1000);
+    let frac = (u % 1000) as usize;
+    s.push('.');
+    s.push((b'0' + (frac / 100) as u8) as char);
+    s.push((b'0' + ((frac / 10) % 10) as u8) as char);
+    s.push((b'0' + (frac % 10) as u8) as char);
 }
 
 fn win_ansi_byte(ch: char) -> Option<u8> {

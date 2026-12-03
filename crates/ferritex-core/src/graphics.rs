@@ -386,9 +386,11 @@ fn png_passes(p: &ParsedPng) -> Vec<(u64, u64, u64, u64, u64, u64)> {
         .collect()
 }
 
-/// Inflate (with the exact expected size as cap, verifying Adler-32), unfilter and, for
-/// Adam7 images, deinterlace. Returns `height` rows of `row_bytes(width)` packed samples.
-fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
+/// Inflate `p.idat` with the exact expected size cap and Adler-32 verification.
+fn png_inflate_idat(
+    p: &ParsedPng,
+    passes: &[(u64, u64, u64, u64, u64, u64)],
+) -> Result<Vec<u8>, String> {
     let full_row = p.row_bytes(p.width as u64);
     let out_len = full_row * p.height as u64;
     if out_len > MAX_PNG_PIXEL_BYTES {
@@ -397,7 +399,6 @@ fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
             p.width, p.height
         ));
     }
-    let passes = png_passes(p);
     let expected: u64 = passes
         .iter()
         .map(|&(.., pw, ph)| ph * (1 + p.row_bytes(pw)))
@@ -410,9 +411,37 @@ fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
     if (raw.len() as u64) < expected {
         return Err("PNG image data is truncated".into());
     }
+    Ok(raw)
+}
+
+/// Inflate (with the exact expected size as cap, verifying Adler-32), unfilter and, for
+/// Adam7 images, deinterlace. Returns `height` rows of `row_bytes(width)` packed samples.
+fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
+    let passes = png_passes(p);
+    let raw = png_inflate_idat(p, &passes)?;
+    let full_row = p.row_bytes(p.width as u64) as usize;
+    let out_len = full_row * p.height as usize;
     let bpp = (p.bits_per_pixel() / 8).max(1) as usize;
-    let full_row = full_row as usize;
-    let mut out = vec![0u8; out_len as usize];
+    if !p.interlaced {
+        let mut out = vec![0u8; out_len];
+        let mut src = 0usize;
+        for j in 0..p.height as usize {
+            let filter = raw[src];
+            let raw_row = &raw[src + 1..src + 1 + full_row];
+            src += 1 + full_row;
+            if j == 0 {
+                let zero = vec![0u8; full_row];
+                unfilter_row_into(filter, raw_row, &mut out[..full_row], &zero, bpp)?;
+            } else {
+                let (before, rest) = out.split_at_mut(j * full_row);
+                let prev = &before[(j - 1) * full_row..j * full_row];
+                let dst = &mut rest[..full_row];
+                unfilter_row_into(filter, raw_row, dst, prev, bpp)?;
+            }
+        }
+        return Ok(out);
+    }
+    let mut out = vec![0u8; out_len];
     let mut src = 0usize;
     for &(x0, y0, dx, dy, pw, ph) in &passes {
         let rb = p.row_bytes(pw) as usize;
@@ -420,16 +449,12 @@ fn png_decode_pixels(p: &ParsedPng) -> Result<Vec<u8>, String> {
         let mut cur = vec![0u8; rb];
         for j in 0..ph as usize {
             let filter = raw[src];
-            cur.copy_from_slice(&raw[src + 1..src + 1 + rb]);
+            let raw_row = &raw[src + 1..src + 1 + rb];
             src += 1 + rb;
-            unfilter_row(filter, &mut cur, &prev, bpp)?;
-            if !p.interlaced {
-                out[j * full_row..(j + 1) * full_row].copy_from_slice(&cur);
-            } else {
-                let y = (y0 + j as u64 * dy) as usize;
-                let row = &mut out[y * full_row..(y + 1) * full_row];
-                scatter_pass_row(p, &cur, row, x0, dx, pw);
-            }
+            unfilter_row_into(filter, raw_row, &mut cur, &prev, bpp)?;
+            let y = (y0 + j as u64 * dy) as usize;
+            let row = &mut out[y * full_row..(y + 1) * full_row];
+            scatter_pass_row(p, &cur, row, x0, dx, pw);
             core::mem::swap(&mut prev, &mut cur);
         }
     }
@@ -457,33 +482,41 @@ fn scatter_pass_row(p: &ParsedPng, src: &[u8], dst: &mut [u8], x0: u64, dx: u64,
     }
 }
 
-fn unfilter_row(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), String> {
+fn unfilter_row_into(
+    filter: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    prev: &[u8],
+    bpp: usize,
+) -> Result<(), String> {
+    let head = bpp.min(src.len());
     match filter {
-        0 => {}
+        0 => dst.copy_from_slice(src),
         1 => {
-            for i in bpp..cur.len() {
-                cur[i] = cur[i].wrapping_add(cur[i - bpp]);
+            dst[..head].copy_from_slice(&src[..head]);
+            for i in head..src.len() {
+                dst[i] = src[i].wrapping_add(dst[i - bpp]);
             }
         }
         2 => {
-            for (c, &b) in cur.iter_mut().zip(prev) {
-                *c = c.wrapping_add(b);
+            for ((d, &s), &b) in dst.iter_mut().zip(src).zip(prev) {
+                *d = s.wrapping_add(b);
             }
         }
         3 => {
-            for i in 0..cur.len() {
-                let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                cur[i] = cur[i].wrapping_add(((a as u16 + prev[i] as u16) / 2) as u8);
+            for i in 0..head {
+                dst[i] = src[i].wrapping_add(prev[i] >> 1);
+            }
+            for i in head..src.len() {
+                dst[i] = src[i].wrapping_add(((dst[i - bpp] as u16 + prev[i] as u16) >> 1) as u8);
             }
         }
         4 => {
-            for i in 0..cur.len() {
-                let (a, c) = if i >= bpp {
-                    (cur[i - bpp], prev[i - bpp])
-                } else {
-                    (0, 0)
-                };
-                cur[i] = cur[i].wrapping_add(paeth_predictor(a, prev[i], c));
+            for i in 0..head {
+                dst[i] = src[i].wrapping_add(prev[i]);
+            }
+            for i in head..src.len() {
+                dst[i] = src[i].wrapping_add(paeth_predictor(dst[i - bpp], prev[i], prev[i - bpp]));
             }
         }
         other => return Err(format!("invalid PNG filter type {other}")),
@@ -491,17 +524,24 @@ fn unfilter_row(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(
     Ok(())
 }
 
-/// PNG-filter `height` rows of `row_bytes` (adaptive per-row choice, minimum sum of absolute
-/// differences heuristic) for a `/Predictor 15` stream.
+#[cfg(test)]
+fn unfilter_row(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), String> {
+    let src = cur.to_vec();
+    unfilter_row_into(filter, &src, cur, prev, bpp)
+}
+
+/// PNG-filter `height` rows of `row_bytes` (adaptive per-row choice on small images, Sub filter
+/// on large images) for a `/Predictor 15` stream.
 fn png_filter_rows(pixels: &[u8], row_bytes: usize, height: usize, bpp: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(height * (row_bytes + 1));
-    if pixels.len() > 1_000_000 {
+    if pixels.len() > 256_000 {
+        let head = bpp.min(row_bytes);
         for y in 0..height {
             let cur = &pixels[y * row_bytes..(y + 1) * row_bytes];
             out.push(1u8);
-            for i in 0..row_bytes {
-                let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                out.push(cur[i].wrapping_sub(a));
+            out.extend_from_slice(&cur[..head]);
+            for i in head..row_bytes {
+                out.push(cur[i].wrapping_sub(cur[i - bpp]));
             }
         }
         return out;
@@ -560,6 +600,83 @@ fn encode_samples(pixels: &[u8], width: u32, height: u32, colors: u8, bpc: u8) -
     }
 }
 
+/// Stream-decode a large non-interlaced alpha PNG (`color_type` 4 or 6) row by row in L1 cache:
+/// unfilter each row, split color and alpha, and Sub-filter both directly into their output
+/// buffers without allocating intermediate whole-image `pixels`, `color` or `alpha` buffers.
+fn decode_large_alpha_png_streaming(p: &ParsedPng) -> Result<(PdfImageData, PdfImageData), String> {
+    let passes = [(0u64, 0u64, 1u64, 1u64, p.width as u64, p.height as u64)];
+    let raw = png_inflate_idat(p, &passes)?;
+    let (w, h, bd, ct) = (p.width as usize, p.height as usize, p.bit_depth, p.color_type);
+    let colors = if ct == 6 { 3usize } else { 1 };
+    let sample = bd as usize / 8;
+    let bpp = (colors + 1) * sample;
+    let rb = w * bpp;
+    let color_bpp = colors * sample;
+    let color_rb = w * color_bpp;
+    let alpha_rb = w * sample;
+
+    let mut filtered_color = Vec::with_capacity(h * (1 + color_rb));
+    let mut filtered_alpha = Vec::with_capacity(h * (1 + alpha_rb));
+    let mut prev = vec![0u8; rb];
+    let mut cur = vec![0u8; rb];
+    let mut src = 0usize;
+
+    for _ in 0..h {
+        let filter = raw[src];
+        let raw_row = &raw[src + 1..src + 1 + rb];
+        src += 1 + rb;
+        unfilter_row_into(filter, raw_row, &mut cur, &prev, bpp)?;
+
+        filtered_color.push(1u8);
+        filtered_alpha.push(1u8);
+        if ct == 6 && sample == 1 {
+            let (mut pr, mut pg, mut pb, mut pa) = (0u8, 0u8, 0u8, 0u8);
+            for px in cur.chunks_exact(4) {
+                let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+                filtered_color.extend_from_slice(&[
+                    r.wrapping_sub(pr),
+                    g.wrapping_sub(pg),
+                    b.wrapping_sub(pb),
+                ]);
+                filtered_alpha.push(a.wrapping_sub(pa));
+                (pr, pg, pb, pa) = (r, g, b, a);
+            }
+        } else {
+            let mut prev_c = [0u8; 6];
+            let mut prev_a = [0u8; 2];
+            for px in cur.chunks_exact(bpp) {
+                let c_part = &px[..color_bpp];
+                let a_part = &px[color_bpp..];
+                for k in 0..color_bpp {
+                    filtered_color.push(c_part[k].wrapping_sub(prev_c[k]));
+                    prev_c[k] = c_part[k];
+                }
+                for k in 0..sample {
+                    filtered_alpha.push(a_part[k].wrapping_sub(prev_a[k]));
+                    prev_a[k] = a_part[k];
+                }
+            }
+        }
+        core::mem::swap(&mut prev, &mut cur);
+    }
+    drop(raw);
+
+    let smask = PdfImageData {
+        bits_per_component: bd,
+        colors: 1,
+        zlib: crate::zlib::zlib_compress(&filtered_alpha),
+        png_predictor: true,
+    };
+    drop(filtered_alpha);
+    let color = PdfImageData {
+        bits_per_component: bd,
+        colors: colors as u8,
+        zlib: crate::zlib::zlib_compress(&filtered_color),
+        png_predictor: true,
+    };
+    Ok((color, smask))
+}
+
 /// Decode and validate a PNG and prepare it for a PDF image XObject.
 ///
 /// Every PNG is inflated (output capped at the size implied by `IHDR`, Adler-32 checked) and
@@ -569,8 +686,58 @@ fn encode_samples(pixels: &[u8], width: u32, height: u32, colors: u8, bpc: u8) -
 /// `/SMask`. Re-encoded data is compressed with [`crate::zlib::zlib_compress`].
 pub fn decode_png_for_pdf(bytes: &[u8]) -> Result<DecodedPngData, String> {
     let mut png = parse_png(bytes, true)?;
-    let pixels = png_decode_pixels(&png)?;
     let (w, h, bd, ct) = (png.width, png.height, png.bit_depth, png.color_type);
+
+    // Fast path 1: non-interlaced PNG without alpha or tRNS keeps its original IDAT stream;
+    // inflate + check row filter bytes (`<= 4`) without allocating or unfiltering pixel rows.
+    if !png.interlaced && png.trns.is_none() && !matches!(ct, 4 | 6) {
+        let passes = [(0u64, 0u64, 1u64, 1u64, w as u64, h as u64)];
+        let raw = png_inflate_idat(&png, &passes)?;
+        let stride = 1 + png.row_bytes(w as u64) as usize;
+        for j in 0..h as usize {
+            let filter = raw[j * stride];
+            if filter > 4 {
+                return Err(format!("invalid PNG filter type {filter}"));
+            }
+        }
+        drop(raw);
+        let colors = if ct == 2 { 3u8 } else { 1 };
+        return Ok(DecodedPngData {
+            width: w,
+            height: h,
+            bit_depth: bd,
+            color_type: ct,
+            interlaced: false,
+            palette: png.palette.take(),
+            color: PdfImageData {
+                bits_per_component: bd,
+                colors,
+                zlib: core::mem::take(&mut png.idat),
+                png_predictor: true,
+            },
+            smask: None,
+        });
+    }
+
+    // Fast path 2: large non-interlaced RGBA / Gray+Alpha PNG streamed row-by-row in L1 cache.
+    if !png.interlaced
+        && matches!(ct, 4 | 6)
+        && (w as u64) * (h as u64) * png.channels() * (bd as u64 / 8) > 256_000
+    {
+        let (color, smask) = decode_large_alpha_png_streaming(&png)?;
+        return Ok(DecodedPngData {
+            width: w,
+            height: h,
+            bit_depth: bd,
+            color_type: ct,
+            interlaced: false,
+            palette: png.palette.take(),
+            color,
+            smask: Some(smask),
+        });
+    }
+
+    let pixels = png_decode_pixels(&png)?;
     let mut smask = None;
 
     let color = match ct {
@@ -750,10 +917,9 @@ fn parse_jpeg_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
 }
 
 fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
-    let text = String::from_utf8_lossy(bytes);
-    let bbox = parse_pdf_box(&text, "/CropBox")
-        .or_else(|| parse_pdf_box(&text, "/MediaBox"))
-        .or_else(|| parse_pdf_box(&text, "/BBox"))
+    let bbox = parse_pdf_box_bytes(bytes, b"/CropBox")
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/MediaBox"))
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
     let w_bp = (bbox[2] - bbox[0]).abs().max(1.0);
     let h_bp = (bbox[3] - bbox[1]).abs().max(1.0);
@@ -763,10 +929,13 @@ fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
 
     let mut pages = 0u32;
     let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find("/Type") {
-        let idx = search_from + rel + 5;
-        let rest = text[idx..].trim_start();
-        if rest.starts_with("/Page") && !rest.starts_with("/Pages") {
+    while let Some(rel) = find_subslice(&bytes[search_from..], b"/Type") {
+        let mut idx = search_from + rel + 5;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let rest = &bytes[idx..];
+        if rest.starts_with(b"/Page") && !rest.starts_with(b"/Pages") {
             pages += 1;
         }
         search_from = idx;
@@ -786,33 +955,36 @@ fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
     })
 }
 
-fn parse_pdf_box(text: &str, key: &str) -> Option<[f64; 4]> {
-    let idx = text.find(key)?;
-    let after = &text[idx + key.len()..];
-    let open = after.find('[')?;
-    let close = after[open + 1..].find(']')?;
-    let nums: Vec<f64> = after[open + 1..open + 1 + close]
-        .split_whitespace()
-        .filter_map(|t| t.parse::<f64>().ok())
-        .collect();
-    if nums.len() >= 4 {
-        Some([nums[0], nums[1], nums[2], nums[3]])
-    } else {
-        None
+fn parse_pdf_box_bytes(bytes: &[u8], key: &[u8]) -> Option<[f64; 4]> {
+    let idx = find_subslice(bytes, key)?;
+    let after = &bytes[idx + key.len()..];
+    let open = after.iter().position(|&b| b == b'[')?;
+    let close = after[open + 1..].iter().position(|&b| b == b']')?;
+    let body = core::str::from_utf8(&after[open + 1..open + 1 + close]).ok()?;
+    let mut nums = [0.0f64; 4];
+    let mut count = 0usize;
+    for tok in body.split_ascii_whitespace() {
+        if let Ok(v) = tok.parse::<f64>() {
+            nums[count] = v;
+            count += 1;
+            if count == 4 {
+                return Some(nums);
+            }
+        }
     }
+    None
 }
 
 /// Extract the first vector page stream and `/MediaBox` of a standalone `.pdf` plot so it can be
 /// embedded as a native PDF 1.7 `/Subtype /Form` XObject (`\includegraphics{plot.pdf}`).
 pub fn extract_pdf_page_form(bytes: &[u8]) -> Option<ExtractedPdfForm> {
-    let text = String::from_utf8_lossy(bytes);
-    let bbox_bp = parse_pdf_box(&text, "/CropBox")
-        .or_else(|| parse_pdf_box(&text, "/MediaBox"))
-        .or_else(|| parse_pdf_box(&text, "/BBox"))
+    let bbox_bp = parse_pdf_box_bytes(bytes, b"/CropBox")
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/MediaBox"))
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
 
     // Locate page `/Contents N 0 R` if present, otherwise pick the first non-metadata stream
-    let target_obj_prefix = find_contents_obj_id(&text).map(|id| format!("{id} 0 obj"));
+    let target_obj_prefix = find_contents_obj_id_bytes(bytes).map(|id| format!("{id} 0 obj"));
 
     let mut pos = 0usize;
     while let Some(obj_rel) = find_subslice(&bytes[pos..], b" 0 obj") {
@@ -840,7 +1012,7 @@ pub fn extract_pdf_page_form(bytes: &[u8]) -> Option<ExtractedPdfForm> {
 
         if matches_target {
             if let Some(s_rel) = find_subslice(obj_body, b"stream") {
-                let dict_part = String::from_utf8_lossy(&obj_body[..s_rel]);
+                let dict_bytes = &obj_body[..s_rel];
                 let mut data_start = s_rel + 6;
                 if obj_body.get(data_start) == Some(&b'\r') {
                     data_start += 1;
@@ -855,7 +1027,7 @@ pub fn extract_pdf_page_form(bytes: &[u8]) -> Option<ExtractedPdfForm> {
                     } else if raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
                         raw_stream = &raw_stream[..raw_stream.len() - 1];
                     }
-                    let decoded = if dict_part.contains("/FlateDecode") {
+                    let decoded = if find_subslice(dict_bytes, b"/FlateDecode").is_some() {
                         zlib_decompress(raw_stream)?
                     } else {
                         raw_stream.to_vec()
@@ -873,11 +1045,23 @@ pub fn extract_pdf_page_form(bytes: &[u8]) -> Option<ExtractedPdfForm> {
     None
 }
 
-fn find_contents_obj_id(text: &str) -> Option<u32> {
-    let idx = text.find("/Contents")?;
-    let rest = text[idx + 9..].trim_start();
-    let rest = rest.strip_prefix('[').unwrap_or(rest).trim_start();
-    let mut parts = rest.split_whitespace();
+fn find_contents_obj_id_bytes(bytes: &[u8]) -> Option<u32> {
+    let idx = find_subslice(bytes, b"/Contents")?;
+    let mut i = idx + 9;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'[') {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    let window = &bytes[i..bytes.len().min(i + 64)];
+    let s = core::str::from_utf8(window).unwrap_or_else(|e| {
+        core::str::from_utf8(&window[..e.valid_up_to()]).unwrap_or("")
+    });
+    let mut parts = s.split_ascii_whitespace();
     let id = parts.next()?.parse::<u32>().ok()?;
     let gen = parts.next()?;
     let r = parts.next()?;
@@ -888,11 +1072,22 @@ fn find_contents_obj_id(text: &str) -> Option<u32> {
     }
 }
 
+#[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let (&first, rest) = needle.split_first()?;
+    if haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let end = haystack.len() - needle.len() + 1;
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..end].iter().position(|&b| b == first) {
+        let idx = pos + rel;
+        if &haystack[idx + 1..idx + needle.len()] == rest {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 /// Pure-Rust Base64 encoder for embedding PNG/JPEG previews directly into SVG `data:` URIs.

@@ -94,7 +94,7 @@ impl LineView<'_> {
     fn at_reduced(&self, p: usize, eqtb: &Eqtb) -> Option<(char, usize)> {
         let (mut c, mut q) = self.at(p)?;
         loop {
-            if (c as u32) < 128 && eqtb.catcode(c) == CatCode::Superscript {
+            if (c as u32) < 128 && eqtb.catcode_ascii(c as u8) == CatCode::Superscript {
                 if let Some((c2, q2)) = self.at(q) {
                     if c2 == c {
                         if let Some((c3, q3)) = self.at(q2) {
@@ -203,7 +203,9 @@ impl InputFrame {
                 *force_eof = true;
                 true
             }
-            InputFrame::Tokens { .. } | InputFrame::Macro { .. } | InputFrame::Backed { .. } => false,
+            InputFrame::Tokens { .. } | InputFrame::Macro { .. } | InputFrame::Backed { .. } => {
+                false
+            }
         }
     }
 
@@ -214,7 +216,13 @@ impl InputFrame {
         match self {
             InputFrame::Tokens { tokens, cursor } => *cursor >= tokens.len(),
             InputFrame::Backed { done, .. } => *done,
-            InputFrame::Macro { def, args, pos, in_arg, .. } => {
+            InputFrame::Macro {
+                def,
+                args,
+                pos,
+                in_arg,
+                ..
+            } => {
                 *pos >= def.body.len()
                     && in_arg.map_or(true, |(a, i)| i >= args[a as usize].len())
             }
@@ -228,17 +236,19 @@ impl InputFrame {
         match self {
             InputFrame::Tokens { tokens, .. } => tokens.len(),
             InputFrame::Backed { .. } => 1,
-            InputFrame::Macro { def, args, .. } => def.body.len() + args.iter().map(Vec::len).sum::<usize>(),
+            InputFrame::Macro { def, args, .. } => {
+                def.body.len() + args.iter().map(Vec::len).sum::<usize>()
+            }
             InputFrame::Source { .. } => 0,
         }
     }
 
     /// Read next raw token dynamically consulting `eqtb`'s live `\catcode` table and
-    /// `\endlinechar`, following tex.web §343-§357: a line is read at a time with trailing
-    /// blanks removed and the `\endlinechar` appended *when the line is read* (§362); a
-    /// character of category 5 (end of line) or 14 (comment) ends the line; `^^`
-    /// notation is reduced (§352/§355). Also handles UTF-8 and the active-byte UTF-8 mode
-    /// of `utf8.def`.
+    /// `\endlinechar`, following tex.web §343-§357.
+    ///
+    /// Marked `#[inline]` with the line-scanner in `next_source_token` so the `Tokens`,
+    /// `Backed` and `Macro` fast paths inline directly into `TexVm::next_raw_token`.
+    #[inline]
     pub fn next_raw_token(
         &mut self,
         eqtb: &Eqtb,
@@ -247,13 +257,9 @@ impl InputFrame {
     ) -> Option<Token> {
         match self {
             InputFrame::Tokens { tokens, cursor } => {
-                if *cursor < tokens.len() {
-                    let t = tokens[*cursor];
-                    *cursor += 1;
-                    Some(t)
-                } else {
-                    None
-                }
+                let &t = tokens.get(*cursor)?;
+                *cursor += 1;
+                Some(t)
             }
             InputFrame::Backed { tok, done } => {
                 if *done {
@@ -263,7 +269,13 @@ impl InputFrame {
                     Some(*tok)
                 }
             }
-            InputFrame::Macro { def, args, pos, in_arg, span } => loop {
+            InputFrame::Macro {
+                def,
+                args,
+                pos,
+                in_arg,
+                span,
+            } => loop {
                 if let Some((a, i)) = in_arg {
                     let arg = &args[*a as usize];
                     if *i < arg.len() {
@@ -294,185 +306,306 @@ impl InputFrame {
                 force_eof,
                 snippet,
                 ..
-            } => {
-                let len = bytes.len();
-                loop {
-                    if *limit != NO_LINE && *pos > *limit {
-                        // The position was moved by a raw reader (verbatim, `\verb`).
-                        if *pos < *next_line {
-                            *pos = *limit; // still inside the removed trailing blanks
-                        } else {
-                            *limit = NO_LINE; // read the line that starts there
-                        }
-                    }
-                    if *limit == NO_LINE {
-                        // §362 Read next line of file into buffer.
-                        if *pos >= len {
-                            return None;
-                        }
-                        let start = *pos;
-                        let mut e = start;
-                        while e < len && bytes[e] != b'\n' && bytes[e] != b'\r' {
-                            e += 1;
-                        }
-                        let mut next = e;
-                        if next < len {
-                            next += if bytes[next] == b'\r' && next + 1 < len && bytes[next + 1] == b'\n' {
-                                2
-                            } else {
-                                1
-                            };
-                        }
-                        let mut l = e;
-                        while l > start && (bytes[l - 1] == b' ' || bytes[l - 1] == b'\t') {
-                            l -= 1;
-                        }
-                        *limit = l;
-                        *next_line = next;
-                        let elc = eqtb.count(CountReg::ENDLINE_CHAR);
-                        *eol = if *snippet && e == len {
-                            None
-                        } else {
-                            (0..=255).contains(&elc).then(|| (elc as u8) as char)
-                        };
-                    }
+            } => next_source_token(
+                *file_id,
+                bytes,
+                pos,
+                line,
+                state,
+                limit,
+                next_line,
+                eol,
+                *force_eof,
+                *snippet,
+                eqtb,
+                interner,
+                par_cs,
+            ),
+        }
+    }
+}
 
-                    let token_start = *pos as u32;
-                    // `utf8.def` emulation: a UTF-8 lead byte made active is a token by itself.
-                    if *pos < *limit {
-                        let b0 = bytes[*pos];
-                        if (0xc2..=0xf4).contains(&b0) && eqtb.catcode(b0 as char) == CatCode::Active {
-                            *pos += 1;
-                            *state = ScannerState::MidLine;
-                            let span = SourceSpan::new(*file_id, token_start, *pos as u32, *line);
-                            return Some(Token::new(
-                                TokenKind::Char {
-                                    ch: b0 as char,
-                                    cat: CatCode::Active,
-                                },
-                                span,
-                            ));
-                        }
-                    }
+#[allow(clippy::too_many_arguments)]
+fn next_source_token(
+    file_id: FileId,
+    bytes: &[u8],
+    pos: &mut usize,
+    line: &mut u32,
+    state: &mut ScannerState,
+    limit: &mut usize,
+    next_line: &mut usize,
+    eol: &mut Option<char>,
+    force_eof: bool,
+    snippet: bool,
+    eqtb: &Eqtb,
+    interner: &mut SymbolInterner,
+    par_cs: ferritex_core::CsId,
+) -> Option<Token> {
+    let len = bytes.len();
+    loop {
+        if *limit != NO_LINE && *pos > *limit {
+            // The position was moved by a raw reader (verbatim, `\verb`).
+            if *pos < *next_line {
+                *pos = *limit; // still inside the removed trailing blanks
+            } else {
+                *limit = NO_LINE; // read the line that starts there
+            }
+        }
+        if *limit == NO_LINE {
+            // §362 Read next line of file into buffer.
+            if *pos >= len {
+                return None;
+            }
+            let start = *pos;
+            let mut e = start;
+            while e < len && bytes[e] != b'\n' && bytes[e] != b'\r' {
+                e += 1;
+            }
+            let mut next = e;
+            if next < len {
+                next += if bytes[next] == b'\r' && next + 1 < len && bytes[next + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+            }
+            let mut l = e;
+            while l > start && (bytes[l - 1] == b' ' || bytes[l - 1] == b'\t') {
+                l -= 1;
+            }
+            *limit = l;
+            *next_line = next;
+            let elc = eqtb.count(CountReg::ENDLINE_CHAR);
+            *eol = if snippet && e == len {
+                None
+            } else {
+                (0..=255).contains(&elc).then(|| (elc as u8) as char)
+            };
+        }
 
-                    let view = LineView {
-                        bytes: &bytes[..],
-                        limit: *limit,
-                        eol: *eol,
-                    };
-                    let Some((ch, q)) = view.at_reduced(*pos, eqtb) else {
-                        // §343: the line is used up; state := new_line, next line.
-                        if *force_eof {
-                            *limit = NO_LINE;
-                            *pos = len;
-                            return None;
-                        }
-                        *pos = *next_line;
+        let cur_limit = *limit;
+        let token_start = *pos as u32;
+
+        let (ch, q, cat) = if *pos < cur_limit && bytes[*pos] < 0x80 {
+            let b0 = bytes[*pos];
+            let c0 = eqtb.catcode_ascii(b0);
+            if c0 != CatCode::Superscript {
+                (b0 as char, *pos + 1, c0)
+            } else {
+                let view = LineView {
+                    bytes,
+                    limit: cur_limit,
+                    eol: *eol,
+                };
+                let Some((c, q_red)) = view.at_reduced(*pos, eqtb) else {
+                    if force_eof {
                         *limit = NO_LINE;
-                        *line += 1;
-                        *state = ScannerState::NewLine;
-                        continue;
-                    };
-                    let cur_limit = *limit;
-                    // Commit the position (past the end-of-line character if it was read).
-                    let advance = |pos: &mut usize, eol: &mut Option<char>, q: usize| {
-                        if q > cur_limit {
-                            *pos = cur_limit;
-                            *eol = None;
+                        *pos = len;
+                        return None;
+                    }
+                    *pos = *next_line;
+                    *limit = NO_LINE;
+                    *line += 1;
+                    *state = ScannerState::NewLine;
+                    continue;
+                };
+                (c, q_red, eqtb.catcode(c))
+            }
+        } else {
+            // `utf8.def` emulation: a UTF-8 lead byte made active is a token by itself.
+            if *pos < cur_limit {
+                let b0 = bytes[*pos];
+                if (0xc2..=0xf4).contains(&b0) && eqtb.catcode_ascii(b0) == CatCode::Active {
+                    *pos += 1;
+                    *state = ScannerState::MidLine;
+                    let span = SourceSpan::new(file_id, token_start, *pos as u32, *line);
+                    return Some(Token::new(
+                        TokenKind::Char {
+                            ch: b0 as char,
+                            cat: CatCode::Active,
+                        },
+                        span,
+                    ));
+                }
+            }
+            let view = LineView {
+                bytes,
+                limit: cur_limit,
+                eol: *eol,
+            };
+            let Some((c, q_red)) = view.at_reduced(*pos, eqtb) else {
+                // §343: the line is used up; state := new_line, next line.
+                if force_eof {
+                    *limit = NO_LINE;
+                    *pos = len;
+                    return None;
+                }
+                *pos = *next_line;
+                *limit = NO_LINE;
+                *line += 1;
+                *state = ScannerState::NewLine;
+                continue;
+            };
+            (c, q_red, eqtb.catcode(c))
+        };
+
+        // Commit the position (past the end-of-line character if it was read).
+        let advance = |pos: &mut usize, eol: &mut Option<char>, q: usize| {
+            if q > cur_limit {
+                *pos = cur_limit;
+                *eol = None;
+            } else {
+                *pos = q;
+            }
+        };
+        let span = SourceSpan::new(file_id, token_start, q.min(len) as u32, *line);
+        match cat {
+            CatCode::Ignored | CatCode::Invalid => {
+                advance(pos, eol, q);
+                continue;
+            }
+            CatCode::Comment => {
+                // §347 Finish line, goto switch.
+                *pos = cur_limit;
+                *eol = None;
+                continue;
+            }
+            CatCode::EndOfLine => {
+                // §347/§348: the rest of the line is discarded.
+                *pos = cur_limit;
+                *eol = None;
+                match *state {
+                    ScannerState::NewLine => {
+                        return Some(Token::new(TokenKind::ControlSeq(par_cs), span));
+                    }
+                    ScannerState::MidLine => {
+                        return Some(Token::new(
+                            TokenKind::Char {
+                                ch: ' ',
+                                cat: CatCode::Space,
+                            },
+                            span,
+                        ));
+                    }
+                    ScannerState::SkipBlanks => continue,
+                }
+            }
+            CatCode::Space => {
+                advance(pos, eol, q);
+                if *state == ScannerState::MidLine {
+                    // §348 Enter skip_blanks state, emit a space (always " ").
+                    *state = ScannerState::SkipBlanks;
+                    return Some(Token::new(
+                        TokenKind::Char {
+                            ch: ' ',
+                            cat: CatCode::Space,
+                        },
+                        span,
+                    ));
+                }
+                continue;
+            }
+            CatCode::Escape => {
+                // Fast zero-allocation path for pure-ASCII control sequences without `^^`.
+                if q < cur_limit && bytes[q] < 0x80 {
+                    let b1 = bytes[q];
+                    let cat1 = eqtb.catcode_ascii(b1);
+                    if cat1 == CatCode::Letter {
+                        let mut end = q + 1;
+                        while end < cur_limit
+                            && bytes[end] < 0x80
+                            && eqtb.catcode_ascii(bytes[end]) == CatCode::Letter
+                        {
+                            end += 1;
+                        }
+                        let clean_stop = if end < cur_limit {
+                            bytes[end] < 0x80
+                                && eqtb.catcode_ascii(bytes[end]) != CatCode::Superscript
                         } else {
-                            *pos = q;
-                        }
-                    };
-                    let cat = eqtb.catcode(ch);
-                    let span = SourceSpan::new(*file_id, token_start, q.min(len) as u32, *line);
-                    match cat {
-                        CatCode::Ignored | CatCode::Invalid => {
-                            advance(pos, eol, q);
-                            continue;
-                        }
-                        CatCode::Comment => {
-                            // §347 Finish line, goto switch.
-                            *pos = cur_limit;
-                            *eol = None;
-                            continue;
-                        }
-                        CatCode::EndOfLine => {
-                            // §347/§348: the rest of the line is discarded.
-                            *pos = cur_limit;
-                            *eol = None;
-                            match *state {
-                                ScannerState::NewLine => {
-                                    return Some(Token::new(TokenKind::ControlSeq(par_cs), span));
-                                }
-                                ScannerState::MidLine => {
-                                    return Some(Token::new(
-                                        TokenKind::Char {
-                                            ch: ' ',
-                                            cat: CatCode::Space,
-                                        },
-                                        span,
-                                    ));
-                                }
-                                ScannerState::SkipBlanks => continue,
-                            }
-                        }
-                        CatCode::Space => {
-                            advance(pos, eol, q);
-                            if *state == ScannerState::MidLine {
-                                // §348 Enter skip_blanks state, emit a space (always " ").
-                                *state = ScannerState::SkipBlanks;
-                                return Some(Token::new(
-                                    TokenKind::Char {
-                                        ch: ' ',
-                                        cat: CatCode::Space,
-                                    },
-                                    span,
-                                ));
-                            }
-                            continue;
-                        }
-                        CatCode::Escape => {
-                            // §354-§356 Scan a control sequence.
-                            let Some((c1, q1)) = view.at_reduced(q, eqtb) else {
-                                // `\` ends a line without \endlinechar: the null control sequence.
-                                advance(pos, eol, q);
-                                *state = ScannerState::MidLine;
-                                let empty_id = interner.intern("");
-                                return Some(Token::new(TokenKind::ControlSeq(empty_id), span));
-                            };
-                            let cat1 = eqtb.catcode(c1);
-                            let mut end = q1;
-                            let cs_id = if cat1 == CatCode::Letter {
-                                let mut name = String::new();
-                                name.push(c1);
-                                while let Some((c2, q2)) = view.at_reduced(end, eqtb) {
-                                    if eqtb.catcode(c2) != CatCode::Letter {
-                                        break;
-                                    }
-                                    name.push(c2);
-                                    end = q2;
-                                }
-                                interner.intern(&name)
-                            } else {
-                                let mut single = [0u8; 4];
-                                interner.intern(c1.encode_utf8(&mut single))
-                            };
-                            *state = if cat1 == CatCode::Letter || cat1 == CatCode::Space {
-                                ScannerState::SkipBlanks
-                            } else {
-                                ScannerState::MidLine
-                            };
-                            advance(pos, eol, end);
-                            let span = SourceSpan::new(*file_id, token_start, (*pos).min(len) as u32, *line);
+                            eol.is_none_or(|e| {
+                                let ec = eqtb.catcode(e);
+                                ec != CatCode::Letter && ec != CatCode::Superscript
+                            })
+                        };
+                        if clean_stop {
+                            let name_str = core::str::from_utf8(&bytes[q..end]).unwrap();
+                            let cs_id = interner.intern(name_str);
+                            *state = ScannerState::SkipBlanks;
+                            *pos = end;
+                            let span = SourceSpan::new(file_id, token_start, end as u32, *line);
                             return Some(Token::new(TokenKind::ControlSeq(cs_id), span));
                         }
-                        _ => {
-                            advance(pos, eol, q);
-                            *state = ScannerState::MidLine;
-                            return Some(Token::new(TokenKind::Char { ch, cat }, span));
-                        }
+                    } else if cat1 != CatCode::Superscript {
+                        let name_str = core::str::from_utf8(&bytes[q..q + 1]).unwrap();
+                        let cs_id = interner.intern(name_str);
+                        *state = if cat1 == CatCode::Space {
+                            ScannerState::SkipBlanks
+                        } else {
+                            ScannerState::MidLine
+                        };
+                        *pos = q + 1;
+                        let span = SourceSpan::new(file_id, token_start, (q + 1) as u32, *line);
+                        return Some(Token::new(TokenKind::ControlSeq(cs_id), span));
                     }
                 }
+
+                // General §354-§356 fallback (`^^` reduction, UTF-8 letters, or EOL after `\`).
+                let view = LineView {
+                    bytes,
+                    limit: cur_limit,
+                    eol: *eol,
+                };
+                let Some((c1, q1)) = view.at_reduced(q, eqtb) else {
+                    // `\` ends a line without \endlinechar: the null control sequence.
+                    advance(pos, eol, q);
+                    *state = ScannerState::MidLine;
+                    let empty_id = interner.intern("");
+                    return Some(Token::new(TokenKind::ControlSeq(empty_id), span));
+                };
+                let cat1 = eqtb.catcode(c1);
+                let mut end = q1;
+                let cs_id = if cat1 == CatCode::Letter {
+                    let mut stack_buf = [0u8; 64];
+                    let mut stack_len = c1.encode_utf8(&mut stack_buf).len();
+                    let mut heap_name: Option<String> = None;
+                    while let Some((c2, q2)) = view.at_reduced(end, eqtb) {
+                        if eqtb.catcode(c2) != CatCode::Letter {
+                            break;
+                        }
+                        if let Some(ref mut s) = heap_name {
+                            s.push(c2);
+                        } else if stack_len + c2.len_utf8() <= stack_buf.len() {
+                            stack_len += c2.encode_utf8(&mut stack_buf[stack_len..]).len();
+                        } else {
+                            let mut s = String::with_capacity(128);
+                            s.push_str(core::str::from_utf8(&stack_buf[..stack_len]).unwrap());
+                            s.push(c2);
+                            heap_name = Some(s);
+                        }
+                        end = q2;
+                    }
+                    if let Some(ref s) = heap_name {
+                        interner.intern(s)
+                    } else {
+                        interner.intern(core::str::from_utf8(&stack_buf[..stack_len]).unwrap())
+                    }
+                } else {
+                    let mut single = [0u8; 4];
+                    interner.intern(c1.encode_utf8(&mut single))
+                };
+                *state = if cat1 == CatCode::Letter || cat1 == CatCode::Space {
+                    ScannerState::SkipBlanks
+                } else {
+                    ScannerState::MidLine
+                };
+                advance(pos, eol, end);
+                let span = SourceSpan::new(file_id, token_start, (*pos).min(len) as u32, *line);
+                return Some(Token::new(TokenKind::ControlSeq(cs_id), span));
+            }
+            _ => {
+                advance(pos, eol, q);
+                *state = ScannerState::MidLine;
+                return Some(Token::new(TokenKind::Char { ch, cat }, span));
             }
         }
     }

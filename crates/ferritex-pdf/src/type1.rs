@@ -1,13 +1,23 @@
 //! Reading what the PDF writer needs from a Type 1 font program (`.pfb`): its name,
 //! bounding box, italic angle, built-in encoding, and the advance width of every glyph
-//! (from the `hsbw`/`sbw` command at the start of each charstring).
+//! (from the `hsbw`/`sbw` command at the start of each charstring), plus single-pass
+//! charstring indexing so subsetting never re-decrypts `eexec` or charstrings.
 //!
 //! References: Adobe Type 1 Font Format (1990), §7 (eexec and charstring encryption)
 //! and §6 (charstring commands).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
 
 use ferritex_fonts::ParsedPfb;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CharStringEntry {
+    pub name: Box<str>,
+    pub range: Range<usize>,
+    pub seac: [Option<&'static str>; 2],
+}
 
 #[derive(Clone, Debug)]
 pub struct Type1Program {
@@ -16,8 +26,13 @@ pub struct Type1Program {
     pub italic_angle: f64,
     /// Glyph names of the built-in `/Encoding` array, by code (empty for StandardEncoding).
     pub builtin: Vec<(u8, String)>,
+    builtin_by_name: HashMap<String, u8>,
     /// Advance width of each glyph in 1/1000 em (text space units at size 1000).
     pub widths: HashMap<String, f64>,
+    pub(crate) private: Arc<[u8]>,
+    pub(crate) cs_key: usize,
+    pub(crate) end_of_entries: usize,
+    pub(crate) entries: Arc<Vec<CharStringEntry>>,
 }
 
 impl Type1Program {
@@ -54,6 +69,7 @@ impl Type1Program {
         let unit = matrix_scale * 1000.0;
 
         let mut builtin = Vec::new();
+        let mut builtin_by_name = HashMap::new();
         if let Some(enc) = after_key(&clear_text, "/Encoding") {
             if !enc.trim_start().starts_with("StandardEncoding") {
                 let enc = enc.split("readonly").next().unwrap_or(enc);
@@ -66,7 +82,9 @@ impl Type1Program {
                             (toks[i + 1].parse::<u16>(), toks[i + 2].strip_prefix('/'))
                         {
                             if code < 256 {
-                                builtin.push((code as u8, name.to_string()));
+                                let name_s = name.to_string();
+                                builtin_by_name.entry(name_s.clone()).or_insert(code as u8);
+                                builtin.push((code as u8, name_s));
                             }
                         }
                         i += 4;
@@ -78,7 +96,7 @@ impl Type1Program {
         }
 
         let private = eexec_decrypt(&raw[l1..l1 + l2]);
-        let widths = charstring_widths(&private, unit);
+        let (widths, cs_key, end_of_entries, entries) = parse_charstrings(&private, unit)?;
         if widths.is_empty() {
             return None;
         }
@@ -87,16 +105,23 @@ impl Type1Program {
             bbox,
             italic_angle,
             builtin,
+            builtin_by_name,
             widths,
+            private: Arc::from(private.into_boxed_slice()),
+            cs_key,
+            end_of_entries,
+            entries: Arc::new(entries),
         })
     }
 
+    #[inline]
     pub fn has_glyph(&self, name: &str) -> bool {
         self.widths.contains_key(name)
     }
 
+    #[inline]
     pub fn builtin_code(&self, name: &str) -> Option<u8> {
-        self.builtin.iter().find(|(_, n)| n == name).map(|(c, _)| *c)
+        self.builtin_by_name.get(name).copied()
     }
 }
 
@@ -117,6 +142,16 @@ fn numbers_in_brackets(rest: &str) -> Vec<f64> {
         .collect()
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// eexec decryption (r = 55665); the first four plaintext bytes are random and dropped.
 fn eexec_decrypt(cipher: &[u8]) -> Vec<u8> {
     // Some fonts store the eexec section in hexadecimal.
@@ -124,55 +159,123 @@ fn eexec_decrypt(cipher: &[u8]) -> Vec<u8> {
         && cipher[..4]
             .iter()
             .all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace());
-    let bytes: Vec<u8> = if is_hex {
-        let digits: Vec<u8> = cipher
-            .iter()
-            .filter(|b| b.is_ascii_hexdigit())
-            .map(|b| (*b as char).to_digit(16).unwrap_or(0) as u8)
-            .collect();
-        digits.chunks(2).map(|p| (p[0] << 4) | p.get(1).copied().unwrap_or(0)).collect()
-    } else {
-        cipher.to_vec()
-    };
+    if is_hex {
+        let mut r: u16 = 55665;
+        let mut out = Vec::with_capacity(cipher.len() / 2);
+        let mut hi: Option<u8> = None;
+        let mut skipped = 0usize;
+        for &b in cipher {
+            let Some(nib) = hex_nibble(b) else { continue };
+            if let Some(h) = hi.take() {
+                let c = (h << 4) | nib;
+                let p = c ^ (r >> 8) as u8;
+                r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+                if skipped < 4 {
+                    skipped += 1;
+                } else {
+                    out.push(p);
+                }
+            } else {
+                hi = Some(nib);
+            }
+        }
+        if let Some(h) = hi {
+            let c = h << 4;
+            let p = c ^ (r >> 8) as u8;
+            if skipped >= 4 {
+                out.push(p);
+            }
+        }
+        return out;
+    }
+
     let mut r: u16 = 55665;
-    let mut out = Vec::with_capacity(bytes.len());
-    for &c in &bytes {
+    if cipher.len() <= 4 {
+        return Vec::new();
+    }
+    for &c in &cipher[..4] {
+        r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+    }
+    let mut out = Vec::with_capacity(cipher.len() - 4);
+    for &c in &cipher[4..] {
         let p = c ^ (r >> 8) as u8;
         r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
         out.push(p);
     }
-    if out.len() > 4 {
-        out.drain(..4);
-    }
     out
 }
 
-fn charstring_decrypt(cipher: &[u8], len_iv: usize) -> Vec<u8> {
-    let mut r: u16 = 4330;
-    let mut out = Vec::with_capacity(cipher.len());
-    for &c in cipher {
-        let p = c ^ (r >> 8) as u8;
-        r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
-        out.push(p);
-    }
-    if out.len() >= len_iv {
-        out.drain(..len_iv);
-    } else {
-        out.clear();
-    }
-    out
+/// Streaming charstring decryptor: zero heap allocations per glyph.
+struct CharStringStream<'a> {
+    cipher: &'a [u8],
+    pos: usize,
+    r: u16,
+    encrypted: bool,
 }
 
+impl<'a> CharStringStream<'a> {
+    #[inline]
+    fn new(cipher: &'a [u8], len_iv: i32) -> Option<Self> {
+        if len_iv < 0 {
+            return Some(Self {
+                cipher,
+                pos: 0,
+                r: 4330,
+                encrypted: false,
+            });
+        }
+        let skip = len_iv as usize;
+        if cipher.len() < skip {
+            return None;
+        }
+        let mut r: u16 = 4330;
+        for &c in &cipher[..skip] {
+            r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+        }
+        Some(Self {
+            cipher,
+            pos: skip,
+            r,
+            encrypted: true,
+        })
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> Option<u8> {
+        let &c = self.cipher.get(self.pos)?;
+        self.pos += 1;
+        if self.encrypted {
+            let p = c ^ (self.r >> 8) as u8;
+            self.r = (c as u16)
+                .wrapping_add(self.r)
+                .wrapping_mul(52845)
+                .wrapping_add(22719);
+            Some(p)
+        } else {
+            Some(c)
+        }
+    }
+}
+
+#[inline]
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from >= hay.len() || needle.is_empty() {
+    let (&first, rest) = needle.split_first()?;
+    if from >= hay.len() || hay.len() - from < needle.len() {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+    let end = hay.len() - needle.len() + 1;
+    let mut pos = from;
+    while let Some(rel) = hay[pos..end].iter().position(|&b| b == first) {
+        let idx = pos + rel;
+        if &hay[idx + 1..idx + needle.len()] == rest {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
+#[inline]
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && b[i].is_ascii_whitespace() {
         i += 1;
@@ -180,6 +283,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+#[inline]
 fn read_token(b: &[u8], i: usize) -> (usize, &[u8]) {
     let start = skip_ws(b, i);
     let mut end = start;
@@ -189,98 +293,175 @@ fn read_token(b: &[u8], i: usize) -> (usize, &[u8]) {
     (end, &b[start..end])
 }
 
-/// Walk `/CharStrings ... begin  /name len RD <bytes> ND ...` and read each glyph's width.
-fn charstring_widths(private: &[u8], unit: f64) -> HashMap<String, f64> {
-    let mut widths = HashMap::new();
+/// Walk `/CharStrings ... begin  /name len RD <bytes> ND ...` once, extracting each glyph's
+/// advance width, byte range in `private`, and any `seac` composite dependencies.
+fn parse_charstrings(
+    private: &[u8],
+    unit: f64,
+) -> Option<(HashMap<String, f64>, usize, usize, Vec<CharStringEntry>)> {
     let len_iv = find(private, b"/lenIV", 0)
         .map(|i| read_token(private, i + 6).1)
         .and_then(|t| std::str::from_utf8(t).ok()?.parse::<i32>().ok())
         .unwrap_or(4);
-    let Some(cs) = find(private, b"/CharStrings", 0) else {
-        return widths;
-    };
-    let Some(begin) = find(private, b"begin", cs) else {
-        return widths;
-    };
-    let mut i = begin + 5;
+    let cs_key = find(private, b"/CharStrings", 0)?;
+    let begin = find(private, b"begin", cs_key)? + 5;
+
+    let mut widths = HashMap::with_capacity(256);
+    let mut entries = Vec::with_capacity(256);
+    let mut i = begin;
+    let end_of_entries;
     loop {
-        i = skip_ws(private, i);
-        if i >= private.len() || private[i] != b'/' {
+        let j = skip_ws(private, i);
+        if j >= private.len() || private[j] != b'/' {
+            end_of_entries = j;
             break;
         }
-        let (after_name, name) = read_token(private, i + 1);
+        let (after_name, name) = read_token(private, j + 1);
         let (after_len, len_tok) = read_token(private, after_name);
         let Some(len) = std::str::from_utf8(len_tok)
             .ok()
             .and_then(|t| t.parse::<usize>().ok())
         else {
+            end_of_entries = j;
             break;
         };
         let (after_rd, _rd) = read_token(private, after_len);
-        let data_start = after_rd + 1; // exactly one space after RD / -|
-        let data_end = data_start.saturating_add(len);
+        let data_start = after_rd + 1; // one space after RD / -|
+        let Some(data_end) = data_start.checked_add(len) else {
+            end_of_entries = j;
+            break;
+        };
         if data_end > private.len() {
+            end_of_entries = j;
             break;
         }
-        let cipher = &private[data_start..data_end];
-        let plain = if len_iv < 0 {
-            cipher.to_vec()
-        } else {
-            charstring_decrypt(cipher, len_iv as usize)
-        };
-        if let Some(w) = advance_width(&plain) {
-            widths.insert(String::from_utf8_lossy(name).to_string(), w * unit);
-        }
         let (after_nd, _nd) = read_token(private, data_end);
+        let cipher = &private[data_start..data_end];
+        let name_str = String::from_utf8_lossy(name).into_owned();
+
+        let mut seac = [None, None];
+        if let Some(mut stream) = CharStringStream::new(cipher, len_iv) {
+            let (w_opt, s_comp) = inspect_charstring(&mut stream);
+            seac = s_comp;
+            if let Some(w) = w_opt {
+                widths.insert(name_str.clone(), w * unit);
+            }
+        }
+        entries.push(CharStringEntry {
+            name: name_str.into_boxed_str(),
+            range: j..after_nd,
+            seac,
+        });
         i = after_nd;
     }
-    widths
+    Some((widths, cs_key, end_of_entries, entries))
 }
 
-/// Interpret the charstring up to `hsbw` (13) or `sbw` (12 7) and return the x advance.
-fn advance_width(cs: &[u8]) -> Option<f64> {
-    let mut stack: Vec<f64> = Vec::with_capacity(8);
-    let mut i = 0;
-    while i < cs.len() {
-        let v = cs[i];
+/// Interpret a charstring stream without heap allocation: extract advance width (`hsbw` 13 or
+/// `sbw` 12 7) and any `seac` (`12 6`) composite component names.
+fn inspect_charstring(s: &mut CharStringStream<'_>) -> (Option<f64>, [Option<&'static str>; 2]) {
+    let mut fstack = [0.0f64; 16];
+    let mut flen = 0usize;
+    let mut width: Option<f64> = None;
+    let mut width_failed = false;
+    let mut seac = [None, None];
+
+    while let Some(v) = s.next_byte() {
         match v {
             32..=246 => {
-                stack.push(v as f64 - 139.0);
-                i += 1;
+                if flen < fstack.len() {
+                    fstack[flen] = v as f64 - 139.0;
+                    flen += 1;
+                }
             }
             247..=250 => {
-                let w = *cs.get(i + 1)? as f64;
-                stack.push((v as f64 - 247.0) * 256.0 + w + 108.0);
-                i += 2;
+                let Some(w) = s.next_byte() else { break };
+                if flen < fstack.len() {
+                    fstack[flen] = (v as f64 - 247.0) * 256.0 + w as f64 + 108.0;
+                    flen += 1;
+                }
             }
             251..=254 => {
-                let w = *cs.get(i + 1)? as f64;
-                stack.push(-(v as f64 - 251.0) * 256.0 - w - 108.0);
-                i += 2;
+                let Some(w) = s.next_byte() else { break };
+                if flen < fstack.len() {
+                    fstack[flen] = -(v as f64 - 251.0) * 256.0 - w as f64 - 108.0;
+                    flen += 1;
+                }
             }
             255 => {
-                let b = cs.get(i + 1..i + 5)?;
-                stack.push(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64);
-                i += 5;
-            }
-            13 => return stack.get(1).copied(),
-            12 => {
-                let op2 = *cs.get(i + 1)?;
-                match op2 {
-                    7 => return stack.get(2).copied(),
-                    12 => {
-                        let b = stack.pop()?;
-                        let a = stack.pop()?;
-                        stack.push(if b != 0.0 { a / b } else { 0.0 });
-                    }
-                    _ => return None,
+                let (Some(b0), Some(b1), Some(b2), Some(b3)) =
+                    (s.next_byte(), s.next_byte(), s.next_byte(), s.next_byte())
+                else {
+                    break;
+                };
+                if flen < fstack.len() {
+                    fstack[flen] = i32::from_be_bytes([b0, b1, b2, b3]) as f64;
+                    flen += 1;
                 }
-                i += 2;
             }
-            _ => return None,
+            13 => {
+                if width.is_none() && !width_failed && flen >= 2 {
+                    width = Some(fstack[1]);
+                }
+                flen = 0;
+            }
+            14 => break, // endchar
+            12 => {
+                let Some(op2) = s.next_byte() else { break };
+                match op2 {
+                    6 => {
+                        if flen >= 5 {
+                            let bchar = fstack[flen - 2] as i32;
+                            let achar = fstack[flen - 1] as i32;
+                            seac = [
+                                u8::try_from(bchar).ok().and_then(standard_encoding_name),
+                                u8::try_from(achar).ok().and_then(standard_encoding_name),
+                            ];
+                        }
+                        break;
+                    }
+                    7 => {
+                        if width.is_none() && !width_failed && flen >= 3 {
+                            width = Some(fstack[2]);
+                        }
+                        flen = 0;
+                    }
+                    12 => {
+                        if flen >= 2 {
+                            let b = fstack[flen - 1];
+                            let a = fstack[flen - 2];
+                            fstack[flen - 2] = if b != 0.0 { a / b } else { 0.0 };
+                            flen -= 1;
+                        } else {
+                            if width.is_none() {
+                                width_failed = true;
+                            }
+                            flen = 0;
+                        }
+                    }
+                    _ => {
+                        if width.is_none() {
+                            width_failed = true;
+                        }
+                        flen = 0;
+                    }
+                }
+            }
+            _ => {
+                if width.is_none() {
+                    width_failed = true;
+                }
+                flen = 0;
+            }
         }
     }
-    None
+    (width, seac)
+}
+
+#[cfg(test)]
+fn advance_width(cs: &[u8]) -> Option<f64> {
+    let mut s = CharStringStream::new(cs, -1)?;
+    inspect_charstring(&mut s).0
 }
 
 #[cfg(test)]
@@ -348,57 +529,15 @@ fn standard_encoding_name(code: u8) -> Option<&'static str> {
     })
 }
 
-/// Glyphs a charstring builds on through `seac` (accented composites).
-fn seac_components(cs: &[u8]) -> Vec<&'static str> {
-    let mut stack: Vec<i32> = Vec::with_capacity(8);
-    let mut i = 0;
-    while i < cs.len() {
-        let v = cs[i];
-        match v {
-            32..=246 => {
-                stack.push(v as i32 - 139);
-                i += 1;
-            }
-            247..=250 => {
-                let Some(&w) = cs.get(i + 1) else { break };
-                stack.push((v as i32 - 247) * 256 + w as i32 + 108);
-                i += 2;
-            }
-            251..=254 => {
-                let Some(&w) = cs.get(i + 1) else { break };
-                stack.push(-(v as i32 - 251) * 256 - w as i32 - 108);
-                i += 2;
-            }
-            255 => {
-                let Some(b) = cs.get(i + 1..i + 5) else { break };
-                stack.push(i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                i += 5;
-            }
-            12 => {
-                if cs.get(i + 1) == Some(&6) && stack.len() >= 5 {
-                    let n = stack.len();
-                    let (bchar, achar) = (stack[n - 2], stack[n - 1]);
-                    return [bchar, achar]
-                        .iter()
-                        .filter_map(|&c| u8::try_from(c).ok().and_then(standard_encoding_name))
-                        .collect();
-                }
-                stack.clear();
-                i += 2;
-            }
-            _ => {
-                stack.clear();
-                i += 1;
-            }
-        }
-    }
-    Vec::new()
-}
-
 fn eexec_encrypt(plain: &[u8]) -> Vec<u8> {
     let mut r: u16 = 55665;
     let mut out = Vec::with_capacity(plain.len() + 4);
-    for &p in [0u8, 0, 0, 0].iter().chain(plain.iter()) {
+    for &p in &[0u8, 0, 0, 0] {
+        let c = p ^ (r >> 8) as u8;
+        r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+        out.push(c);
+    }
+    for &p in plain {
         let c = p ^ (r >> 8) as u8;
         r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
         out.push(c);
@@ -406,77 +545,61 @@ fn eexec_encrypt(plain: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A copy of the font program with only the glyphs in `keep` (plus `.notdef` and the
-/// components of any `seac` composite kept). Subrs are kept whole. Returns the new font file
-/// and its Length1/2/3, or `None` if the program cannot be subset (then embed it whole).
-pub fn subset(pfb: &ParsedPfb, keep: &std::collections::BTreeSet<String>) -> Option<(Vec<u8>, usize, usize, usize)> {
+/// Subset a font program using the charstring index already parsed by [`Type1Program::parse`]
+/// (zero re-decryption of `eexec` or charstrings).
+pub fn subset_program(
+    pfb: &ParsedPfb,
+    prog: &Type1Program,
+    keep: &BTreeSet<String>,
+) -> Option<(Vec<u8>, usize, usize, usize)> {
+    if prog.entries.is_empty() {
+        return None;
+    }
     let raw = &pfb.raw_stream;
     let l1 = pfb.length1.min(raw.len());
     let l2 = pfb.length2.min(raw.len() - l1);
     let clear = &raw[..l1];
     let trailer = &raw[l1 + l2..];
-    let private = eexec_decrypt(&raw[l1..l1 + l2]);
+    let private = &prog.private[..];
 
-    let len_iv = find(&private, b"/lenIV", 0)
-        .map(|i| read_token(&private, i + 6).1)
-        .and_then(|t| std::str::from_utf8(t).ok()?.parse::<i32>().ok())
-        .unwrap_or(4);
-    let cs_key = find(&private, b"/CharStrings", 0)?;
-    let begin = find(&private, b"begin", cs_key)? + 5;
-
-    // Collect every entry: name -> (byte range of the whole entry, decrypted charstring).
-    let mut entries: Vec<(String, std::ops::Range<usize>, Vec<u8>)> = Vec::new();
-    let mut i = begin;
-    let end_of_entries;
-    loop {
-        let j = skip_ws(&private, i);
-        if j >= private.len() || private[j] != b'/' {
-            end_of_entries = j;
-            break;
-        }
-        let (after_name, name) = read_token(&private, j + 1);
-        let (after_len, len_tok) = read_token(&private, after_name);
-        let len = std::str::from_utf8(len_tok).ok()?.parse::<usize>().ok()?;
-        let (after_rd, _) = read_token(&private, after_len);
-        let data_start = after_rd + 1;
-        let data_end = data_start.checked_add(len)?;
-        if data_end > private.len() {
-            return None;
-        }
-        let (after_nd, _) = read_token(&private, data_end);
-        let plain = if len_iv < 0 {
-            private[data_start..data_end].to_vec()
-        } else {
-            charstring_decrypt(&private[data_start..data_end], len_iv as usize)
-        };
-        entries.push((String::from_utf8_lossy(name).into_owned(), j..after_nd, plain));
-        i = after_nd;
-    }
-    if entries.is_empty() {
-        return None;
-    }
-
-    let mut wanted: std::collections::BTreeSet<String> = keep.clone();
-    wanted.insert(String::from(".notdef"));
-    for (name, _, plain) in &entries {
-        if keep.contains(name) {
-            for comp in seac_components(plain) {
-                wanted.insert(comp.to_string());
+    let mut extra: [&str; 64] = [""; 64];
+    let mut extra_len = 0usize;
+    for e in prog.entries.iter() {
+        if keep.contains(e.name.as_ref()) {
+            for comp in e.seac.into_iter().flatten() {
+                if !keep.contains(comp) && !extra[..extra_len].contains(&comp) && extra_len < extra.len() {
+                    extra[extra_len] = comp;
+                    extra_len += 1;
+                }
             }
         }
     }
-    let kept: Vec<&(String, std::ops::Range<usize>, Vec<u8>)> =
-        entries.iter().filter(|(n, _, _)| wanted.contains(n)).collect();
 
-    let mut new_private = Vec::with_capacity(private.len());
-    new_private.extend_from_slice(&private[..cs_key]);
-    new_private.extend_from_slice(format!("/CharStrings {} dict dup begin", kept.len()).as_bytes());
-    for (_, range, _) in &kept {
-        new_private.push(b'\n');
-        new_private.extend_from_slice(&private[range.clone()]);
+    let is_wanted = |name: &str| -> bool {
+        name == ".notdef" || keep.contains(name) || extra[..extra_len].contains(&name)
+    };
+    let kept_count = prog.entries.iter().filter(|e| is_wanted(&e.name)).count();
+    let kept_bytes: usize = prog
+        .entries
+        .iter()
+        .filter(|e| is_wanted(&e.name))
+        .map(|e| e.range.len() + 1)
+        .sum();
+
+    let hdr = format!("/CharStrings {kept_count} dict dup begin");
+    let tail = &private[prog.end_of_entries..];
+    let mut new_private =
+        Vec::with_capacity(prog.cs_key + hdr.len() + kept_bytes + 1 + tail.len());
+    new_private.extend_from_slice(&private[..prog.cs_key]);
+    new_private.extend_from_slice(hdr.as_bytes());
+    for e in prog.entries.iter() {
+        if is_wanted(&e.name) {
+            new_private.push(b'\n');
+            new_private.extend_from_slice(&private[e.range.clone()]);
+        }
     }
     new_private.push(b'\n');
-    new_private.extend_from_slice(&private[end_of_entries..]);
+    new_private.extend_from_slice(tail);
 
     let encrypted = eexec_encrypt(&new_private);
     let mut out = Vec::with_capacity(clear.len() + encrypted.len() + trailer.len());
@@ -484,4 +607,13 @@ pub fn subset(pfb: &ParsedPfb, keep: &std::collections::BTreeSet<String>) -> Opt
     out.extend_from_slice(&encrypted);
     out.extend_from_slice(trailer);
     Some((out, clear.len(), encrypted.len(), trailer.len()))
+}
+
+#[allow(dead_code)]
+pub fn subset(
+    pfb: &ParsedPfb,
+    keep: &BTreeSet<String>,
+) -> Option<(Vec<u8>, usize, usize, usize)> {
+    let prog = Type1Program::parse(pfb)?;
+    subset_program(pfb, &prog, keep)
 }

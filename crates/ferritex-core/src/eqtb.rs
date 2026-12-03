@@ -816,11 +816,59 @@ impl EqLevels {
     }
 }
 
+/// Flat 256-entry category-code table inline inside `Eqtb` (zero `Arc`/block indirection on
+/// every lexer character lookup, while keeping `get`/`set`/`table_hash`/`shared_blocks` for
+/// format files and checkpoint diagnostics).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CatCodeTable {
+    pub(crate) entries: [CatCode; 256],
+}
+
+impl CatCodeTable {
+    fn new() -> Self {
+        let mut entries = [CatCode::Other; 256];
+        for cp in 0u8..=127u8 {
+            entries[cp as usize] = CatCode::default_for_char(cp as char);
+        }
+        Self { entries }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> &CatCode {
+        &self.entries[index]
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&mut self, index: usize, val: CatCode) {
+        self.entries[index] = val;
+    }
+
+    #[inline]
+    pub(crate) fn table_hash(&self) -> u64 {
+        let mut h = DetHasher::with_seed(0x517c_c1b7_2722_0a95);
+        for &c in &self.entries {
+            h.write_u8(c as u8);
+        }
+        h.finish()
+    }
+
+    pub(crate) fn shared_blocks(&self, other: &Self) -> usize {
+        (0..4)
+            .filter(|&b| self.entries[b * 64..(b + 1) * 64] == other.entries[b * 64..(b + 1) * 64])
+            .count()
+    }
+
+    #[inline]
+    pub(crate) fn block_count(&self) -> usize {
+        4
+    }
+}
+
 /// Copy-on-Write Equivalence Table (`Eqtb`) + lexical `SaveStack`.
 #[derive(Clone, Debug)]
 pub struct Eqtb {
     pub(crate) cs_bindings: CowPageTable<CsBinding, 64>,
-    pub(crate) catcodes: CowPageTable<CatCode, 64>,
+    pub(crate) catcodes: CatCodeTable,
     pub(crate) char_codes: CowPageTable<i32, 64>,
     pub(crate) microtype_codes: CowPageTable<i32, 64>,
     pub(crate) counts: CowPageTable<i32, 64>,
@@ -831,8 +879,7 @@ pub struct Eqtb {
     pub(crate) boxes: CowPageTable<Option<Arc<BoxRegData>>, 64>,
     pub(crate) math_fams: CowPageTable<u16, 64>,
     levels: EqLevels,
-    save_stack: CowPageTable<SaveEntry, 64>,
-    save_len: usize,
+    save_stack: Arc<Vec<SaveEntry>>,
     /// Capacity of the save stack (TeX's `save_size`); exceeding it sets `save_overflow`.
     pub save_size: usize,
     save_overflow: bool,
@@ -849,11 +896,7 @@ impl Default for Eqtb {
 
 impl Eqtb {
     pub fn new() -> Self {
-        let mut catcodes = CowPageTable::new(CatCode::Other, 256);
-        for cp in 0u8..=127u8 {
-            let ch = cp as char;
-            catcodes.set(cp as usize, CatCode::default_for_char(ch));
-        }
+        let catcodes = CatCodeTable::new();
 
         // INITEX defaults for \mathcode, \delcode, \sfcode, \lccode, \uccode
         let mut char_codes = CowPageTable::new(0i32, 1280);
@@ -1016,8 +1059,7 @@ impl Eqtb {
             boxes: CowPageTable::new(None, 4096),
             math_fams: CowPageTable::new(0u16, 64),
             levels: EqLevels::new(),
-            save_stack: CowPageTable::new(SaveEntry::GroupBoundary(0), 128),
-            save_len: 0,
+            save_stack: Arc::new(Vec::new()),
             save_size: DEFAULT_SAVE_SIZE,
             save_overflow: false,
             group_level: 0,
@@ -1030,11 +1072,10 @@ impl Eqtb {
     fn push_save(&mut self, entry: SaveEntry) {
         // tex.web §273 `check_full_save_stack`: the VM polls `save_overflowed` and stops the
         // run with "TeX capacity exceeded, sorry [save size=...]".
-        if self.save_len >= self.save_size {
+        if self.save_stack.len() >= self.save_size {
             self.save_overflow = true;
         }
-        self.save_stack.set(self.save_len, entry);
-        self.save_len += 1;
+        Arc::make_mut(&mut self.save_stack).push(entry);
     }
 
     /// True once the save stack has grown past `save_size` (TeX's "save size" overflow).
@@ -1043,8 +1084,6 @@ impl Eqtb {
         self.save_overflow
     }
 
-    /// Number of entries on the save stack (TeX's `save_ptr`).
-    #[inline]
     /// Calls `f` with every macro id a control sequence is bound to, now or in a saved
     /// (outer-group) value; `n_cs` is the number of control sequence names.
     pub fn for_each_macro_id(&self, n_cs: usize, mut f: impl FnMut(MacroId)) {
@@ -1053,8 +1092,8 @@ impl Eqtb {
                 f(m);
             }
         }
-        for i in 0..self.save_len {
-            if let SaveEntry::Cs(_, CsBinding::Macro(m), _) = self.save_stack.get(i) {
+        for entry in self.save_stack.iter() {
+            if let SaveEntry::Cs(_, CsBinding::Macro(m), _) = entry {
                 f(*m);
             }
         }
@@ -1068,15 +1107,19 @@ impl Eqtb {
                 self.cs_bindings.set(i, CsBinding::Macro(map(m)));
             }
         }
-        for i in 0..self.save_len {
-            if let SaveEntry::Cs(id, CsBinding::Macro(m), l) = self.save_stack.get(i).clone() {
-                self.save_stack.set(i, SaveEntry::Cs(id, CsBinding::Macro(map(m)), l));
+        if !self.save_stack.is_empty() {
+            for entry in Arc::make_mut(&mut self.save_stack).iter_mut() {
+                if let SaveEntry::Cs(_, CsBinding::Macro(m), _) = entry {
+                    *m = map(*m);
+                }
             }
         }
     }
 
+    /// Number of entries on the save stack (TeX's `save_ptr`).
+    #[inline]
     pub fn save_stack_len(&self) -> usize {
-        self.save_len
+        self.save_stack.len()
     }
 
     #[inline]
@@ -1122,10 +1165,9 @@ impl Eqtb {
             return (false, Vec::new());
         }
         let mut after_tokens = Vec::new();
+        let stack = Arc::make_mut(&mut self.save_stack);
         let lv = &mut self.levels;
-        while self.save_len > 0 {
-            self.save_len -= 1;
-            let entry = self.save_stack.get(self.save_len).clone();
+        while let Some(entry) = stack.pop() {
             match entry {
                 SaveEntry::GroupBoundary(prev_level) => {
                     self.group_level = prev_level;
@@ -1137,7 +1179,11 @@ impl Eqtb {
                     restore_slot(&mut self.cs_bindings, &mut lv.cs, id.0 as usize, old, l)
                 }
                 SaveEntry::Cat(cp, old, l) => {
-                    restore_slot(&mut self.catcodes, &mut lv.cat, cp as usize, old, l)
+                    let idx = cp as usize;
+                    if *lv.cat.get(idx) != 0 {
+                        self.catcodes.set(idx, old);
+                        lv.cat.set(idx, l);
+                    }
                 }
                 SaveEntry::Code(idx, old, l) => {
                     restore_slot(&mut self.char_codes, &mut lv.code, idx, old, l)
@@ -1210,11 +1256,16 @@ impl Eqtb {
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn catcode_ascii(&self, b: u8) -> CatCode {
+        self.catcodes.entries[b as usize]
+    }
+
+    #[inline(always)]
     pub fn catcode(&self, ch: char) -> CatCode {
         let cp = ch as u32;
         if cp < 256 {
-            *self.catcodes.get(cp as usize)
+            self.catcodes.entries[cp as usize]
         } else if ch.is_alphabetic() {
             CatCode::Letter
         } else {
@@ -1226,10 +1277,26 @@ impl Eqtb {
         let g = self.effective_global(global);
         let lvl = self.cur_level();
         let cp = (ch as u32).min(255);
-        if let Some((old, l)) =
-            define_slot(&mut self.catcodes, &mut self.levels.cat, cp as usize, cat, g, lvl)
-        {
-            self.push_save(SaveEntry::Cat(cp, old, l));
+        let idx = cp as usize;
+        if g {
+            self.catcodes.set(idx, cat);
+            self.levels.cat.set(idx, 0);
+            return;
+        }
+        let old = self.catcodes.entries[idx];
+        if old == cat {
+            return;
+        }
+        let old_level = *self.levels.cat.get(idx);
+        let saved = if old_level == lvl {
+            None
+        } else {
+            self.levels.cat.set(idx, lvl);
+            Some((old, old_level))
+        };
+        self.catcodes.set(idx, cat);
+        if let Some((old_val, l)) = saved {
+            self.push_save(SaveEntry::Cat(cp, old_val, l));
         }
     }
 
@@ -1593,9 +1660,9 @@ impl Eqtb {
             h.write_u64(fam_h);
             h.write_u64(lvl_h);
             h.write_u32(self.group_level);
-            h.write_usize(self.save_len);
-            for i in 0..self.save_len {
-                self.save_stack.get(i).hash(h);
+            h.write_usize(self.save_stack.len());
+            for entry in self.save_stack.iter() {
+                entry.hash(h);
             }
             self.current_font.hash(h);
             h.write_u32(self.current_color_rgba);

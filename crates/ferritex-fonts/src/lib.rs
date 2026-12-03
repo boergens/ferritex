@@ -2,7 +2,7 @@ pub mod pfb;
 pub mod vf;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ferritex_core::{FontKey, FontSlotDescriptor, FontStyle, GlueSpec, Scaled};
 use ferritex_vfs::VirtualFileSystem;
@@ -159,9 +159,11 @@ pub struct TfmFont {
     heights: Vec<i32>,
     depths: Vec<i32>,
     italics: Vec<i32>,
-    lig_kern_map: HashMap<(u8, u8), LigKernAction>,
-    /// The left boundary's lig/kern program (`bchar_label`, tex.web §573), by next character.
-    boundary_lig_kern: HashMap<u8, LigKernAction>,
+    /// Per-left-character `(start, len)` slice into `lig_kern_entries` (sorted by `right`).
+    lig_kern_ranges: Box<[(u32, u16); 256]>,
+    lig_kern_entries: Vec<(u8, LigKernAction)>,
+    /// The left boundary's lig/kern program (`bchar_label`, tex.web §573), sorted by next character.
+    boundary_lig_kern: Vec<(u8, LigKernAction)>,
     has_bchar_label: bool,
     /// `font_bchar` and `font_false_bchar` (tex.web §576); 256 is `non_char`.
     bchar: u16,
@@ -425,7 +427,8 @@ impl TfmFont {
             }
             out
         };
-        let mut lig_kern_map = HashMap::new();
+        let mut lig_kern_ranges = Box::new([(0u32, 0u16); 256]);
+        let mut lig_kern_entries: Vec<(u8, LigKernAction)> = Vec::new();
         for (offset, ci) in char_info.iter().enumerate() {
             if ci.tag != 1 || ci.width_idx == 0 {
                 continue;
@@ -442,23 +445,36 @@ impl TfmFont {
                 let lo = (first & 0xff) as usize;
                 step_idx = 256 * hi + lo;
             }
+            let start = lig_kern_entries.len() as u32;
+            let mut seen = [false; 256];
             for (next, act) in compile_program(step_idx) {
-                lig_kern_map.entry((left_ch, next)).or_insert(act);
+                if !seen[next as usize] {
+                    seen[next as usize] = true;
+                    lig_kern_entries.push((next, act));
+                }
             }
+            let slice = &mut lig_kern_entries[start as usize..];
+            slice.sort_unstable_by_key(|&(n, _)| n);
+            lig_kern_ranges[left_ch as usize] = (start, slice.len() as u16);
         }
         // TeX §573: a final instruction with skip byte 255 gives the left boundary's program
         // (`bchar_label`); §576: `font_bchar`, and `font_false_bchar` unless that character
         // exists.
-        let mut boundary_lig_kern = HashMap::new();
+        let mut boundary_lig_kern: Vec<(u8, LigKernAction)> = Vec::new();
         let mut has_bchar_label = false;
         if let Some(&last) = lig_kern_raw.last() {
             if (last >> 24) & 0xff == 255 {
                 let label = 256 * ((last >> 8) & 0xff) as usize + (last & 0xff) as usize;
                 if label < lig_kern_raw.len() {
                     has_bchar_label = true;
+                    let mut seen = [false; 256];
                     for (next, act) in compile_program(label) {
-                        boundary_lig_kern.entry(next).or_insert(act);
+                        if !seen[next as usize] {
+                            seen[next as usize] = true;
+                            boundary_lig_kern.push((next, act));
+                        }
                     }
+                    boundary_lig_kern.sort_unstable_by_key(|&(n, _)| n);
                 }
             }
         }
@@ -476,7 +492,8 @@ impl TfmFont {
             heights,
             depths,
             italics,
-            lig_kern_map,
+            lig_kern_ranges,
+            lig_kern_entries,
             boundary_lig_kern,
             has_bchar_label,
             bchar: bchar_u16,
@@ -630,8 +647,9 @@ impl TfmFont {
             heights,
             depths,
             italics,
-            lig_kern_map: HashMap::new(),
-            boundary_lig_kern: HashMap::new(),
+            lig_kern_ranges: Box::new([(0u32, 0u16); 256]),
+            lig_kern_entries: Vec::new(),
+            boundary_lig_kern: Vec::new(),
             has_bchar_label: false,
             bchar: 256,
             false_bchar: 256,
@@ -664,6 +682,33 @@ impl TfmFont {
         }
     }
 
+    #[inline]
+    fn lookup_lig_kern_slice(slice: &[(u8, LigKernAction)], right: u8) -> Option<&LigKernAction> {
+        if slice.len() <= 16 {
+            for (r, act) in slice {
+                if *r == right {
+                    return Some(act);
+                }
+            }
+            None
+        } else {
+            slice
+                .binary_search_by_key(&right, |&(r, _)| r)
+                .ok()
+                .map(|i| &slice[i].1)
+        }
+    }
+
+    #[inline]
+    fn lookup_pair(&self, left: u8, right: u8) -> Option<&LigKernAction> {
+        let (start, len) = self.lig_kern_ranges[left as usize];
+        if len == 0 {
+            return None;
+        }
+        let s = start as usize;
+        Self::lookup_lig_kern_slice(&self.lig_kern_entries[s..s + len as usize], right)
+    }
+
     /// The instruction TeX's main loop finds for the pair (`left`, `right`) (tex.web §1039):
     /// the first one for `right` in `left`'s lig/kern program, or in the left boundary's
     /// program (`bchar_label`) when `left` is `None`. `right` is 256 (`non_char`) for no
@@ -672,8 +717,8 @@ impl TfmFont {
     pub fn lig_kern_step(&self, left: Option<u8>, right: u16, at_size: Scaled) -> Option<LigKernStep> {
         let right = u8::try_from(right).ok()?;
         let act = match left {
-            Some(l) => self.lig_kern_map.get(&(l, right))?,
-            None => self.boundary_lig_kern.get(&right)?,
+            Some(l) => self.lookup_pair(l, right)?,
+            None => Self::lookup_lig_kern_slice(&self.boundary_lig_kern, right)?,
         };
         Some(match *act {
             LigKernAction::Ligature { result_char, op, .. } => LigKernStep::Ligature { op, result_char },
@@ -708,7 +753,7 @@ impl TfmFont {
 
     #[inline]
     pub fn lig_kern(&self, left: u8, right: u8, at_size: Scaled) -> Option<ResolvedLigKern> {
-        match self.lig_kern_map.get(&(left, right))? {
+        match self.lookup_pair(left, right)? {
             LigKernAction::Ligature {
                 result_char,
                 keep_left,
@@ -977,13 +1022,24 @@ const STANDARD_STYLES: [FontStyle; 8] = [
     FontStyle::MathExtension,
 ];
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+type TfmCacheMap = HashMap<(String, usize, u64), Arc<TfmFont>>;
+static PARSED_TFM_CACHE: OnceLock<RwLock<TfmCacheMap>> = OnceLock::new();
+
 /// Read and parse `name.tfm`; a missing (if `report_missing`) or rejected file is recorded.
 fn load_tfm_file(
     issues: &mut Vec<FontLoadIssue>,
     vfs: &dyn VirtualFileSystem,
     name: &str,
     report_missing: bool,
-) -> Option<TfmFont> {
+) -> Option<Arc<TfmFont>> {
     let Some(bytes) = vfs.read_tfm(name) else {
         if report_missing {
             issues.push(FontLoadIssue::MissingTfm {
@@ -992,8 +1048,21 @@ fn load_tfm_file(
         }
         return None;
     };
+    let key = (name.to_string(), bytes.len(), fnv1a_64(&bytes));
+    let cache = PARSED_TFM_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache.read().unwrap().get(&key).cloned() {
+        return Some(hit);
+    }
     match TfmFont::parse(name, &bytes) {
-        Ok(tfm) => Some(tfm),
+        Ok(tfm) => {
+            let arc = Arc::new(tfm);
+            let mut w = cache.write().unwrap();
+            if w.len() >= 512 {
+                w.clear();
+            }
+            w.insert(key, Arc::clone(&arc));
+            Some(arc)
+        }
         Err(error) => {
             issues.push(FontLoadIssue::BadTfm {
                 font: name.to_string(),
@@ -1055,7 +1124,7 @@ impl FontSystem {
         let fonts = mapping.map(|(style, tfm_name)| {
             let arc = if let Some(parsed) = load_tfm_file(&mut issues, vfs, tfm_name, true) {
                 loaded_real_tfms += 1;
-                Arc::new(parsed)
+                parsed
             } else {
                 Arc::new(TfmFont::builtin_fallback(style))
             };
@@ -1156,7 +1225,7 @@ impl FontSystem {
                             params: Vec::new(),
                             id_text: String::new(),
                         });
-                        self.dynamic_tfms.push(Arc::new(tfm));
+                        self.dynamic_tfms.push(tfm);
                         id
                     }),
                 };
@@ -1241,7 +1310,7 @@ impl FontSystem {
             params: Vec::new(),
             id_text: String::new(),
         });
-        self.dynamic_tfms.push(Arc::new(tfm));
+        self.dynamic_tfms.push(tfm);
         Some(id)
     }
 
@@ -1275,7 +1344,7 @@ impl FontSystem {
         self.loaded_virtual_fonts = 0;
         for (idx, desc) in saved_slots.into_iter().enumerate() {
             let tfm_arc = match load_tfm_file(&mut self.issues, vfs, &desc.tfm_name, true) {
-                Some(parsed) => Arc::new(parsed),
+                Some(parsed) => parsed,
                 None => Arc::clone(&self.fonts[desc.style as usize]),
             };
             if let Some(vf) = load_vf_file(&mut self.issues, vfs, &desc.tfm_name) {
@@ -1304,7 +1373,7 @@ impl FontSystem {
         let style = infer_style_from_tfm_name(clean);
         let tfm_arc = if let Some(parsed) = load_tfm_file(&mut self.issues, vfs, clean, true) {
             self.loaded_real_tfms += 1;
-            Arc::new(parsed)
+            parsed
         } else {
             Arc::clone(&self.fonts[style as usize])
         };
@@ -1487,8 +1556,7 @@ impl FontSystem {
         for (style, vf_name) in targets {
             let idx = style as usize;
             // The Times fonts are optional: only a present-but-bad file is an issue.
-            if let Some(parsed) = load_tfm_file(&mut self.issues, vfs, vf_name, false) {
-                let arc = Arc::new(parsed);
+            if let Some(arc) = load_tfm_file(&mut self.issues, vfs, vf_name, false) {
                 // Times is one font scaled to every size.
                 self.design_sizes[idx].clear();
                 self.fonts[idx] = Arc::clone(&arc);

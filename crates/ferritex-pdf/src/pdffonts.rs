@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ferritex_core::FontKey;
 use ferritex_fonts::{FontSystem, ParsedPfb, TfmFont};
@@ -13,28 +14,65 @@ use ferritex_vfs::VirtualFileSystem;
 
 use crate::glyph_unicode::glyph_unicode;
 use crate::glyphs::{candidates, combining_mark, decompose, AccentPos};
-use ferritex_core::math_glyphs::raw_glyph_code;
 use crate::type1::Type1Program;
+use ferritex_core::math_glyphs::raw_glyph_code;
 
 /// Fonts tried, in order, for characters the run's own font cannot draw.
 const FALLBACK_FAMILIES: &[&str] = &["cmmi", "cmsy", "cmr", "cmex", "msam", "msbm", "cmtt"];
 const CM_DESIGN_SIZES: &[u32] = &[5, 6, 7, 8, 9, 10, 12, 17];
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-fn parse_font_program(ps: String, bytes: &[u8]) -> Option<(String, ParsedPfb, Type1Program)> {
-    let pfb = ParsedPfb::parse(bytes).ok()?;
-    let program = Type1Program::parse(&pfb)?;
+type ParsedFontPair = (Arc<ParsedPfb>, Arc<Type1Program>);
+type FontProgramCache = HashMap<(String, usize, u64), ParsedFontPair>;
+
+static PARSED_FONT_CACHE: OnceLock<RwLock<FontProgramCache>> = OnceLock::new();
+
+#[inline]
+fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
+        h = (h ^ w).wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in rem {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn parse_font_program(ps: String, bytes: &[u8]) -> Option<(String, Arc<ParsedPfb>, Arc<Type1Program>)> {
+    let cache = PARSED_FONT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (ps.clone(), bytes.len(), fast_hash_bytes(bytes));
+    if let Some((pfb, prog)) = cache.read().unwrap().get(&key).cloned() {
+        return Some((ps, pfb, prog));
+    }
+    let pfb = Arc::new(ParsedPfb::parse(bytes).ok()?);
+    let program = Arc::new(Type1Program::parse(&pfb)?);
+    {
+        let mut w = cache.write().unwrap();
+        if w.len() >= 256 {
+            w.clear();
+        }
+        w.insert(key, (Arc::clone(&pfb), Arc::clone(&program)));
+    }
     Some((ps, pfb, program))
 }
 
-type FontFileBytes = Option<(String, std::sync::Arc<[u8]>)>;
+type FontFileBytes = Option<(String, Arc<[u8]>)>;
+type LoadedFontResult = Option<(String, Arc<ParsedPfb>, Arc<Type1Program>)>;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<Option<(String, ParsedPfb, Type1Program)>> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(files.len().max(1));
-    if threads <= 1 || files.len() < 2 {
-        return files.into_iter().map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b))).collect();
+fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<LoadedFontResult> {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = files.len().div_ceil(3).min(avail).min(8);
+    if workers <= 1 || files.len() < 3 {
+        return files
+            .into_iter()
+            .map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b)))
+            .collect();
     }
-    let chunk = files.len().div_ceil(threads);
+    let chunk = files.len().div_ceil(workers);
     std::thread::scope(|sc| {
         let handles: Vec<_> = files
             .chunks(chunk)
@@ -46,21 +84,34 @@ fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<Option<(String, ParsedP
                 })
             })
             .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("font parsing thread")).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("font parsing thread"))
+            .collect()
     })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<Option<(String, ParsedPfb, Type1Program)>> {
-    files.into_iter().map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b))).collect()
+fn parse_font_programs(files: Vec<FontFileBytes>) -> Vec<LoadedFontResult> {
+    files
+        .into_iter()
+        .map(|f| f.and_then(|(ps, b)| parse_font_program(ps, &b)))
+        .collect()
 }
 
 /// The subsetted font program of `f`, packed for `/FontFile` (zlib, with the incompressible
 /// eexec part stored), and its Length1/2/3 (the decoded segment sizes, PDF 1.7 §9.9).
 fn packed_font_program(f: &EmbeddedFont) -> (Vec<u8>, usize, usize, usize) {
     let keep: BTreeSet<String> = f.codes.iter().flatten().cloned().collect();
-    let (data, l1, l2, l3) = crate::type1::subset(&f.pfb, &keep)
-        .unwrap_or_else(|| (f.pfb.raw_stream.clone(), f.pfb.length1, f.pfb.length2, f.pfb.length3));
+    let (data, l1, l2, l3) = crate::type1::subset_program(&f.pfb, &f.program, &keep)
+        .unwrap_or_else(|| {
+            (
+                f.pfb.raw_stream.clone(),
+                f.pfb.length1,
+                f.pfb.length2,
+                f.pfb.length3,
+            )
+        });
     let (p1, rest) = data.split_at(l1.min(data.len()));
     let (p2, p3) = rest.split_at(l2.min(rest.len()));
     let packed = ferritex_core::zlib_compress_parts(&[(p1, true), (p2, false), (p3, true)]);
@@ -69,17 +120,21 @@ fn packed_font_program(f: &EmbeddedFont) -> (Vec<u8>, usize, usize, usize) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, usize)> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(fonts.len().max(1));
-    if threads <= 1 || fonts.len() < 2 {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = fonts.len().div_ceil(3).min(avail).min(8);
+    if workers <= 1 || fonts.len() < 3 {
         return fonts.iter().map(packed_font_program).collect();
     }
-    let chunk = fonts.len().div_ceil(threads);
+    let chunk = fonts.len().div_ceil(workers);
     std::thread::scope(|sc| {
         let handles: Vec<_> = fonts
             .chunks(chunk)
             .map(|c| sc.spawn(move || c.iter().map(packed_font_program).collect::<Vec<_>>()))
             .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("font packing thread")).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("font packing thread"))
+            .collect()
     })
 }
 
@@ -91,8 +146,8 @@ fn packed_font_programs(fonts: &[EmbeddedFont]) -> Vec<(Vec<u8>, usize, usize, u
 struct EmbeddedFont {
     alias: String,
     ps_name: String,
-    pfb: ParsedPfb,
-    program: Type1Program,
+    pfb: Arc<ParsedPfb>,
+    program: Arc<Type1Program>,
     /// Glyph name for each PDF code (our own encoding).
     codes: Vec<Option<String>>,
     by_name: HashMap<String, u8>,
@@ -106,7 +161,9 @@ struct EmbeddedFont {
 fn tfm_descriptor_dims(tfm: &TfmFont) -> [f64; 5] {
     let em = ferritex_core::Scaled::from_pt_int(1000);
     let pt = |c: u8, f: fn(&ferritex_fonts::GlyphMetrics) -> ferritex_core::Scaled| {
-        tfm.glyph_metrics_checked(c, em).map(|g| f(&g).to_pt_f64().round()).unwrap_or(0.0)
+        tfm.glyph_metrics_checked(c, em)
+            .map(|g| f(&g).to_pt_f64().round())
+            .unwrap_or(0.0)
     };
     let ascent = pt(b'h', |g| g.height);
     let descent = -pt(b'y', |g| g.depth);
@@ -142,12 +199,13 @@ impl EmbeddedFont {
         Some(code)
     }
 
+    #[inline]
     fn width(&self, glyph: &str) -> f64 {
         self.program.widths.get(glyph).copied().unwrap_or(500.0)
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Placed {
     font: usize,
     code: u8,
@@ -168,6 +226,7 @@ pub struct PdfFonts<'a> {
     embedded: Vec<EmbeddedFont>,
     by_tfm: HashMap<String, Option<usize>>,
     tfm_ids: HashMap<String, u32>,
+    key_tfm_cache: HashMap<(u8, u16, i32), (Arc<str>, u32)>,
     memo: HashMap<(u32, char), Option<u32>>,
     resolved: Vec<Resolved>,
     /// Characters no available font could draw (for a warning).
@@ -184,6 +243,7 @@ impl<'a> PdfFonts<'a> {
             embedded: Vec::new(),
             by_tfm: HashMap::new(),
             tfm_ids: HashMap::new(),
+            key_tfm_cache: HashMap::new(),
             memo: HashMap::new(),
             resolved: Vec::new(),
             missing: BTreeSet::new(),
@@ -214,6 +274,20 @@ impl<'a> PdfFonts<'a> {
         }
     }
 
+    #[inline]
+    fn resolve_key_tfm(&mut self, key: FontKey) -> (Arc<str>, u32) {
+        let k = (key.style as u8, key.tfm_id, key.size_sp.sp());
+        if let Some(hit) = self.key_tfm_cache.get(&k) {
+            return (Arc::clone(&hit.0), hit.1);
+        }
+        let tfm = self.run_tfm_name(key);
+        let next_id = self.tfm_ids.len() as u32;
+        let tfm_id = *self.tfm_ids.entry(tfm.clone()).or_insert(next_id);
+        let arc: Arc<str> = Arc::from(tfm.into_boxed_str());
+        self.key_tfm_cache.insert(k, (Arc::clone(&arc), tfm_id));
+        (arc, tfm_id)
+    }
+
     fn load(&mut self, tfm: &str) -> Option<usize> {
         if let Some(r) = self.by_tfm.get(tfm) {
             return *r;
@@ -222,28 +296,30 @@ impl<'a> PdfFonts<'a> {
             .vfs
             .and_then(|v| v.read_pfb_for_tfm(tfm))
             .and_then(|(ps, bytes)| parse_font_program(ps, &bytes));
-        Some(self.insert_loaded(tfm, parsed)?)
+        self.insert_loaded(tfm, parsed)
     }
 
     /// Load the font programs of `tfms` (in this order) ahead of time, parsing them on all
     /// cores; decrypting and reading the charstrings is most of the cost of a font.
     pub fn preload(&mut self, tfms: &[String]) {
         let Some(vfs) = self.vfs else { return };
-        let mut todo: Vec<(&String, Option<(String, std::sync::Arc<[u8]>)>)> = Vec::new();
+        let mut todo: Vec<(&String, FontFileBytes)> = Vec::new();
         for t in tfms {
             if !self.by_tfm.contains_key(t.as_str()) && !todo.iter().any(|(n, _)| *n == t) {
                 todo.push((t, vfs.read_pfb_for_tfm(t)));
             }
         }
         let parsed = parse_font_programs(
-            todo.iter().map(|(_, f)| f.as_ref().map(|(ps, b)| (ps.clone(), b.clone()))).collect(),
+            todo.iter()
+                .map(|(_, f)| f.as_ref().map(|(ps, b)| (ps.clone(), Arc::clone(b))))
+                .collect(),
         );
         for ((t, _), p) in todo.iter().zip(parsed) {
             self.insert_loaded(t, p);
         }
     }
 
-    fn insert_loaded(&mut self, tfm: &str, loaded: Option<(String, ParsedPfb, Type1Program)>) -> Option<usize> {
+    fn insert_loaded(&mut self, tfm: &str, loaded: LoadedFontResult) -> Option<usize> {
         let tfm_dims = self
             .vfs
             .and_then(|v| v.read_tfm(tfm))
@@ -257,7 +333,11 @@ impl<'a> PdfFonts<'a> {
             let idx = self.embedded.len();
             self.embedded.push(EmbeddedFont {
                 alias: format!("F{}", idx + 1),
-                ps_name: if program.font_name.is_empty() { ps } else { program.font_name.clone() },
+                ps_name: if program.font_name.is_empty() {
+                    ps
+                } else {
+                    program.font_name.clone()
+                },
                 pfb,
                 program,
                 codes: vec![None; 256],
@@ -273,17 +353,19 @@ impl<'a> PdfFonts<'a> {
 
     /// Fallback fonts at the design size closest to the run's size.
     fn fallback_tfms(size_pt: f64) -> Vec<String> {
-        let nearest = |sizes: &[u32]| -> Vec<u32> {
-            let mut s: Vec<u32> = sizes.to_vec();
-            s.sort_by(|a, b| {
-                ((*a as f64) - size_pt)
-                    .abs()
-                    .partial_cmp(&((*b as f64) - size_pt).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            s
+        let nearest = |sizes: &[u32]| -> u32 {
+            let mut best = sizes[0];
+            let mut best_d = ((best as f64) - size_pt).abs();
+            for &sz in &sizes[1..] {
+                let d = ((sz as f64) - size_pt).abs();
+                if d < best_d {
+                    best = sz;
+                    best_d = d;
+                }
+            }
+            best
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(FALLBACK_FAMILIES.len() + 1);
         for fam in FALLBACK_FAMILIES {
             let sizes: &[u32] = match *fam {
                 "cmex" | "msam" | "msbm" | "cmtt" => &[10],
@@ -291,9 +373,8 @@ impl<'a> PdfFonts<'a> {
                 "cmmi" => &[5, 6, 7, 8, 9, 10, 12],
                 _ => CM_DESIGN_SIZES,
             };
-            if let Some(sz) = nearest(sizes).first() {
-                out.push(format!("{fam}{sz}"));
-            }
+            let sz = nearest(sizes);
+            out.push(format!("{fam}{sz}"));
         }
         out.push(String::from("psyr"));
         out
@@ -356,34 +437,66 @@ impl<'a> PdfFonts<'a> {
             '\u{2211}' | '\u{220F}' | '\u{222B}' | '\u{222E}' | '\u{221A}' | '\u{22C0}'
                 | '\u{22C1}' | '\u{22C2}' | '\u{22C3}'
         );
+        let names = candidates(ch);
+
+        // Fast check: try the primary font first without building the fallback list!
+        if !baseline_symbol {
+            if let Some(fi) = self.load(tfm) {
+                for name in &names {
+                    if let Some(code) = self.embedded[fi].code_for(name, &text) {
+                        let w = self.embedded[fi].width(name);
+                        self.resolved.push(Resolved {
+                            glyphs: vec![Placed {
+                                font: fi,
+                                code,
+                                dx: 0.0,
+                                dy: 0.0,
+                            }],
+                            advance: w,
+                        });
+                        let idx = Some((self.resolved.len() - 1) as u32);
+                        self.memo.insert(key, idx);
+                        return idx;
+                    }
+                }
+                if let Some(r) = self.compose(fi, ch) {
+                    self.resolved.push(r);
+                    let idx = Some((self.resolved.len() - 1) as u32);
+                    self.memo.insert(key, idx);
+                    return idx;
+                }
+            }
+        }
+
         let mut order: Vec<String> = Vec::new();
         if baseline_symbol {
             order.push(String::from("psyr"));
+            order.push(tfm.to_string());
         }
-        order.push(tfm.to_string());
         order.extend(
             Self::fallback_tfms(size_pt)
                 .into_iter()
                 .filter(|f| f != tfm && !(baseline_symbol && f == "psyr")),
         );
-        let names = candidates(ch);
 
         let mut found: Option<Resolved> = None;
-        // 1. A glyph for the character itself, in the run's font first.
         'fonts: for f_tfm in &order {
             let Some(fi) = self.load(f_tfm) else { continue };
             for name in &names {
                 if let Some(code) = self.embedded[fi].code_for(name, &text) {
                     let w = self.embedded[fi].width(name);
                     found = Some(Resolved {
-                        glyphs: vec![Placed { font: fi, code, dx: 0.0, dy: 0.0 }],
+                        glyphs: vec![Placed {
+                            font: fi,
+                            code,
+                            dx: 0.0,
+                            dy: 0.0,
+                        }],
                         advance: w,
                     });
                     break 'fonts;
                 }
             }
-            // Accented letters the primary font lacks: compose before trying other fonts,
-            // so the letter keeps the run's typeface.
             if f_tfm == tfm {
                 if let Some(r) = self.compose(fi, ch) {
                     found = Some(r);
@@ -410,15 +523,18 @@ impl<'a> PdfFonts<'a> {
     /// height and the x-height. Heights come from the TFM when the font is Computer Modern.
     fn compose(&mut self, fi: usize, ch: char) -> Option<Resolved> {
         if let Some(letters) = ligature_letters(ch) {
-            // A font without the ligature glyph (Times has no ff, ffi, ffl): its letters side
-            // by side, as the virtual font does.
             let font = &mut self.embedded[fi];
             let mut glyphs = Vec::new();
             let mut x = 0.0;
             for l in letters.chars() {
                 let name = l.to_string();
                 let code = font.code_for(&name, &name)?;
-                glyphs.push(Placed { font: fi, code, dx: x, dy: 0.0 });
+                glyphs.push(Placed {
+                    font: fi,
+                    code,
+                    dx: x,
+                    dy: 0.0,
+                });
                 x += font.width(&name);
             }
             return Some(Resolved { glyphs, advance: x });
@@ -432,8 +548,18 @@ impl<'a> PdfFonts<'a> {
             let dx = if ch == 'Ł' { -40.0 } else { 0.0 };
             return Some(Resolved {
                 glyphs: vec![
-                    Placed { font: fi, code: s, dx, dy: 0.0 },
-                    Placed { font: fi, code: b, dx: 0.0, dy: 0.0 },
+                    Placed {
+                        font: fi,
+                        code: s,
+                        dx,
+                        dy: 0.0,
+                    },
+                    Placed {
+                        font: fi,
+                        code: b,
+                        dx: 0.0,
+                        dy: 0.0,
+                    },
                 ],
                 advance: w,
             });
@@ -462,8 +588,18 @@ impl<'a> PdfFonts<'a> {
         };
         Some(Resolved {
             glyphs: vec![
-                Placed { font: fi, code: b, dx: 0.0, dy: 0.0 },
-                Placed { font: fi, code: a, dx, dy },
+                Placed {
+                    font: fi,
+                    code: b,
+                    dx: 0.0,
+                    dy: 0.0,
+                },
+                Placed {
+                    font: fi,
+                    code: a,
+                    dx,
+                    dy,
+                },
             ],
             advance: wb,
         })
@@ -478,7 +614,12 @@ impl<'a> PdfFonts<'a> {
         } else {
             431.0
         };
-        let slant = font.program.italic_angle.to_radians().tan().abs() * if font.program.italic_angle < 0.0 { 1.0 } else { -1.0 };
+        let slant = font.program.italic_angle.to_radians().tan().abs()
+            * if font.program.italic_angle < 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
         let (Some(fs), Some(code)) = (self.fonts, font.program.builtin_code(base)) else {
             return (default_h, 431.0, slant);
         };
@@ -519,19 +660,26 @@ impl<'a> PdfFonts<'a> {
             return;
         }
         let hz = 1.0 + (key.expand_permille as f64) / 1000.0;
-        let tfm = self.run_tfm_name(key);
-        let next_id = self.tfm_ids.len() as u32;
-        let tfm_id = *self.tfm_ids.entry(tfm.clone()).or_insert(next_id);
+        let (tfm, tfm_id) = self.resolve_key_tfm(key);
         if self.load(&tfm).is_none() && self.embedded.is_empty() {
             // No Type 1 fonts available at all (no TeX Live): fall back to base-14 Times.
             self.fallback_base14 = true;
-            let mut lit = Vec::new();
+            let mut lit = Vec::with_capacity(text.len());
             for ch in text.chars() {
                 lit.push(crate::win_ansi_byte(ch).unwrap_or(b'?'));
             }
-            let mut lit_s = String::new();
+            let mut lit_s = String::with_capacity(lit.len() + 8);
             crate::write_pdf_literal_bytes(&mut lit_s, &lit);
-            let _ = writeln!(s, "BT /FB {size:.3} Tf 1 0 0 1 {x_bp:.3} {y_bp:.3} Tm {lit_s} Tj ET");
+            s.push_str("BT /FB ");
+            crate::push_f3(s, size);
+            s.push_str(" Tf 1 0 0 1 ");
+            crate::push_f3(s, x_bp);
+            s.push(' ');
+            crate::push_f3(s, y_bp);
+            s.push(' ');
+            s.push_str("Tm ");
+            s.push_str(&lit_s);
+            s.push_str(" Tj ET\n");
             return;
         }
         let space_w = self
@@ -545,25 +693,26 @@ impl<'a> PdfFonts<'a> {
             let _ = writeln!(s, "{:.1} Tz", hz * 100.0);
         }
         let mut cur_x = x_bp;
-        let mut open: Option<(usize, f64)> = None; // font index and x of the open string
+        let mut open: Option<usize> = None; // font index of the open hex string
         let mut cur_font: Option<usize> = None;
-        let mut pending = String::new();
-        let flush = |s: &mut String, pending: &mut String, open: &mut Option<(usize, f64)>| {
-            if open.is_some() && !pending.is_empty() {
-                let _ = writeln!(s, "<{pending}> Tj");
+        let scale_factor = size * hz / 1000.0;
+        let size_over_1000 = size / 1000.0;
+
+        let flush = |s: &mut String, open: &mut Option<usize>| {
+            if open.is_some() {
+                s.push_str("> Tj\n");
+                *open = None;
             }
-            pending.clear();
-            *open = None;
         };
 
         for ch in text.chars() {
             if ch == ' ' {
-                flush(s, &mut pending, &mut open);
+                flush(s, &mut open);
                 cur_x += space_w * hz;
                 continue;
             }
             let Some(ri) = self.resolve(tfm_id, &tfm, size, ch) else {
-                flush(s, &mut pending, &mut open);
+                flush(s, &mut open);
                 cur_x += size * 0.5 * hz;
                 continue;
             };
@@ -571,35 +720,58 @@ impl<'a> PdfFonts<'a> {
             let advance = r.advance;
             let simple = r.glyphs.len() == 1 && r.glyphs[0].dx == 0.0 && r.glyphs[0].dy == 0.0;
             if simple {
-                let g = r.glyphs[0].clone();
-                if open.map(|(f, _)| f) != Some(g.font) {
-                    flush(s, &mut pending, &mut open);
+                let g = r.glyphs[0];
+                if open != Some(g.font) {
+                    flush(s, &mut open);
                     if cur_font != Some(g.font) {
-                        let _ = writeln!(s, "/{} {size:.3} Tf", self.embedded[g.font].alias);
+                        s.push('/');
+                        s.push_str(&self.embedded[g.font].alias);
+                        s.push(' ');
+                        crate::push_f3(s, size);
+                        s.push_str(" Tf\n");
                         cur_font = Some(g.font);
                     }
-                    let _ = writeln!(s, "1 0 0 1 {cur_x:.3} {y_bp:.3} Tm");
-                    open = Some((g.font, cur_x));
-                }
-                let _ = write!(pending, "{:02X}", g.code);
-                used.insert(g.font);
-            } else {
-                flush(s, &mut pending, &mut open);
-                let glyphs = r.glyphs.clone();
-                for g in &glyphs {
-                    if cur_font != Some(g.font) {
-                        let _ = writeln!(s, "/{} {size:.3} Tf", self.embedded[g.font].alias);
-                        cur_font = Some(g.font);
-                    }
-                    let gx = cur_x + g.dx * size * hz / 1000.0;
-                    let gy = y_bp + g.dy * size / 1000.0;
-                    let _ = writeln!(s, "1 0 0 1 {gx:.3} {gy:.3} Tm <{:02X}> Tj", g.code);
+                    s.push_str("1 0 0 1 ");
+                    crate::push_f3(s, cur_x);
+                    s.push(' ');
+                    crate::push_f3(s, y_bp);
+                    s.push_str(" Tm\n<");
+                    open = Some(g.font);
                     used.insert(g.font);
                 }
+                s.push(HEX[(g.code >> 4) as usize] as char);
+                s.push(HEX[(g.code & 0x0f) as usize] as char);
+            } else {
+                flush(s, &mut open);
+                let len = r.glyphs.len();
+                for gi in 0..len {
+                    let g = self.resolved[ri as usize].glyphs[gi];
+                    if cur_font != Some(g.font) {
+                        s.push('/');
+                        s.push_str(&self.embedded[g.font].alias);
+                        s.push(' ');
+                        crate::push_f3(s, size);
+                        s.push_str(" Tf\n");
+                        cur_font = Some(g.font);
+                        used.insert(g.font);
+                    } else {
+                        used.insert(g.font);
+                    }
+                    let gx = cur_x + g.dx * scale_factor;
+                    let gy = y_bp + g.dy * size_over_1000;
+                    s.push_str("1 0 0 1 ");
+                    crate::push_f3(s, gx);
+                    s.push(' ');
+                    crate::push_f3(s, gy);
+                    s.push_str(" Tm <");
+                    s.push(HEX[(g.code >> 4) as usize] as char);
+                    s.push(HEX[(g.code & 0x0f) as usize] as char);
+                    s.push_str("> Tj\n");
+                }
             }
-            cur_x += advance * size * hz / 1000.0;
+            cur_x += advance * scale_factor;
         }
-        flush(s, &mut pending, &mut open);
+        flush(s, &mut open);
         if key.expand_permille != 0 {
             s.push_str("100 Tz\n");
         }
@@ -618,8 +790,8 @@ impl<'a> PdfFonts<'a> {
             offsets.len() - 1
         };
         let mut ids = Vec::with_capacity(self.embedded.len());
-        // Subsetting, re-encrypting and compressing the font programs is independent per font
-        // and most of the PDF writer's time: do it on all cores.
+        // Subsetting, re-encrypting and compressing the font programs is independent per font:
+        // do it across cores.
         let mut programs = packed_font_programs(&self.embedded).into_iter();
         for f in &self.embedded {
             // Subset tag: six capital letters derived from the glyph set (PDF 1.7 §9.6.4).
@@ -630,9 +802,11 @@ impl<'a> PdfFonts<'a> {
                         h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
                     }
                 }
-                (0..6)
-                    .map(|i| (b'A' + ((h >> (i * 5)) % 26) as u8) as char)
-                    .collect::<String>()
+                let mut t = [0u8; 6];
+                for (i, slot) in t.iter_mut().enumerate() {
+                    *slot = b'A' + ((h >> (i * 5)) % 26) as u8;
+                }
+                String::from_utf8_lossy(&t).into_owned()
             };
             let ps_tagged = format!("{tag}+{}", f.ps_name);
             let font_id = alloc(offsets);
@@ -646,19 +820,22 @@ impl<'a> PdfFonts<'a> {
                 (Some(&a), Some(&b)) => (a, b),
                 _ => (32, 32),
             };
-            let mut diffs = String::new();
+            let mut diffs = String::with_capacity(used.len() * 10);
             let mut prev: Option<u8> = None;
             for &c in &used {
                 if prev.map_or(true, |p| p + 1 != c) {
                     let _ = write!(diffs, "{c} ");
                 }
-                let _ = write!(diffs, "/{} ", f.codes[c as usize].as_deref().unwrap_or(".notdef"));
+                diffs.push('/');
+                diffs.push_str(f.codes[c as usize].as_deref().unwrap_or(".notdef"));
+                diffs.push(' ');
                 prev = Some(c);
             }
-            let mut widths = String::new();
+            let mut widths = String::with_capacity((last - first + 1) as usize * 6);
             for c in first..=last {
                 let w = f.codes[c as usize].as_deref().map_or(0.0, |n| f.width(n));
-                let _ = write!(widths, "{} ", fmt_num(w));
+                push_fmt_num(&mut widths, w);
+                widths.push(' ');
             }
 
             offsets[font_id] = pdf.len();
@@ -669,10 +846,12 @@ impl<'a> PdfFonts<'a> {
             pdf.extend_from_slice(dict.as_bytes());
 
             let [x0, y0, x1, y1] = f.program.bbox;
-            // As pdfTeX: Ascent/Descent/CapHeight/XHeight/StemV from the TFM, the rest from
-            // the font program; without a TFM, the bounding box.
             let [ascent, descent, cap, xh, stemv] = f.tfm_dims.unwrap_or([y1, y0, y1, 0.0, 80.0]);
-            let xh_entry = if xh > 0.0 { format!(" /XHeight {}", fmt_num(xh)) } else { String::new() };
+            let xh_entry = if xh > 0.0 {
+                format!(" /XHeight {}", fmt_num(xh))
+            } else {
+                String::new()
+            };
             offsets[desc_id] = pdf.len();
             let desc = format!(
                 "{desc_id} 0 obj\n<< /Type /FontDescriptor /FontName /{ps} /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {}{xh_entry} /StemV {} /FontFile {file_id} 0 R >>\nendobj\n",
@@ -742,13 +921,19 @@ fn default_tfm_for_style(key: FontKey) -> String {
     })
 }
 
-fn fmt_num(v: f64) -> String {
+fn push_fmt_num(out: &mut String, v: f64) {
     let r = (v * 1000.0).round() / 1000.0;
     if r.fract() == 0.0 {
-        format!("{}", r as i64)
+        crate::push_i64(out, r as i64);
     } else {
-        format!("{r}")
+        let _ = write!(out, "{r}");
     }
+}
+
+fn fmt_num(v: f64) -> String {
+    let mut s = String::new();
+    push_fmt_num(&mut s, v);
+    s
 }
 
 /// The letters of a Unicode f-ligature (what TeX's ligatures ff, fi, fl, ffi, ffl are set as).
@@ -770,17 +955,24 @@ fn to_unicode_cmap(unicode: &[Option<String>]) -> String {
         .enumerate()
         .filter_map(|(c, u)| u.as_deref().filter(|s| !s.is_empty()).map(|s| (c, s)))
         .collect();
-    let mut s = String::from(
+    let mut s = String::with_capacity(320 + entries.len() * 14);
+    s.push_str(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
     );
     for chunk in entries.chunks(100) {
         let _ = writeln!(s, "{} beginbfchar", chunk.len());
-        for (c, u) in chunk {
-            let mut hex = String::new();
+        for &(c, u) in chunk {
+            s.push('<');
+            s.push(HEX[(c >> 4) & 0x0f] as char);
+            s.push(HEX[c & 0x0f] as char);
+            s.push_str("> <");
             for unit in u.encode_utf16() {
-                let _ = write!(hex, "{unit:04X}");
+                s.push(HEX[((unit >> 12) & 0x0f) as usize] as char);
+                s.push(HEX[((unit >> 8) & 0x0f) as usize] as char);
+                s.push(HEX[((unit >> 4) & 0x0f) as usize] as char);
+                s.push(HEX[(unit & 0x0f) as usize] as char);
             }
-            let _ = writeln!(s, "<{c:02X}> <{hex}>");
+            s.push_str(">\n");
         }
         s.push_str("endbfchar\n");
     }
