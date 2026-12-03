@@ -522,6 +522,15 @@ pub enum PrimId {
     Wave3BibAstroCmd,
     Wave3PolishCmd,
     Wave3PolishCmd2,
+    // Wave 4 native LaTeX2e / Plain TeX / arXiv primitives (appended to keep ids stable)
+    Wave4KernelCmd,
+    Wave4StringLoopCmd,
+    Wave4ChemRefLinkCmd,
+    Wave4ImsartBibCmd,
+    Wave4AcmApaciteCmd,
+    Wave4AstroClassPlotCmd,
+    Wave4MiscPkgCmd,
+    Wave4MiscPkgCmd2,
     // New primitives go above this line; then update `PrimId::LAST`.
 }
 
@@ -2265,8 +2274,371 @@ static LATEX_PRIMS: &[(&str, PrimId)] = &[
     ("textcelsius", PrimId::Wave3PolishCmd2),
     ("equation", PrimId::Wave3PolishCmd2),
     ("endequation", PrimId::Wave3PolishCmd2),
+    ("gather", PrimId::Wave3PolishCmd2),
+    ("endgather", PrimId::Wave3PolishCmd2),
+    ("align", PrimId::Wave3PolishCmd2),
+    ("endalign", PrimId::Wave3PolishCmd2),
+    ("multline", PrimId::Wave3PolishCmd2),
+    ("endmultline", PrimId::Wave3PolishCmd2),
+    ("flalign", PrimId::Wave3PolishCmd2),
+    ("endflalign", PrimId::Wave3PolishCmd2),
+    ("eqnarray", PrimId::Wave3PolishCmd2),
+    ("endeqnarray", PrimId::Wave3PolishCmd2),
     ("raisetag", PrimId::Wave3PolishCmd2),
     ("symbol", PrimId::Wave3PolishCmd2),
+    // Wave 4 kernel, string/loop, chemistry/ref, bibliography, class & package primitives
+    ("@makeother", PrimId::Wave4KernelCmd),
+    ("@sanitize", PrimId::Wave4KernelCmd),
+    ("@title", PrimId::Wave4KernelCmd),
+    ("@author", PrimId::Wave4KernelCmd),
+    ("@date", PrimId::Wave4KernelCmd),
+    ("@ifpackageloaded", PrimId::Wave4KernelCmd),
+    ("@ifclassloaded", PrimId::Wave4KernelCmd),
+    ("@ifpackagelater", PrimId::Wave4KernelCmd),
+    ("@ifclasslater", PrimId::Wave4KernelCmd),
+    ("addto", PrimId::Wave4KernelCmd),
+    ("@startsection", PrimId::Wave4KernelCmd),
+    ("@footnotetext", PrimId::Wave4KernelCmd),
+    ("blfootnote", PrimId::Wave4KernelCmd),
+    ("unmarkedfntext", PrimId::Wave4KernelCmd),
+    ("usecounter", PrimId::Wave4KernelCmd),
+    ("newfont", PrimId::Wave4KernelCmd),
+    ("thebibliography", PrimId::Wave4KernelCmd),
+    ("endthebibliography", PrimId::Wave4KernelCmd),
+    ("minipage", PrimId::Wave4KernelCmd),
+    ("endminipage", PrimId::Wave4KernelCmd),
+    ("sloppypar", PrimId::Wave4KernelCmd),
+    ("endsloppypar", PrimId::Wave4KernelCmd),
+    ("m@th", PrimId::Wave4KernelCmd),
+    ("normalcolor", PrimId::Wave4KernelCmd),
+    ("listfiles", PrimId::Wave4KernelCmd),
+    ("makeFNbottom", PrimId::Wave4KernelCmd),
+    ("makeFNmid", PrimId::Wave4KernelCmd),
+    ("swapnumbers", PrimId::Wave4KernelCmd),
+    ("cline", PrimId::Wave4KernelCmd),
+    ("cmidrule", PrimId::Wave4KernelCmd),
+    ("addlinespace", PrimId::Wave4KernelCmd),
+    ("specialrule", PrimId::Wave4KernelCmd),
+    ("tabucline", PrimId::Wave4KernelCmd),
+    ("endtrivlist", PrimId::Wave4KernelCmd),
+    ("appendixpage", PrimId::Wave4KernelCmd),
+    ("pushQED", PrimId::Wave4KernelCmd),
+    ("popQED", PrimId::Wave4KernelCmd),
+    ("singlespace", PrimId::Wave4KernelCmd),
+    ("spacing", PrimId::Wave4KernelCmd),
+    ("IfSubStr", PrimId::Wave4StringLoopCmd),
+    ("IfBeginWith", PrimId::Wave4StringLoopCmd),
+    ("IfEndWith", PrimId::Wave4StringLoopCmd),
+    ("IfEq", PrimId::Wave4StringLoopCmd),
+    ("IfStrEq", PrimId::Wave4StringLoopCmd),
+    ("IfInteger", PrimId::Wave4StringLoopCmd),
+    ("IfDecimal", PrimId::Wave4StringLoopCmd),
+    ("IfStrEqCase", PrimId::Wave4StringLoopCmd),
+    ("StrSubstitute", PrimId::Wave4StringLoopCmd),
+    ("StrBehind", PrimId::Wave4StringLoopCmd),
+    ("StrBefore", PrimId::Wave4StringLoopCmd),
+    ("StrLen", PrimId::Wave4StringLoopCmd),
+    ("isempty", PrimId::Wave4StringLoopCmd),
+    ("foreach", PrimId::Wave4StringLoopCmd),
+    ("NewEnviron", PrimId::Wave4StringLoopCmd),
+    ("RenewEnviron", PrimId::Wave4StringLoopCmd),
+    ("excludecomment", PrimId::Wave4StringLoopCmd),
+    ("includecomment", PrimId::Wave4StringLoopCmd),
+    ("specialcomment", PrimId::Wave4StringLoopCmd),
+    ("xpatchcmd", PrimId::Wave4StringLoopCmd),
+    ("newaliascnt", PrimId::Wave4StringLoopCmd),
+    ("aliascntresetthe", PrimId::Wave4StringLoopCmd),
+    ("ce", PrimId::Wave4ChemRefLinkCmd),
+    ("hyperlink", PrimId::Wave4ChemRefLinkCmd),
+    ("hypertarget", PrimId::Wave4ChemRefLinkCmd),
+    ("prettyref", PrimId::Wave4ChemRefLinkCmd),
+    ("aref", PrimId::Wave4ChemRefLinkCmd),
+    ("crefformat", PrimId::Wave4ChemRefLinkCmd),
+    ("Crefformat", PrimId::Wave4ChemRefLinkCmd),
+    ("crefrangeformat", PrimId::Wave4ChemRefLinkCmd),
+    ("Crefrangeformat", PrimId::Wave4ChemRefLinkCmd),
+    ("crefmultiformat", PrimId::Wave4ChemRefLinkCmd),
+    ("Crefmultiformat", PrimId::Wave4ChemRefLinkCmd),
+    ("crefalias", PrimId::Wave4ChemRefLinkCmd),
+    ("labelformat", PrimId::Wave4ChemRefLinkCmd),
+    ("pdfstringdefDisableCommands", PrimId::Wave4ChemRefLinkCmd),
+    ("pdftooltip", PrimId::Wave4ChemRefLinkCmd),
+    ("cites", PrimId::Wave4ChemRefLinkCmd),
+    ("parencite", PrimId::Wave4ChemRefLinkCmd),
+    ("citen", PrimId::Wave4ChemRefLinkCmd),
+    ("citeNS", PrimId::Wave4ChemRefLinkCmd),
+    ("linkable", PrimId::Wave4ChemRefLinkCmd),
+    ("burl", PrimId::Wave4ChemRefLinkCmd),
+    ("printead", PrimId::Wave4ImsartBibCmd),
+    ("setattribute", PrimId::Wave4ImsartBibCmd),
+    ("arxiv", PrimId::Wave4ImsartBibCmd),
+    ("thanksmark", PrimId::Wave4ImsartBibCmd),
+    ("sname", PrimId::Wave4ImsartBibCmd),
+    ("stitle", PrimId::Wave4ImsartBibCmd),
+    ("slink", PrimId::Wave4ImsartBibCmd),
+    ("sdescription", PrimId::Wave4ImsartBibCmd),
+    ("sdatatype", PrimId::Wave4ImsartBibCmd),
+    ("sfilename", PrimId::Wave4ImsartBibCmd),
+    ("bauthor", PrimId::Wave4ImsartBibCmd),
+    ("beditor", PrimId::Wave4ImsartBibCmd),
+    ("bsnm", PrimId::Wave4ImsartBibCmd),
+    ("bfnm", PrimId::Wave4ImsartBibCmd),
+    ("binits", PrimId::Wave4ImsartBibCmd),
+    ("bparticle", PrimId::Wave4ImsartBibCmd),
+    ("bsuffix", PrimId::Wave4ImsartBibCmd),
+    ("bseries", PrimId::Wave4ImsartBibCmd),
+    ("btitle", PrimId::Wave4ImsartBibCmd),
+    ("bjournal", PrimId::Wave4ImsartBibCmd),
+    ("bvolume", PrimId::Wave4ImsartBibCmd),
+    ("byear", PrimId::Wave4ImsartBibCmd),
+    ("bpages", PrimId::Wave4ImsartBibCmd),
+    ("bdoi", PrimId::Wave4ImsartBibCmd),
+    ("bmrnumber", PrimId::Wave4ImsartBibCmd),
+    ("banumber", PrimId::Wave4ImsartBibCmd),
+    ("bnote", PrimId::Wave4ImsartBibCmd),
+    ("bpublisher", PrimId::Wave4ImsartBibCmd),
+    ("blocation", PrimId::Wave4ImsartBibCmd),
+    ("bedition", PrimId::Wave4ImsartBibCmd),
+    ("baddress", PrimId::Wave4ImsartBibCmd),
+    ("bchapter", PrimId::Wave4ImsartBibCmd),
+    ("bcomment", PrimId::Wave4ImsartBibCmd),
+    ("bhowpublished", PrimId::Wave4ImsartBibCmd),
+    ("bissn", PrimId::Wave4ImsartBibCmd),
+    ("bisbn", PrimId::Wave4ImsartBibCmd),
+    ("bbook", PrimId::Wave4ImsartBibCmd),
+    ("barticle", PrimId::Wave4ImsartBibCmd),
+    ("bincollection", PrimId::Wave4ImsartBibCmd),
+    ("binproceedings", PrimId::Wave4ImsartBibCmd),
+    ("bmisc", PrimId::Wave4ImsartBibCmd),
+    ("endbarticle", PrimId::Wave4ImsartBibCmd),
+    ("endbbook", PrimId::Wave4ImsartBibCmd),
+    ("endbincollection", PrimId::Wave4ImsartBibCmd),
+    ("endbinproceedings", PrimId::Wave4ImsartBibCmd),
+    ("endbmisc", PrimId::Wave4ImsartBibCmd),
+    ("endbibitem", PrimId::Wave4ImsartBibCmd),
+    ("showDOI", PrimId::Wave4ImsartBibCmd),
+    ("showURL", PrimId::Wave4ImsartBibCmd),
+    ("showISBNx", PrimId::Wave4ImsartBibCmd),
+    ("showISBNxiii", PrimId::Wave4ImsartBibCmd),
+    ("showISSN", PrimId::Wave4ImsartBibCmd),
+    ("showLCCN", PrimId::Wave4ImsartBibCmd),
+    ("showCODEN", PrimId::Wave4ImsartBibCmd),
+    ("shownote", PrimId::Wave4ImsartBibCmd),
+    ("showarticletitle", PrimId::Wave4ImsartBibCmd),
+    ("showeprint", PrimId::Wave4ImsartBibCmd),
+    ("acmNumber", PrimId::Wave4AcmApaciteCmd),
+    ("acmVolume", PrimId::Wave4AcmApaciteCmd),
+    ("acmArticle", PrimId::Wave4AcmApaciteCmd),
+    ("acmMonth", PrimId::Wave4AcmApaciteCmd),
+    ("acmJournal", PrimId::Wave4AcmApaciteCmd),
+    ("acmformat", PrimId::Wave4AcmApaciteCmd),
+    ("startPage", PrimId::Wave4AcmApaciteCmd),
+    ("authors", PrimId::Wave4AcmApaciteCmd),
+    ("department", PrimId::Wave4AcmApaciteCmd),
+    ("teaser", PrimId::Wave4AcmApaciteCmd),
+    ("orcidA", PrimId::Wave4AcmApaciteCmd),
+    ("orcidB", PrimId::Wave4AcmApaciteCmd),
+    ("orcidC", PrimId::Wave4AcmApaciteCmd),
+    ("BBA", PrimId::Wave4AcmApaciteCmd),
+    ("BBAA", PrimId::Wave4AcmApaciteCmd),
+    ("BBAB", PrimId::Wave4AcmApaciteCmd),
+    ("BBOQ", PrimId::Wave4AcmApaciteCmd),
+    ("BBCQ", PrimId::Wave4AcmApaciteCmd),
+    ("BBOP", PrimId::Wave4AcmApaciteCmd),
+    ("BBCP", PrimId::Wave4AcmApaciteCmd),
+    ("BCBT", PrimId::Wave4AcmApaciteCmd),
+    ("BCBL", PrimId::Wave4AcmApaciteCmd),
+    ("BPBI", PrimId::Wave4AcmApaciteCmd),
+    ("BHBI", PrimId::Wave4AcmApaciteCmd),
+    ("APACyear", PrimId::Wave4AcmApaciteCmd),
+    ("APACrefauth", PrimId::Wave4AcmApaciteCmd),
+    ("APACrefYearMonthDay", PrimId::Wave4AcmApaciteCmd),
+    ("APACrefatitle", PrimId::Wave4AcmApaciteCmd),
+    ("APACrefbtitle", PrimId::Wave4AcmApaciteCmd),
+    ("APACjournalVolNumPages", PrimId::Wave4AcmApaciteCmd),
+    ("APACaddressPublisher", PrimId::Wave4AcmApaciteCmd),
+    ("APACinsertmetastar", PrimId::Wave4AcmApaciteCmd),
+    ("PrintBackRefs", PrimId::Wave4AcmApaciteCmd),
+    ("CurrentBib", PrimId::Wave4AcmApaciteCmd),
+    ("mciteSetBstSublistLabelBeginEnd", PrimId::Wave4AcmApaciteCmd),
+    ("mcitemaxwidthsubitemform", PrimId::Wave4AcmApaciteCmd),
+    ("mciteBstWouldAddEndPuncttrue", PrimId::Wave4AcmApaciteCmd),
+    ("mciteBstWouldAddEndPunctfalse", PrimId::Wave4AcmApaciteCmd),
+    ("doinum", PrimId::Wave4AcmApaciteCmd),
+    ("jyear", PrimId::Wave4AcmApaciteCmd),
+    ("issue", PrimId::Wave4AcmApaciteCmd),
+    ("issuenum", PrimId::Wave4AcmApaciteCmd),
+    ("artmonth", PrimId::Wave4AcmApaciteCmd),
+    ("copyrtyr", PrimId::Wave4AcmApaciteCmd),
+    ("copyrightinfo", PrimId::Wave4AcmApaciteCmd),
+    ("slugger", PrimId::Wave4AcmApaciteCmd),
+    ("toappear", PrimId::Wave4AcmApaciteCmd),
+    ("plotone", PrimId::Wave4AstroClassPlotCmd),
+    ("plottwo", PrimId::Wave4AstroClassPlotCmd),
+    ("plotfiddle", PrimId::Wave4AstroClassPlotCmd),
+    ("epsscale", PrimId::Wave4AstroClassPlotCmd),
+    ("epsfbox", PrimId::Wave4AstroClassPlotCmd),
+    ("epsffile", PrimId::Wave4AstroClassPlotCmd),
+    ("software", PrimId::Wave4AstroClassPlotCmd),
+    ("facilities", PrimId::Wave4AstroClassPlotCmd),
+    ("facility", PrimId::Wave4AstroClassPlotCmd),
+    ("apss", PrimId::Wave4AstroClassPlotCmd),
+    ("zap", PrimId::Wave4AstroClassPlotCmd),
+    ("offprints", PrimId::Wave4AstroClassPlotCmd),
+    ("Online", PrimId::Wave4AstroClassPlotCmd),
+    ("say", PrimId::Wave4AstroClassPlotCmd),
+    ("tbl", PrimId::Wave4AstroClassPlotCmd),
+    ("JournalTitle", PrimId::Wave4AstroClassPlotCmd),
+    ("Title", PrimId::Wave4AstroClassPlotCmd),
+    ("history", PrimId::Wave4AstroClassPlotCmd),
+    ("maketitleabstract", PrimId::Wave4AstroClassPlotCmd),
+    ("lineheight", PrimId::Wave4AstroClassPlotCmd),
+    ("extraAuth", PrimId::Wave4AstroClassPlotCmd),
+    ("authorcr", PrimId::Wave4AstroClassPlotCmd),
+    ("coltauthor", PrimId::Wave4AstroClassPlotCmd),
+    ("oneauthor", PrimId::Wave4AstroClassPlotCmd),
+    ("IEEEaftertitletext", PrimId::Wave4AstroClassPlotCmd),
+    ("IEEEyesnumber", PrimId::Wave4AstroClassPlotCmd),
+    ("IEEEnonumber", PrimId::Wave4AstroClassPlotCmd),
+    ("pretitle", PrimId::Wave4AstroClassPlotCmd),
+    ("posttitle", PrimId::Wave4AstroClassPlotCmd),
+    ("preauthor", PrimId::Wave4AstroClassPlotCmd),
+    ("postauthor", PrimId::Wave4AstroClassPlotCmd),
+    ("predate", PrimId::Wave4AstroClassPlotCmd),
+    ("postdate", PrimId::Wave4AstroClassPlotCmd),
+    ("reftitle", PrimId::Wave4AstroClassPlotCmd),
+    ("keyword", PrimId::Wave4AstroClassPlotCmd),
+    ("abbreviations", PrimId::Wave4AstroClassPlotCmd),
+    ("authorcontributions", PrimId::Wave4AstroClassPlotCmd),
+    ("conflictsofinterest", PrimId::Wave4AstroClassPlotCmd),
+    ("AtlasTitle", PrimId::Wave4AstroClassPlotCmd),
+    ("AtlasAbstract", PrimId::Wave4AstroClassPlotCmd),
+    ("PreprintIdNumber", PrimId::Wave4AstroClassPlotCmd),
+    ("AtlasRefCode", PrimId::Wave4AstroClassPlotCmd),
+    ("AtlasJournal", PrimId::Wave4AstroClassPlotCmd),
+    ("EventShortTitle", PrimId::Wave4AstroClassPlotCmd),
+    ("EventLongTitle", PrimId::Wave4AstroClassPlotCmd),
+    ("EventDate", PrimId::Wave4AstroClassPlotCmd),
+    ("EventLocation", PrimId::Wave4AstroClassPlotCmd),
+    ("EventYear", PrimId::Wave4AstroClassPlotCmd),
+    ("EventLogo", PrimId::Wave4AstroClassPlotCmd),
+    ("EventAcronym", PrimId::Wave4AstroClassPlotCmd),
+    ("supplement", PrimId::Wave4AstroClassPlotCmd),
+    ("jmlrproceedings", PrimId::Wave4AstroClassPlotCmd),
+    ("editors", PrimId::Wave4AstroClassPlotCmd),
+    ("algtext", PrimId::Wave4MiscPkgCmd),
+    ("nllabel", PrimId::Wave4MiscPkgCmd),
+    ("KwSty", PrimId::Wave4MiscPkgCmd),
+    ("SetAlgorithmName", PrimId::Wave4MiscPkgCmd),
+    ("SetAlgoInsideSkip", PrimId::Wave4MiscPkgCmd),
+    ("dontprintsemicolon", PrimId::Wave4MiscPkgCmd),
+    ("tikzexternalize", PrimId::Wave4MiscPkgCmd),
+    ("pgfmathdeclarefunction", PrimId::Wave4MiscPkgCmd),
+    ("pgfplotsboxplotvalue", PrimId::Wave4MiscPkgCmd),
+    ("includestandalone", PrimId::Wave4MiscPkgCmd),
+    ("epstopdfDeclareGraphicsRule", PrimId::Wave4MiscPkgCmd),
+    ("AppendGraphicsExtensions", PrimId::Wave4MiscPkgCmd),
+    ("OutputFile", PrimId::Wave4MiscPkgCmd),
+    ("definechangesauthor", PrimId::Wave4MiscPkgCmd),
+    ("added", PrimId::Wave4MiscPkgCmd),
+    ("deleted", PrimId::Wave4MiscPkgCmd),
+    ("replaced", PrimId::Wave4MiscPkgCmd),
+    ("setaddedmarkup", PrimId::Wave4MiscPkgCmd),
+    ("WarningFilter", PrimId::Wave4MiscPkgCmd),
+    ("ErrorFilter", PrimId::Wave4MiscPkgCmd),
+    ("sidecaptionvpos", PrimId::Wave4MiscPkgCmd),
+    ("loadglsentries", PrimId::Wave4MiscPkgCmd),
+    ("glsresetall", PrimId::Wave4MiscPkgCmd),
+    ("DeclareAcronym", PrimId::Wave4MiscPkgCmd),
+    ("newacro", PrimId::Wave4MiscPkgCmd),
+    ("frame", PrimId::Wave4MiscPkgCmd),
+    ("alt", PrimId::Wave4MiscPkgCmd),
+    ("setcapindent", PrimId::Wave4MiscPkgCmd),
+    ("setkomafont", PrimId::Wave4MiscPkgCmd),
+    ("newsiamremark", PrimId::Wave4MiscPkgCmd),
+    ("newsiamthm", PrimId::Wave4MiscPkgCmd),
+    ("newdir", PrimId::Wave4MiscPkgCmd),
+    ("setminted", PrimId::Wave4MiscPkgCmd),
+    ("numprint", PrimId::Wave4MiscPkgCmd),
+    ("textproc", PrimId::Wave4MiscPkgCmd),
+    ("underbar", PrimId::Wave4MiscPkgCmd),
+    ("ndash", PrimId::Wave4MiscPkgCmd),
+    ("mdash", PrimId::Wave4MiscPkgCmd),
+    ("Letter", PrimId::Wave4MiscPkgCmd),
+    ("textchi", PrimId::Wave4MiscPkgCmd),
+    ("cftpagenumbersoff", PrimId::Wave4MiscPkgCmd),
+    ("fxusetheme", PrimId::Wave4MiscPkgCmd),
+    ("fxsetface", PrimId::Wave4MiscPkgCmd),
+    ("presetkeys", PrimId::Wave4MiscPkgCmd),
+    ("pgfkeys", PrimId::Wave4MiscPkgCmd),
+    ("define@key", PrimId::Wave4MiscPkgCmd),
+    ("SelectInputMappings", PrimId::Wave4MiscPkgCmd),
+    ("AddToShipoutPictureFG", PrimId::Wave4MiscPkgCmd),
+    ("AtBeginShipout", PrimId::Wave4MiscPkgCmd),
+    ("SetWatermarkText", PrimId::Wave4MiscPkgCmd),
+    ("squeezetable", PrimId::Wave4MiscPkgCmd),
+    ("diaghead", PrimId::Wave4MiscPkgCmd),
+    ("sidesubfloat", PrimId::Wave4MiscPkgCmd),
+    ("subtable", PrimId::Wave4MiscPkgCmd),
+    ("otherdegrees", PrimId::Wave4MiscPkgCmd2),
+    ("dept", PrimId::Wave4MiscPkgCmd2),
+    ("advisor", PrimId::Wave4MiscPkgCmd2),
+    ("reader", PrimId::Wave4MiscPkgCmd2),
+    ("OnePageChapter", PrimId::Wave4MiscPkgCmd2),
+    ("dedication", PrimId::Wave4MiscPkgCmd2),
+    ("ToCisShort", PrimId::Wave4MiscPkgCmd2),
+    ("LoFisShort", PrimId::Wave4MiscPkgCmd2),
+    ("LoTisShort", PrimId::Wave4MiscPkgCmd2),
+    ("meter", PrimId::Wave4MiscPkgCmd2),
+    ("nano", PrimId::Wave4MiscPkgCmd2),
+    ("kilo", PrimId::Wave4MiscPkgCmd2),
+    ("mega", PrimId::Wave4MiscPkgCmd2),
+    ("giga", PrimId::Wave4MiscPkgCmd2),
+    ("milli", PrimId::Wave4MiscPkgCmd2),
+    ("centi", PrimId::Wave4MiscPkgCmd2),
+    ("second", PrimId::Wave4MiscPkgCmd2),
+    ("hertz", PrimId::Wave4MiscPkgCmd2),
+    ("watt", PrimId::Wave4MiscPkgCmd2),
+    ("volt", PrimId::Wave4MiscPkgCmd2),
+    ("ampere", PrimId::Wave4MiscPkgCmd2),
+    ("kelvin", PrimId::Wave4MiscPkgCmd2),
+    ("gram", PrimId::Wave4MiscPkgCmd2),
+    ("TeV", PrimId::Wave4MiscPkgCmd2),
+    ("GeV", PrimId::Wave4MiscPkgCmd2),
+    ("MeV", PrimId::Wave4MiscPkgCmd2),
+    ("keV", PrimId::Wave4MiscPkgCmd2),
+    ("eV", PrimId::Wave4MiscPkgCmd2),
+    ("fl", PrimId::Wave4MiscPkgCmd2),
+    ("rmi", PrimId::Wave4MiscPkgCmd2),
+    ("eads", PrimId::Wave4MiscPkgCmd2),
+    ("ocis", PrimId::Wave4MiscPkgCmd2),
+    ("quotingsetup", PrimId::Wave4MiscPkgCmd2),
+    ("DeclareCaptionType", PrimId::Wave4MiscPkgCmd2),
+    ("DeclareFloatFont", PrimId::Wave4MiscPkgCmd2),
+    ("spdefaulttheorem", PrimId::Wave4MiscPkgCmd2),
+    ("theoremsep", PrimId::Wave4MiscPkgCmd2),
+    ("noautomath", PrimId::Wave4MiscPkgCmd2),
+    ("includemovie", PrimId::Wave4MiscPkgCmd2),
+    ("black", PrimId::Wave4MiscPkgCmd2),
+    ("nullbox", PrimId::Wave4MiscPkgCmd2),
+    ("mintinline", PrimId::Wave4MiscPkgCmd2),
+    ("tikzmark", PrimId::Wave4MiscPkgCmd2),
+    ("SetEndCharOfAlgoLine", PrimId::Wave4MiscPkgCmd2),
+    ("Rotatebox", PrimId::Wave4MiscPkgCmd2),
+    ("motscles", PrimId::Wave4MiscPkgCmd2),
+    ("resume", PrimId::Wave4MiscPkgCmd2),
+    ("now", PrimId::Wave4MiscPkgCmd2),
+    ("savestack", PrimId::Wave4MiscPkgCmd2),
+    ("tabto", PrimId::Wave4MiscPkgCmd2),
+    ("runheading", PrimId::Wave4MiscPkgCmd2),
+    ("enauthor", PrimId::Wave4MiscPkgCmd2),
+    ("Volume", PrimId::Wave4MiscPkgCmd2),
+    ("reference", PrimId::Wave4MiscPkgCmd2),
+    ("pubdiscuss", PrimId::Wave4MiscPkgCmd2),
+    ("published", PrimId::Wave4MiscPkgCmd2),
+    ("appendixtables", PrimId::Wave4MiscPkgCmd2),
+    ("appendixfigures", PrimId::Wave4MiscPkgCmd2),
+    ("noappendix", PrimId::Wave4MiscPkgCmd2),
 ];
 
 static COUNT_PARAMS: &[(&str, usize)] = &[
@@ -2582,6 +2954,15 @@ const NATIVE_MATH_NAMES: &[&str] = &[
     "aligned", "dasharrow", "dashleftarrow", "dashrightarrow", "dotsc", "dotso", "endaligned",
     "endgathered", "endlgathered", "endrgathered", "endsplit", "ensurestackMath", "gathered",
     "lgathered", "rgathered", "split",
+    "EuScript", "MoveEqLeft", "RR", "SavedStyle", "ThisStyle", "Xhline", "addlinespace",
+    "arcdeg", "bBigg@", "bottomrule", "cancelto", "cdashline", "ce", "cline", "cmidrule",
+    "colonequals", "displaylines", "equalscolon", "given", "hdashline", "hline", "hstretch",
+    "mathbcal", "mathbfit", "midrule", "mleft", "mleftright", "mright", "reals", "restriction",
+    "scaleto", "specialrule", "tabucline", "tensor", "toprule", "varinjlim", "varprojlim",
+    "vect", "vstretch", "yvect",
+    "@@above", "@@abovewithdelims", "@@atop", "@@atopwithdelims", "@@over", "@@overwithdelims",
+    "cond", "cubed", "curl", "endalign", "endeqnarray", "endflalign", "endgather", "endmultline",
+    "poly", "polylog", "squared", "stretchto", "svect",
 ];
 
 /// A `CsBinding::Primitive` value keeps the `PrimId` in its low bits and, in the high bits,
@@ -2623,7 +3004,7 @@ fn prim_name(value: u16) -> Option<&'static str> {
 
 impl PrimId {
     /// The last variant of the enum; `from_u16` accepts `1..=LAST`.
-    pub const LAST: PrimId = PrimId::Wave3PolishCmd2;
+    pub const LAST: PrimId = PrimId::Wave4MiscPkgCmd2;
 
     pub fn from_u16(v: u16) -> Option<Self> {
         const _: () = assert!((PrimId::LAST as u16) <= PRIM_ID_MASK);
@@ -3743,6 +4124,19 @@ impl<'a> TexVm<'a> {
                 ("cmidrulewidth", DimenReg::LATEX_MISC_DIMEN),
                 ("aboverulesep", DimenReg::LATEX_MISC_DIMEN),
                 ("belowrulesep", DimenReg::LATEX_MISC_DIMEN),
+                ("abovetopsep", DimenReg::LATEX_MISC_DIMEN),
+                ("belowbottomsep", DimenReg::LATEX_MISC_DIMEN),
+                ("defaultaddspace", DimenReg::LATEX_MISC_DIMEN),
+                ("cmidrulesep", DimenReg::LATEX_MISC_DIMEN),
+                ("cmidrulekern", DimenReg::LATEX_MISC_DIMEN),
+                ("LTcapwidth", DimenReg::HSIZE),
+                ("ULdepth", DimenReg::LATEX_MISC_DIMEN),
+                ("ALG@thistlm", DimenReg::LATEX_ZERO_DIMEN),
+                ("xymatrixcolsep", DimenReg::LATEX_MISC_DIMEN),
+                ("xymatrixrowsep", DimenReg::LATEX_MISC_DIMEN),
+                ("bibhang", DimenReg::LATEX_MISC_DIMEN),
+                ("bibindent", DimenReg::LATEX_MISC_DIMEN),
+                ("headwidth", DimenReg::HSIZE),
             ];
             for (name, reg) in latex_dimens {
                 let id = self.interner.intern(name);
@@ -3769,7 +4163,15 @@ impl<'a> TexVm<'a> {
             }
 
             // Standard engine/class/conference conditionals (`ifpdf.sty`, `IEEEtran.cls`, `cvpr.sty`, `acl.sty`)
-            for true_if in ["ifpdf", "ifCLASSINFOpdf", "ifcvprfinal", "ificcvfinal", "ifaclfinal", "ifwacvfinal"] {
+            for true_if in [
+                "ifpdf",
+                "ifCLASSINFOpdf",
+                "ifcvprfinal",
+                "ificcvfinal",
+                "ifaclfinal",
+                "ifwacvfinal",
+                "ifoptionfinal",
+            ] {
                 let id = self.interner.intern(true_if);
                 self.eqtb
                     .set_cs(id, CsBinding::Primitive(PrimId::IfTrue as u16), true);
@@ -3963,13 +4365,13 @@ impl<'a> TexVm<'a> {
                 ("labelitemii", 0u8, Self::str_to_other_tokens("--", SourceSpan::default())),
                 ("labelitemiii", 0u8, Self::str_to_other_tokens("*", SourceSpan::default())),
                 ("labelitemiv", 0u8, Self::str_to_other_tokens("\u{00b7}", SourceSpan::default())),
-                ("theequation", 0u8, Self::str_to_tokens("\\arabic{equation}", SourceSpan::default())),
-                ("thesection", 0u8, Self::str_to_tokens("\\arabic{section}", SourceSpan::default())),
-                ("thesubsection", 0u8, Self::str_to_tokens("\\arabic{section}.\\arabic{subsection}", SourceSpan::default())),
-                ("thefigure", 0u8, Self::str_to_tokens("\\arabic{figure}", SourceSpan::default())),
-                ("thetable", 0u8, Self::str_to_tokens("\\arabic{table}", SourceSpan::default())),
-                ("thepage", 0u8, Self::str_to_tokens("\\arabic{page}", SourceSpan::default())),
-                ("thefootnote", 0u8, Self::str_to_tokens("\\arabic{footnote}", SourceSpan::default())),
+                ("theequation", 0u8, self.tokenize_tex_snippet("\\arabic{equation}", SourceSpan::default())),
+                ("thesection", 0u8, self.tokenize_tex_snippet("\\arabic{section}", SourceSpan::default())),
+                ("thesubsection", 0u8, self.tokenize_tex_snippet("\\arabic{section}.\\arabic{subsection}", SourceSpan::default())),
+                ("thefigure", 0u8, self.tokenize_tex_snippet("\\arabic{figure}", SourceSpan::default())),
+                ("thetable", 0u8, self.tokenize_tex_snippet("\\arabic{table}", SourceSpan::default())),
+                ("thepage", 0u8, self.tokenize_tex_snippet("\\arabic{page}", SourceSpan::default())),
+                ("thefootnote", 0u8, self.tokenize_tex_snippet("\\arabic{footnote}", SourceSpan::default())),
                 ("figurename", 0u8, Self::str_to_other_tokens("Figure", SourceSpan::default())),
                 ("tablename", 0u8, Self::str_to_other_tokens("Table", SourceSpan::default())),
                 ("refname", 0u8, Self::str_to_other_tokens("References", SourceSpan::default())),
@@ -3987,6 +4389,35 @@ impl<'a> TexVm<'a> {
                 ("remarkname", 0u8, Self::str_to_other_tokens("Remark", SourceSpan::default())),
                 ("examplename", 0u8, Self::str_to_other_tokens("Example", SourceSpan::default())),
                 ("ackname", 0u8, Self::str_to_other_tokens("Acknowledgments", SourceSpan::default())),
+                ("assumptionname", 0u8, Self::str_to_other_tokens("Assumption", SourceSpan::default())),
+                ("conditionname", 0u8, Self::str_to_other_tokens("Condition", SourceSpan::default())),
+                ("conjecturename", 0u8, Self::str_to_other_tokens("Conjecture", SourceSpan::default())),
+                ("rep@title", 0u8, Self::str_to_other_tokens("Theorem", SourceSpan::default())),
+                ("@firstpage", 0u8, Self::str_to_other_tokens("1", SourceSpan::default())),
+                ("@lastpage", 0u8, Self::str_to_other_tokens("1", SourceSpan::default())),
+                (
+                    "citeauthoryear",
+                    3u8,
+                    {
+                        let mut v = vec![Token::new(TokenKind::ParamSlot(2), SourceSpan::default())];
+                        v.extend(Self::str_to_other_tokens(" (", SourceSpan::default()));
+                        v.push(Token::new(TokenKind::ParamSlot(3), SourceSpan::default()));
+                        v.extend(Self::str_to_other_tokens(")", SourceSpan::default()));
+                        v
+                    },
+                ),
+                ("TO", 0u8, self.tokenize_tex_snippet("\\textbf{to}", SourceSpan::default())),
+                ("DOWNTO", 0u8, self.tokenize_tex_snippet("\\textbf{downto}", SourceSpan::default())),
+                ("OR", 0u8, self.tokenize_tex_snippet("\\textbf{or}", SourceSpan::default())),
+                ("XOR", 0u8, self.tokenize_tex_snippet("\\textbf{xor}", SourceSpan::default())),
+                (
+                    "dospecials",
+                    0u8,
+                    self.tokenize_tex_snippet(
+                        "\\do\\ \\do\\\\\\do\\{\\do\\}\\do\\$\\do\\&\\do\\#\\do\\^\\do\\_\\do\\%\\do\\~",
+                        SourceSpan::default(),
+                    ),
+                ),
                 ("algorithmicrequire", 0u8, Self::str_to_other_tokens("Require:", SourceSpan::default())),
                 ("algorithmicensure", 0u8, Self::str_to_other_tokens("Ensure:", SourceSpan::default())),
                 ("algorithmicinput", 0u8, Self::str_to_other_tokens("Input:", SourceSpan::default())),
@@ -4119,16 +4550,29 @@ impl<'a> TexVm<'a> {
                 ("@m", CsBinding::MathCharDef(1000)),
                 ("@M", CsBinding::MathCharDef(10000)),
                 ("@MM", CsBinding::MathCharDef(20000)),
+                ("@m", CsBinding::MathCharDef(1000)),
+                ("@Mi", CsBinding::MathCharDef(10001)),
+                ("@Mii", CsBinding::MathCharDef(10002)),
+                ("@Miii", CsBinding::MathCharDef(10003)),
+                ("@Miv", CsBinding::MathCharDef(10004)),
+                ("sixt@@n", CsBinding::CharDef(16)),
+                ("@cclv", CsBinding::CharDef(255)),
+                ("@cclvi", CsBinding::CharDef(256)),
                 ("footins", CsBinding::CharDef(254)),
                 ("topins", CsBinding::CharDef(253)),
-                ("voidb@x", CsBinding::CharDef(252)),
-                ("strutbox", CsBinding::CharDef(251)),
-                ("@tempboxa", CsBinding::CharDef(249)),
-                ("rootbox", CsBinding::CharDef(248)),
+                ("voidb@x", CsBinding::CharDef(3880)),
+                ("strutbox", CsBinding::CharDef(3881)),
+                ("@tempboxa", CsBinding::CharDef(3882)),
+                ("@tempboxb", CsBinding::CharDef(3883)),
+                ("rootbox", CsBinding::CharDef(3884)),
+                ("tmpbox", CsBinding::CharDef(3885)),
+                ("@let@token", CsBinding::Primitive(PrimId::Relax as u16)),
                 ("interfootnotelinepenalty", CsBinding::CountDef(CountReg::LATEX_MISC_COUNT as u16)),
-                ("@tempcnta", CsBinding::CountDef(3490)),
-                ("@tempcntb", CsBinding::CountDef(3491)),
-                ("mscount", CsBinding::CountDef(3492)),
+                ("count@", CsBinding::CountDef(3870)),
+                ("@tempcnta", CsBinding::CountDef(3871)),
+                ("@tempcntb", CsBinding::CountDef(3872)),
+                ("@tempcntc", CsBinding::CountDef(3873)),
+                ("mscount", CsBinding::CountDef(3874)),
                 ("maxdimen", CsBinding::DimenDef(DimenReg::LATEX_MAXDIMEN as u16)),
                 ("z@", CsBinding::DimenDef(DimenReg::LATEX_ZERO_DIMEN as u16)),
                 ("normallineskiplimit", CsBinding::DimenDef(DimenReg::LATEX_ZERO_DIMEN as u16)),
@@ -4136,15 +4580,18 @@ impl<'a> TexVm<'a> {
                 ("jot", CsBinding::DimenDef(DimenReg::LATEX_JOT as u16)),
                 ("arrayrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ARRAYRULEWIDTH as u16)),
                 ("colrulewidth", CsBinding::DimenDef(DimenReg::LATEX_ARRAYRULEWIDTH as u16)),
-                ("@tempdima", CsBinding::DimenDef(3490)),
-                ("@tempdimb", CsBinding::DimenDef(3491)),
-                ("@tempdimc", CsBinding::DimenDef(3492)),
-                ("epsfxsize", CsBinding::DimenDef(3493)),
-                ("epsfysize", CsBinding::DimenDef(3494)),
-                ("epsftsize", CsBinding::DimenDef(3495)),
-                ("epsfrsize", CsBinding::DimenDef(3496)),
-                ("epsfframemargin", CsBinding::DimenDef(3497)),
-                ("epsfframethickness", CsBinding::DimenDef(3498)),
+                ("dimen@", CsBinding::DimenDef(3870)),
+                ("dimen@i", CsBinding::DimenDef(3871)),
+                ("dimen@ii", CsBinding::DimenDef(3872)),
+                ("@tempdima", CsBinding::DimenDef(3873)),
+                ("@tempdimb", CsBinding::DimenDef(3874)),
+                ("@tempdimc", CsBinding::DimenDef(3875)),
+                ("epsfxsize", CsBinding::DimenDef(3876)),
+                ("epsfysize", CsBinding::DimenDef(3877)),
+                ("epsftsize", CsBinding::DimenDef(3878)),
+                ("epsfrsize", CsBinding::DimenDef(3879)),
+                ("epsfframemargin", CsBinding::DimenDef(3880)),
+                ("epsfframethickness", CsBinding::DimenDef(3881)),
                 ("FBwidth", CsBinding::DimenDef(DimenReg::HSIZE as u16)),
                 ("z@skip", CsBinding::SkipDef(SkipReg::LATEX_ZERO_SKIP as u16)),
                 ("smallskipamount", CsBinding::SkipDef(SkipReg::LATEX_SMALLSKIP_AMOUNT as u16)),
@@ -4153,11 +4600,19 @@ impl<'a> TexVm<'a> {
                 ("normalbaselineskip", CsBinding::SkipDef(SkipReg::BASELINESKIP as u16)),
                 ("normallineskip", CsBinding::SkipDef(SkipReg::LINESKIP as u16)),
                 ("hideskip", CsBinding::SkipDef(SkipReg::LATEX_MISC_SKIP as u16)),
-                ("@tempskipa", CsBinding::SkipDef(3490)),
-                ("@tempskipb", CsBinding::SkipDef(3491)),
-                ("@temptokena", CsBinding::ToksDef(3490)),
-                ("headline", CsBinding::ToksDef(3491)),
-                ("footline", CsBinding::ToksDef(3492)),
+                ("skip@", CsBinding::SkipDef(3870)),
+                ("@tempskipa", CsBinding::SkipDef(3871)),
+                ("@tempskipb", CsBinding::SkipDef(3872)),
+                ("@tempskipc", CsBinding::SkipDef(3873)),
+                ("muskip@", CsBinding::MuskipDef(3870)),
+                ("toks@", CsBinding::ToksDef(3870)),
+                ("@temptokena", CsBinding::ToksDef(3871)),
+                ("@temptokenb", CsBinding::ToksDef(3872)),
+                ("headline", CsBinding::ToksDef(3873)),
+                ("footline", CsBinding::ToksDef(3874)),
+                ("aclfinaltrue", CsBinding::Primitive(PrimId::Relax as u16)),
+                ("icbfinalcopy", CsBinding::Primitive(PrimId::Relax as u16)),
+                ("draftfalse", CsBinding::Primitive(PrimId::Relax as u16)),
                 ("mathalpha", CsBinding::CharDef(7)),
                 ("reset@font", CsBinding::Primitive(PrimId::SwitchRm as u16)),
                 ("fnmsep", CsBinding::LetChar(',', CatCode::Other)),
@@ -5672,6 +6127,54 @@ impl<'a> TexVm<'a> {
                     }
                     Ok(Vec::new())
                 }
+                Some(PrimId::AuthorMeta) if self.bound_prim_name(cs_id) == "ead" => {
+                    let _ = self.handle_author_meta_cmd(cs_id, tok.span);
+                    Ok(Vec::new())
+                }
+                Some(PrimId::Wave3MetaCmd) if self.bound_prim_name(cs_id) == "thanksref" => {
+                    let _ = self.try_read_bracket_tokens();
+                    let _ = self.read_macro_arg();
+                    Ok(Vec::new())
+                }
+                Some(PrimId::Wave4ImsartBibCmd)
+                    if matches!(self.bound_prim_name(cs_id), "printead" | "thanksmark") =>
+                {
+                    Ok(self.eval_wave4_imsart_expand(cs_id, tok.span))
+                }
+                Some(PrimId::Wave4KernelCmd)
+                    if matches!(
+                        self.bound_prim_name(cs_id),
+                        "@title"
+                            | "@author"
+                            | "@date"
+                            | "@ifpackageloaded"
+                            | "@ifclassloaded"
+                            | "@ifpackagelater"
+                            | "@ifclasslater"
+                    ) =>
+                {
+                    Ok(self.eval_wave4_kernel_expand(cs_id, tok.span))
+                }
+                Some(PrimId::Wave4StringLoopCmd)
+                    if matches!(
+                        self.bound_prim_name(cs_id),
+                        "IfSubStr"
+                            | "IfBeginWith"
+                            | "IfEndWith"
+                            | "IfEq"
+                            | "IfStrEq"
+                            | "IfInteger"
+                            | "IfDecimal"
+                            | "IfStrEqCase"
+                            | "StrSubstitute"
+                            | "StrBehind"
+                            | "StrBefore"
+                            | "StrLen"
+                            | "isempty"
+                    ) =>
+                {
+                    Ok(self.eval_wave4_string_expand(cs_id, tok.span))
+                }
                 _ => Err(tok),
             },
             _ => Err(tok),
@@ -5971,6 +6474,56 @@ impl<'a> TexVm<'a> {
                 | "bytefield"
                 | "savesym"
                 | "perpage"
+                | "achemso"
+                | "mhchem"
+                | "eurosym"
+                | "ctable"
+                | "changes"
+                | "lastpage"
+                | "type1cm"
+                | "subfloat"
+                | "xr"
+                | "hypcap"
+                | "tikz-qtree"
+                | "eso-pic"
+                | "underscore"
+                | "proof"
+                | "tensor"
+                | "xstring"
+                | "datetime"
+                | "scrextend"
+                | "mdwmath"
+                | "titling"
+                | "svg"
+                | "bigints"
+                | "prettyref"
+                | "apacite"
+                | "numprint"
+                | "aliascnt"
+                | "minted"
+                | "pdfcomment"
+                | "a4wide"
+                | "quotmark"
+                | "quoting"
+                | "calrsfs"
+                | "ascmac"
+                | "eqnarray"
+                | "subeqnarray"
+                | "bigdelim"
+                | "romannum"
+                | "yfonts"
+                | "hypernat"
+                | "qtree"
+                | "exscale"
+                | "complexity"
+                | "varioref"
+                | "upquote"
+                | "here"
+                | "icomma"
+                | "tikz-dependency"
+                | "eepic"
+                | "minibox"
+                | "shadow"
         ) || [
             "neurips", "nips", "icml", "iclr", "cvpr", "iccv", "eccv", "wacv", "acl", "emnlp",
             "naacl", "eacl", "coling", "aaai", "ijcai", "aistats",
@@ -9746,6 +10299,37 @@ impl<'a> TexVm<'a> {
                 }
                 let twoside = twoside_opt.unwrap_or(cls_lower == "book");
                 self.apply_standard_class_geometry(want_twocol, twoside);
+                if matches!(cls_lower.as_str(), "amsart") && !want_twocol {
+                    // Measured from TeX Live `amsart.cls`: \textwidth=360.0pt, \textheight=584.0pt, \parindent=12.0pt.
+                    let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+                    let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+                    let tw = Scaled::from_pt_f64(360.0);
+                    let th = Scaled::from_pt_f64(584.0);
+                    let h_off = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
+                    let v_off = Scaled::from_sp((ph.sp() - th.sp()) / 2);
+                    self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
+                    self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
+                    self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                    self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
+                    self.eqtb
+                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(12.0), true);
+                } else if matches!(cls_lower.as_str(), "llncs" | "lncs") && !want_twocol {
+                    // Measured from TeX Live `llncs.cls`: \textwidth=347.12354pt, \textheight=549.13828pt, \parindent=15.0pt.
+                    let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+                    let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+                    let tw = Scaled::from_pt_f64(347.12354);
+                    let th = Scaled::from_pt_f64(549.13828);
+                    let h_off = Scaled::from_sp((pw.sp() - tw.sp()) / 2);
+                    let v_off = Scaled::from_sp((ph.sp() - th.sp()) / 2);
+                    self.eqtb.set_dimen(DimenReg::HOFFSET, h_off, true);
+                    self.eqtb.set_dimen(DimenReg::VOFFSET, v_off, true);
+                    self.eqtb.set_dimen(DimenReg::HSIZE, tw, true);
+                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, tw, true);
+                    self.eqtb.set_dimen(DimenReg::VSIZE, th, true);
+                    self.eqtb
+                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0), true);
+                }
                 if want_twocol {
                     return Some(StomachCommand::SetColumns {
                         columns: 2,
@@ -10050,15 +10634,34 @@ impl<'a> TexVm<'a> {
                         return Some(StomachCommand::BeginDocument { safe_offset, line });
                     }
                     "abstract" => {
+                        let need_frontmatter_title = self.env_stack.iter().any(|e| e == "frontmatter")
+                            && !self.title_text.is_empty()
+                            && !self.env_stack.iter().any(|e| e == "__ftx_titled_fm");
+                        if need_frontmatter_title {
+                            self.env_stack.push(String::from("__ftx_titled_fm"));
+                            let mut reopen = self.tokenize_tex_snippet("\\begin{abstract}", span);
+                            self.push_tokens(reopen.drain(..).collect());
+                            return Some(StomachCommand::MakeTitle {
+                                title: self.title_text.clone(),
+                                author: self.author_text.clone(),
+                                date: self.date_text.clone(),
+                                span,
+                            });
+                        }
                         self.open_group();
                         self.env_stack.push(env.clone());
                         self.push_env_hook(&format!("__ftx_env_beg_{env}"));
                         return Some(StomachCommand::BeginAbstract { span });
                     }
                     "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"
-                    | "supertabular" | "mpsupertabular" | "xtabular" => {
+                    | "supertabular" | "mpsupertabular" | "xtabular" | "oldtabular" | "tabu"
+                    | "longtabu" => {
                         if matches!(env.as_str(), "tabular*" | "tabularx" | "tabulary") {
                             let _ = self.read_braced_or_word_text();
+                        } else if matches!(env.as_str(), "tabu" | "longtabu") {
+                            if self.try_consume_keyword("to") || self.try_consume_keyword("spread") {
+                                let _ = self.read_stream_dimen();
+                            }
                         }
                         let _ = self.try_read_bracket_tokens();
                         let col_spec = self.read_braced_or_word_text();
@@ -10089,7 +10692,8 @@ impl<'a> TexVm<'a> {
                     }
                     "comment" | "filecontents" | "filecontents*" | "CCSXML" | "pspicture"
                     | "pspicture*" | "pgfpicture" | "forest" | "bchart" | "dependency"
-                    | "tikzonimage" | "fmffile" => {
+                    | "tikzonimage" | "fmffile" | "tocentry" | "anonsuppress"
+                    | "sequencediagram" => {
                         let _ = self.read_raw_verbatim_env(&env);
                         return None;
                     }
@@ -10208,11 +10812,12 @@ impl<'a> TexVm<'a> {
                         });
                     }
                     "itemize" | "enumerate" | "description" | "compactitem" | "compactenum"
-                    | "compactdesc" | "inparaenum" | "inparaitem" | "itemize*" | "enumerate*"
+                    | "compactdesc" | "inparaenum" | "inparaitem" | "inparadesc" | "asparaenum"
+                    | "asparaitem" | "asparadesc" | "itemize*" | "enumerate*"
                     | "description*" => {
                         let is_enum_env = matches!(
                             env.as_str(),
-                            "enumerate" | "enumerate*" | "compactenum" | "inparaenum"
+                            "enumerate" | "enumerate*" | "compactenum" | "inparaenum" | "asparaenum"
                         );
                         let opt = self
                             .try_read_bracket_tokens()
@@ -10248,10 +10853,12 @@ impl<'a> TexVm<'a> {
                         self.push_tokens(decls);
                         return None;
                     }
-                    "wrapfigure" | "wraptable" => {
+                    "wrapfigure" | "wraptable" | "floatingfigure" | "floatingtable" => {
                         let _lines = self.try_read_bracket_tokens();
-                        let _place = self.read_braced_or_word_text();
-                        let _overhang = self.try_read_bracket_tokens();
+                        if matches!(env.as_str(), "wrapfigure" | "wraptable") {
+                            let _place = self.read_braced_or_word_text();
+                            let _overhang = self.try_read_bracket_tokens();
+                        }
                         let w_toks = self.read_macro_arg();
                         let w_str = self.tokens_to_serialized_tex(&w_toks);
                         let sub_w = self.parse_dimen_from_str(&w_str);
@@ -10375,7 +10982,22 @@ impl<'a> TexVm<'a> {
                     | "mathpar"
                     | "program"
                     | "floatrow"
-                    | "bytefield" => {
+                    | "bytefield"
+                    | "aug"
+                    | "supplement"
+                    | "samepage"
+                    | "longtab"
+                    | "longrotatetable"
+                    | "suppinfo"
+                    | "graphicalabstract"
+                    | "fleqn"
+                    | "hangparas"
+                    | "codebox"
+                    | "contact"
+                    | "lrbox"
+                    | "bottomstuff"
+                    | "APACrefauthors"
+                    | "APACrefURL" => {
                         if matches!(
                             env.as_str(),
                             "tcolorbox"
@@ -10388,6 +11010,8 @@ impl<'a> TexVm<'a> {
                                 | "bibunit"
                                 | "floatrow"
                                 | "bytefield"
+                                | "supplement"
+                                | "APACrefURL"
                         ) {
                             let _ = self.try_read_bracket_tokens();
                         }
@@ -10401,10 +11025,14 @@ impl<'a> TexVm<'a> {
                                 | "rotate"
                                 | "biography"
                                 | "bytefield"
+                                | "lrbox"
                         ) {
-                            let _ = self.read_braced_or_word_text();
+                            let _ = self.read_macro_arg();
                         }
-                        if matches!(env.as_str(), "CJK" | "CJK*" | "adjustwidth" | "adjustwidth*") {
+                        if matches!(
+                            env.as_str(),
+                            "CJK" | "CJK*" | "adjustwidth" | "adjustwidth*" | "hangparas"
+                        ) {
                             let _ = self.read_braced_or_word_text();
                             let _ = self.read_braced_or_word_text();
                         }
@@ -10538,7 +11166,8 @@ impl<'a> TexVm<'a> {
                         return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
                     }
                     "figure" | "figure*" | "table" | "table*" | "algorithm" | "algorithm*"
-                    | "algorithm2e" | "algorithm2e*" | "sidewaysfigure" | "sidewaysfigure*"
+                    | "algorithm2e" | "algorithm2e*" | "function" | "function*" | "procedure"
+                    | "procedure*" | "teaserfigure" | "sidewaysfigure" | "sidewaysfigure*"
                     | "sidewaystable" | "sidewaystable*" | "SCfigure" | "SCfigure*"
                     | "SCtable" | "SCtable*" | "listing" | "listing*" => {
                         if env.starts_with("SC") {
@@ -10640,8 +11269,10 @@ impl<'a> TexVm<'a> {
                             line,
                         });
                     }
-                    "thebibliography" => {
-                        let _widest = self.read_braced_or_word_text();
+                    "thebibliography" | "mcitethebibliography" | "mcbibliography" | "references" => {
+                        if env != "references" {
+                            let _widest = self.read_braced_or_word_text();
+                        }
                         self.open_group();
                         self.env_stack.push(env);
                         let (safe_offset, line) = self.current_safe_main_cursor();
@@ -10655,16 +11286,18 @@ impl<'a> TexVm<'a> {
                         });
                     }
                     _ => {
-                        if let Some(env_cs) = self.interner.lookup(&env) {
-                            if self.is_cs_defined_not_relax(env_cs) {
-                                self.open_group();
-                                self.env_stack.push(env.clone());
-                                self.push_env_hook(&format!("__ftx_env_beg_{env}"));
-                                self.push_tokens(vec![Token::new(
-                                    TokenKind::ControlSeq(env_cs),
-                                    span,
-                                )]);
-                                return None;
+                        if !env.is_empty() && env != "begin" && env != "end" {
+                            if let Some(env_cs) = self.interner.lookup(&env) {
+                                if self.is_cs_defined_not_relax(env_cs) {
+                                    self.open_group();
+                                    self.env_stack.push(env.clone());
+                                    self.push_env_hook(&format!("__ftx_env_beg_{env}"));
+                                    self.push_tokens(vec![Token::new(
+                                        TokenKind::ControlSeq(env_cs),
+                                        span,
+                                    )]);
+                                    return None;
+                                }
                             }
                         }
                         if let Some((title_label, italic_body)) = Self::fallback_theorem_env(&env) {
@@ -10736,14 +11369,35 @@ impl<'a> TexVm<'a> {
                     self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
                     return Some(StomachCommand::EndAbstract { span });
                 }
-                if let Some(end_cs) = self.interner.lookup(&format!("end{env}")) {
-                    if self.is_cs_defined_not_relax(end_cs) {
-                        let eg = self.interner.intern("__ferritex_endgroup");
-                        self.push_tokens(vec![
-                            Token::new(TokenKind::ControlSeq(end_cs), span),
-                            Token::new(TokenKind::ControlSeq(eg), span),
-                        ]);
-                        return None;
+                if !env.is_empty()
+                    && !matches!(
+                        env.as_str(),
+                        "end"
+                            | "minipage"
+                            | "thebibliography"
+                            | "mcitethebibliography"
+                            | "mcbibliography"
+                            | "sloppypar"
+                            | "equation"
+                            | "gather"
+                            | "align"
+                            | "multline"
+                            | "flalign"
+                            | "eqnarray"
+                            | "aligned"
+                            | "gathered"
+                            | "split"
+                    )
+                {
+                    if let Some(end_cs) = self.interner.lookup(&format!("end{env}")) {
+                        if self.is_cs_defined_not_relax(end_cs) {
+                            let eg = self.interner.intern("__ferritex_endgroup");
+                            self.push_tokens(vec![
+                                Token::new(TokenKind::ControlSeq(end_cs), span),
+                                Token::new(TokenKind::ControlSeq(eg), span),
+                            ]);
+                            return None;
+                        }
                     }
                 }
                 self.close_group();
@@ -10780,8 +11434,10 @@ impl<'a> TexVm<'a> {
                         Some(StomachCommand::EndSubfigure { span })
                     }
                     "figure" | "figure*" | "table" | "table*" | "algorithm" | "algorithm*"
-                    | "algorithm2e" | "algorithm2e*" | "sidewaysfigure" | "sidewaysfigure*"
+                    | "algorithm2e" | "algorithm2e*" | "function" | "function*" | "procedure"
+                    | "procedure*" | "teaserfigure" | "sidewaysfigure" | "sidewaysfigure*"
                     | "sidewaystable" | "sidewaystable*" | "wrapfigure" | "wraptable"
+                    | "floatingfigure" | "floatingtable"
                     | "SCfigure" | "SCfigure*" | "SCtable" | "SCtable*" | "listing"
                     | "listing*" => {
                         Some(StomachCommand::EndFloat {
@@ -10794,8 +11450,42 @@ impl<'a> TexVm<'a> {
                         columns: 1,
                         spanning_header: false,
                     }),
+                    "aug" => {
+                        if !self.title_text.is_empty()
+                            && !self.env_stack.iter().any(|e| e == "__ftx_titled_fm")
+                        {
+                            if self.env_stack.iter().any(|e| e == "frontmatter") {
+                                self.env_stack.push(String::from("__ftx_titled_fm"));
+                            }
+                            Some(StomachCommand::MakeTitle {
+                                title: self.title_text.clone(),
+                                author: self.author_text.clone(),
+                                date: self.date_text.clone(),
+                                span,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    "frontmatter" => {
+                        if let Some(pos) = self.env_stack.iter().rposition(|e| e == "__ftx_titled_fm")
+                        {
+                            self.env_stack.remove(pos);
+                            None
+                        } else if !self.title_text.is_empty() {
+                            Some(StomachCommand::MakeTitle {
+                                title: self.title_text.clone(),
+                                author: self.author_text.clone(),
+                                date: self.date_text.clone(),
+                                span,
+                            })
+                        } else {
+                            None
+                        }
+                    }
                     "itemize" | "enumerate" | "description" | "compactitem" | "compactenum"
-                    | "compactdesc" | "inparaenum" | "inparaitem" | "itemize*" | "enumerate*"
+                    | "compactdesc" | "inparaenum" | "inparaitem" | "inparadesc" | "asparaenum"
+                    | "asparaitem" | "asparadesc" | "itemize*" | "enumerate*"
                     | "description*" | "list" => {
                         let (safe_offset, line) = self.current_safe_main_cursor();
                         Some(StomachCommand::VSkip {
@@ -11251,8 +11941,14 @@ impl<'a> TexVm<'a> {
                             ..
                         } => {
                             let clean = cur_dir.trim().to_string();
-                            if !clean.is_empty() && !self.graphics_paths.contains(&clean) {
-                                self.graphics_paths.push(clean);
+                            if !clean.is_empty() {
+                                if !self.graphics_paths.contains(&clean) {
+                                    self.graphics_paths.push(clean.clone());
+                                }
+                                let stripped = clean.trim_start_matches("./").to_string();
+                                if !stripped.is_empty() && !self.graphics_paths.contains(&stripped) {
+                                    self.graphics_paths.push(stripped);
+                                }
                             }
                             cur_dir.clear();
                         }
@@ -11287,7 +11983,48 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::ResizeBox => {
+                let is_adjustbox = self.bound_prim_name(cs_id) == "adjustbox";
                 let _ = self.consume_optional_star();
+                if is_adjustbox {
+                    let _ = self.try_read_bracket_tokens();
+                    let kv_toks = self.read_macro_arg();
+                    let kv_s = self.tokens_to_serialized_tex(&kv_toks);
+                    let body = self.read_macro_arg();
+                    let mut w_dim = Scaled::ZERO;
+                    let mut is_max_w = false;
+                    for item in kv_s.split(',') {
+                        if let Some((k, v)) = item.split_once('=') {
+                            let kt = k.trim();
+                            if kt == "width" {
+                                w_dim = self.parse_dimen_from_str(v.trim());
+                                is_max_w = false;
+                            } else if kt == "max width" {
+                                w_dim = self.parse_dimen_from_str(v.trim());
+                                is_max_w = true;
+                            }
+                        }
+                    }
+                    self.open_group();
+                    if w_dim.sp() > 0 {
+                        let cur_hsize = self.eqtb.dimen(DimenReg::HSIZE);
+                        let target = if is_max_w && cur_hsize.sp() > 0 {
+                            cur_hsize.min(w_dim)
+                        } else {
+                            w_dim
+                        };
+                        self.eqtb.set_dimen(DimenReg::HSIZE, target, false);
+                    }
+                    let mut wrapped = body;
+                    wrapped.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(wrapped);
+                    return None;
+                }
                 let w_toks = self.read_macro_arg();
                 let w_s = self.tokens_to_serialized_tex(&w_toks);
                 let _h_s = self.read_braced_or_word_text();
@@ -11313,8 +12050,9 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::UseTikzLibrary => {
-                // `\usetikzlibrary{positioning,calc}`: the emulator has no library modules.
-                let _ = self.read_braced_or_word_text();
+                // `\usetikzlibrary{positioning,calc}` / `\pgfplotsset{...}`: read raw macro arg so `#1` inside `.code` / `.style` is not expanded.
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
                 None
             }
             PrimId::HyperSetup => {
@@ -11545,6 +12283,19 @@ impl<'a> TexVm<'a> {
                         rec.page_num,
                     ));
                     self.in_hmode_hint = true;
+                    if rec.asset_path.starts_with("__eps__:") {
+                        return Some(StomachCommand::TikzDiagram {
+                            diagram: CompiledTikzDiagram {
+                                width: rec.width,
+                                height: rec.height,
+                                ops: Vec::new(),
+                                labels: Vec::new(),
+                            },
+                            evaluated_labels: Vec::new(),
+                            memo_key,
+                            span,
+                        });
+                    }
                     return Some(StomachCommand::IncludeImage {
                         asset_path: rec.asset_path,
                         width: rec.width,
@@ -12754,9 +13505,9 @@ impl<'a> TexVm<'a> {
                     } else {
                         format!("Figure {n}: ")
                     };
-                    let mut seq = Self::str_to_tokens(&format!("\\par\\noindent\\textbf{{{prefix}}}"), span);
+                    let mut seq = self.tokenize_tex_snippet(&format!("\\par\\noindent\\textbf{{{prefix}}}"), span);
                     seq.extend(body);
-                    seq.extend(Self::str_to_tokens("\\par", span));
+                    seq.extend(self.tokenize_tex_snippet("\\par", span));
                     self.push_tokens(seq);
                     return None;
                 }
@@ -12865,7 +13616,7 @@ impl<'a> TexVm<'a> {
                 let first = self.read_macro_arg();
                 let second = self.read_macro_arg();
                 let mut seq = Vec::with_capacity(first.len() + second.len() + 4);
-                seq.extend(Self::str_to_tokens("\\noindent\\textbf{", span));
+                seq.extend(self.tokenize_tex_snippet("\\noindent\\textbf{", span));
                 seq.extend(first);
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -14014,8 +14765,14 @@ impl<'a> TexVm<'a> {
                         let _ = self.consume_optional_star();
                         let dir = self.read_braced_or_word_text();
                         let file = self.read_braced_or_word_text();
-                        let d = dir.trim().trim_end_matches('/');
+                        let d = dir.trim().trim_start_matches("./").trim_end_matches('/');
                         let f = file.trim().trim_start_matches('/');
+                        if !d.is_empty() && d != "." {
+                            let gp = format!("{d}/");
+                            if !self.graphics_paths.contains(&gp) {
+                                self.graphics_paths.push(gp);
+                            }
+                        }
                         let joined = if d.is_empty() || d == "." {
                             f.to_string()
                         } else {
@@ -14058,14 +14815,23 @@ impl<'a> TexVm<'a> {
             PrimId::Wave3PolishCmd | PrimId::Wave3PolishCmd2 => {
                 self.handle_wave3_polish_cmd(cs_id, span)
             }
+            PrimId::Wave4KernelCmd => self.handle_wave4_kernel_cmd(cs_id, span),
+            PrimId::Wave4StringLoopCmd => self.handle_wave4_string_loop_cmd(cs_id, span),
+            PrimId::Wave4ChemRefLinkCmd => self.handle_wave4_chem_ref_link_cmd(cs_id, span),
+            PrimId::Wave4ImsartBibCmd => self.handle_wave4_imsart_bib_cmd(cs_id, span),
+            PrimId::Wave4AcmApaciteCmd => self.handle_wave4_acm_apacite_cmd(cs_id, span),
+            PrimId::Wave4AstroClassPlotCmd => self.handle_wave4_astro_class_plot_cmd(cs_id, span),
+            PrimId::Wave4MiscPkgCmd | PrimId::Wave4MiscPkgCmd2 => {
+                self.handle_wave4_misc_pkg_cmd(cs_id, span)
+            }
             _ => None,
         }
     }
 
     fn alloc_general_user_reg(&mut self) -> usize {
         let raw = self.eqtb.count(CountReg::NEXT_ALLOC_REG);
-        let cur = (raw & 0xFFFF).clamp(3500, 3899);
-        let next = (cur + 1).min(3899);
+        let cur = (raw & 0xFFFF).clamp(3500, 3869);
+        let next = (cur + 1).min(3869);
         let updated = (raw & !0xFFFF) | (next & 0xFFFF);
         self.eqtb.set_count(CountReg::NEXT_ALLOC_REG, updated, true);
         cur as usize
@@ -14095,10 +14861,10 @@ impl<'a> TexVm<'a> {
     fn fallback_theorem_env(env: &str) -> Option<(&'static str, bool)> {
         let base = env.trim_end_matches('*');
         Some(match base {
-            "thm" | "Theorem" => ("Theorem", true),
-            "lem" | "Lemma" => ("Lemma", true),
-            "prop" | "Proposition" => ("Proposition", true),
-            "cor" | "Corollary" => ("Corollary", true),
+            "thm" | "theorem" | "Theorem" => ("Theorem", true),
+            "lem" | "lemma" | "Lemma" => ("Lemma", true),
+            "prop" | "proposition" | "Proposition" => ("Proposition", true),
+            "cor" | "corollary" | "Corollary" => ("Corollary", true),
             "conj" | "conjecture" | "Conjecture" => ("Conjecture", true),
             "claim" | "Claim" => ("Claim", true),
             "claims" | "Claims" => ("Claims", true),
@@ -14108,15 +14874,15 @@ impl<'a> TexVm<'a> {
             "properties" | "Properties" => ("Properties", true),
             "hypothesis" | "Hypothesis" => ("Hypothesis", true),
             "hypotheses" | "Hypotheses" => ("Hypotheses", true),
-            "assumption" | "Assumption" => ("Assumption", true),
+            "assum" | "assumption" | "Assumption" => ("Assumption", true),
             "assumptions" | "Assumptions" => ("Assumptions", true),
             "observation" | "Observation" => ("Observation", true),
             "observations" | "Observations" => ("Observations", true),
             "criterion" | "Criterion" => ("Criterion", true),
             "axiom" | "Axiom" => ("Axiom", true),
             "postulate" | "Postulate" => ("Postulate", true),
-            "defn" | "defi" | "Definition" => ("Definition", false),
-            "rem" | "rmk" | "Remark" | "remarks" | "Remarks" => ("Remark", false),
+            "defn" | "defi" | "definition" | "Definition" => ("Definition", false),
+            "rem" | "rmk" | "remark" | "Remark" | "remarks" | "Remarks" => ("Remark", false),
             "example" | "Example" | "exmp" | "ex" => ("Example", false),
             "examples" | "Examples" => ("Examples", false),
             "exercise" | "Exercise" => ("Exercise", false),
@@ -17307,7 +18073,8 @@ impl<'a> TexVm<'a> {
             "hyper@linkend" | "hyper@anchorend" | "acresetall" | "bodymatter"
             | "btasfinalcopy" | "twosides" | "twosidesedge" | "endfirsthead" | "endhead"
             | "endfoot" | "endlastfoot" | "sansmath" | "helveticabold" | "stackMath"
-            | "stackText" | "endequation" => {}
+            | "stackText" | "endequation" | "endgather" | "endalign" | "endmultline"
+            | "endflalign" | "endeqnarray" => {}
             "makezeustitle" => {
                 return Some(StomachCommand::MakeTitle {
                     title: self.title_text.clone(),
@@ -17495,22 +18262,32 @@ impl<'a> TexVm<'a> {
                     span,
                 });
             }
-            "equation" => {
+            "equation" | "gather" | "align" | "multline" | "flalign" | "eqnarray" => {
                 self.in_hmode_hint = false;
-                let enclosing = self
-                    .env_stack
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| String::from("equation"));
+                let custom_env = self.env_stack.last().and_then(|e| {
+                    let end_id = self.interner.lookup(&format!("end{e}"))?;
+                    if self.is_cs_defined_not_relax(end_id) {
+                        Some(e.clone())
+                    } else {
+                        None
+                    }
+                });
+                let enclosing = custom_env.unwrap_or_else(|| name.clone());
+                let kind = match name.as_str() {
+                    "equation" => DisplayKind::Single,
+                    "gather" => DisplayKind::Gather,
+                    "multline" => DisplayKind::Multline,
+                    _ => DisplayKind::Align,
+                };
                 let (rows, menv) = self.scan_display(
                     math::MathEnd {
                         env: Some(enclosing.clone()),
                         ..Default::default()
                     },
-                    DisplayKind::Single,
+                    kind,
                     true,
                 );
-                if enclosing != "equation" {
+                if enclosing != name {
                     if let Some(pos) = self.env_stack.iter().rposition(|e| e == &enclosing) {
                         self.env_stack.remove(pos);
                     }
@@ -17519,7 +18296,7 @@ impl<'a> TexVm<'a> {
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::DisplayMath {
                     rows,
-                    kind: DisplayKind::Single,
+                    kind,
                     from_bracket: false,
                     env: menv,
                     color_rgba: self.eqtb.color_rgba(),
@@ -17533,6 +18310,1525 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
             }
+        }
+        None
+    }
+
+    fn eval_wave4_kernel_expand(&mut self, cs_id: CsId, span: SourceSpan) -> Vec<Token> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "@title" => Self::str_to_other_tokens(&self.title_text.clone(), span),
+            "@author" => Self::str_to_other_tokens(&self.author_text.clone(), span),
+            "@date" => Self::str_to_other_tokens(&self.date_text.clone(), span),
+            "@ifpackageloaded" | "@ifclassloaded" => {
+                let pkg = self.read_braced_or_word_text();
+                let yes = self.read_macro_arg();
+                let no = self.read_macro_arg();
+                let p = pkg.trim();
+                let loaded = if name == "@ifpackageloaded" {
+                    Self::is_emulated_package(p)
+                } else {
+                    matches!(
+                        p,
+                        "article" | "IEEEtran" | "acmart" | "revtex4-1" | "revtex4-2" | "revtex4"
+                            | "amsart" | "llncs" | "elsarticle" | "imsart"
+                    )
+                };
+                if loaded { yes } else { no }
+            }
+            "@ifpackagelater" | "@ifclasslater" => {
+                let _pkg = self.read_macro_arg();
+                let _date = self.read_macro_arg();
+                let yes = self.read_macro_arg();
+                let _no = self.read_macro_arg();
+                yes
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn eval_wave4_string_expand(&mut self, cs_id: CsId, span: SourceSpan) -> Vec<Token> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "IfSubStr" | "IfBeginWith" | "IfEndWith" | "IfEq" | "IfStrEq" => {
+                let _ = self.consume_optional_star();
+                let a = self.read_braced_or_word_text();
+                let b = self.read_braced_or_word_text();
+                let yes = self.read_macro_arg();
+                let no = self.read_macro_arg();
+                let cond = match name.as_str() {
+                    "IfSubStr" => a.contains(&b),
+                    "IfBeginWith" => a.starts_with(&b),
+                    "IfEndWith" => a.ends_with(&b),
+                    _ => a.trim() == b.trim(),
+                };
+                if cond { yes } else { no }
+            }
+            "IfInteger" | "IfDecimal" => {
+                let s = self.read_braced_or_word_text();
+                let yes = self.read_macro_arg();
+                let no = self.read_macro_arg();
+                let ok = if name == "IfInteger" {
+                    s.trim().parse::<i64>().is_ok()
+                } else {
+                    s.trim().parse::<f64>().is_ok()
+                };
+                if ok { yes } else { no }
+            }
+            "IfStrEqCase" => {
+                let _ = self.consume_optional_star();
+                let target = self.read_braced_or_word_text();
+                let cases = self.read_macro_arg();
+                let fallback = self.try_read_bracket_tokens().unwrap_or_default();
+                let mut i = 0usize;
+                let mut groups: Vec<Vec<Token>> = Vec::new();
+                while i < cases.len() {
+                    if self.is_begin_group_token(&cases[i]) {
+                        i += 1;
+                        let start = i;
+                        let mut d = 1i32;
+                        while i < cases.len() && d > 0 {
+                            if self.is_begin_group_token(&cases[i]) {
+                                d += 1;
+                            } else if self.is_end_group_token(&cases[i]) {
+                                d -= 1;
+                            }
+                            i += 1;
+                        }
+                        groups.push(cases[start..i.saturating_sub(1)].to_vec());
+                    } else {
+                        i += 1;
+                    }
+                }
+                for pair in groups.chunks(2) {
+                    if pair.len() == 2 {
+                        let k_exp = self.expand_token_vec(pair[0].clone());
+                        let k_s = self.tokens_to_plain_text(&k_exp);
+                        if k_s.trim() == target.trim() {
+                            return pair[1].clone();
+                        }
+                    }
+                }
+                fallback
+            }
+            "StrSubstitute" => {
+                let _ = self.consume_optional_star();
+                let cnt = self
+                    .try_read_bracket_tokens()
+                    .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let s = self.read_braced_or_word_text();
+                let pat = self.read_braced_or_word_text();
+                let rep = self.read_braced_or_word_text();
+                let res = if pat.is_empty() {
+                    s
+                } else if cnt == 0 {
+                    s.replace(&pat, &rep)
+                } else {
+                    s.replacen(&pat, &rep, cnt)
+                };
+                if let Some(out_toks) = self.try_read_bracket_tokens() {
+                    for t in out_toks {
+                        if let Some(id) = self.token_to_definable_cs(t) {
+                            let cname = self.interner.resolve(id).to_string();
+                            self.define_simple_macro(&cname, 0, &res, span);
+                            break;
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    Self::str_to_other_tokens(&res, span)
+                }
+            }
+            "StrBehind" | "StrBefore" => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let s = self.read_braced_or_word_text();
+                let sep = self.read_braced_or_word_text();
+                let res = match s.split_once(&sep) {
+                    Some((before, behind)) => {
+                        if name == "StrBefore" {
+                            before.to_string()
+                        } else {
+                            behind.to_string()
+                        }
+                    }
+                    None => String::new(),
+                };
+                if let Some(out_toks) = self.try_read_bracket_tokens() {
+                    for t in out_toks {
+                        if let Some(id) = self.token_to_definable_cs(t) {
+                            let cname = self.interner.resolve(id).to_string();
+                            self.define_simple_macro(&cname, 0, &res, span);
+                            break;
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    Self::str_to_other_tokens(&res, span)
+                }
+            }
+            "StrLen" => {
+                let s = self.read_braced_or_word_text();
+                let res = s.chars().count().to_string();
+                if let Some(out_toks) = self.try_read_bracket_tokens() {
+                    for t in out_toks {
+                        if let Some(id) = self.token_to_definable_cs(t) {
+                            let cname = self.interner.resolve(id).to_string();
+                            self.define_simple_macro(&cname, 0, &res, span);
+                            break;
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    Self::str_to_other_tokens(&res, span)
+                }
+            }
+            "isempty" => {
+                let arg = self.read_macro_arg();
+                let txt = self.tokens_to_plain_text(&arg);
+                let tf = if txt.trim().is_empty() {
+                    "\\iftrue"
+                } else {
+                    "\\iffalse"
+                };
+                self.tokenize_tex_snippet(tf, span)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_wave4_kernel_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "@makeother" => {
+                let arg = self.read_macro_arg();
+                for t in arg {
+                    match t.kind {
+                        TokenKind::Char { ch, .. } => {
+                            self.eqtb.set_catcode(ch, CatCode::Other, false);
+                            break;
+                        }
+                        TokenKind::ControlSeq(id) => {
+                            let s = self.interner.resolve(id);
+                            if s.chars().count() == 1 {
+                                let ch = s.chars().next().unwrap();
+                                self.eqtb.set_catcode(ch, CatCode::Other, false);
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "@sanitize" => {
+                for ch in ['\\', '{', '}', '$', '&', '#', '^', '_', '%', '~'] {
+                    self.eqtb.set_catcode(ch, CatCode::Other, false);
+                }
+            }
+            "@title" | "@author" | "@date" | "@ifpackageloaded" | "@ifclassloaded"
+            | "@ifpackagelater" | "@ifclasslater" => {
+                let toks = self.eval_wave4_kernel_expand(cs_id, span);
+                self.push_tokens(toks);
+            }
+            "addto" => {
+                let target_toks = self.read_macro_arg();
+                let extra = self.read_macro_arg();
+                for t in target_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        let mut combined = match self.eqtb.cs(id) {
+                            CsBinding::Macro(mid) => {
+                                let old = self.macros.get(mid);
+                                if old.param_count == 0 {
+                                    old.body.clone()
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            _ => Vec::new(),
+                        };
+                        combined.extend(extra);
+                        let mid = self.macros.alloc(MacroDef {
+                            name: id,
+                            param_count: 0,
+                            prefix_tokens: Vec::new(),
+                            param_delimiters: Vec::new(),
+                            optional_default: None,
+                            long: true,
+                            outer: false,
+                            protected: false,
+                            body: combined,
+                        });
+                        self.eqtb.set_cs(id, CsBinding::Macro(mid), false);
+                        break;
+                    }
+                }
+            }
+            "@startsection" => {
+                let _sec_name = self.read_braced_or_word_text();
+                let lvl_s = self.read_braced_or_word_text();
+                for _ in 0..4 {
+                    let _ = self.read_macro_arg();
+                }
+                let lvl = lvl_s.trim().parse::<u8>().unwrap_or(3).clamp(1, 5);
+                let star = self.consume_optional_star();
+                let _toc = self.try_read_bracket_tokens();
+                let title = self.read_braced_or_word_text();
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                let number = if star || lvl >= 4 {
+                    None
+                } else {
+                    Some(String::new())
+                };
+                return Some(StomachCommand::SectionHeading {
+                    level: lvl.min(3),
+                    number,
+                    title,
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "@footnotetext" | "blfootnote" | "unmarkedfntext" => {
+                let _ = self.try_read_bracket_tokens();
+                let text = self.read_braced_or_word_text();
+                let fn_size = Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0));
+                return Some(StomachCommand::Footnote {
+                    marker: String::new(),
+                    inline_superscript: false,
+                    text,
+                    font_size: fn_size,
+                    span,
+                });
+            }
+            "usecounter" => {
+                let cname = self.read_braced_or_word_text();
+                let clean = cname.trim();
+                if !clean.is_empty() {
+                    let reg = self.ensure_latex_counter(clean);
+                    self.eqtb.set_count(reg, 0, false);
+                }
+            }
+            "newfont" => {
+                let cmd_toks = self.read_macro_arg();
+                let spec_s = self.read_braced_or_word_text();
+                let tfm_name = spec_s
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("cmr10")
+                    .trim();
+                let fk = self
+                    .fonts
+                    .shared_font(tfm_name, self.eqtb.font().size_sp, self.vfs);
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        self.eqtb.set_cs(id, CsBinding::FontDef(fk.tfm_id), false);
+                        break;
+                    }
+                }
+            }
+            "thebibliography" => {
+                let _widest = self.read_braced_or_word_text();
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::SectionHeading {
+                    level: 1,
+                    number: None,
+                    title: "References".into(),
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "endthebibliography" | "endsloppypar" | "endtrivlist" => {}
+            "minipage" => {
+                let _pos = self.try_read_bracket_tokens();
+                let _ht = self.try_read_bracket_tokens();
+                let _inner = self.try_read_bracket_tokens();
+                let w_toks = self.read_macro_arg();
+                let w_str = self.tokens_to_serialized_tex(&w_toks);
+                let sub_w = self.parse_dimen_from_str(&w_str);
+                self.open_group();
+                if sub_w.sp() > 0 {
+                    self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                }
+                self.env_stack.push(String::from("__cmd_minipage"));
+                return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
+            }
+            "endminipage" => {
+                if let Some(pos) = self.env_stack.iter().rposition(|e| e == "__cmd_minipage") {
+                    self.env_stack.remove(pos);
+                    self.close_group();
+                    return Some(StomachCommand::EndSubfigure { span });
+                }
+            }
+            "sloppypar" => {
+                self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                self.eqtb.set_dimen(
+                    DimenReg::EMERGENCY_STRETCH,
+                    Scaled::from_pt_f64(30.0),
+                    false,
+                );
+            }
+            "m@th" => {
+                self.eqtb
+                    .set_dimen(DimenReg::MATH_SURROUND, Scaled::ZERO, false);
+            }
+            "normalcolor" => {
+                self.eqtb.set_color_rgba(0x0000_00ff, false);
+            }
+            "listfiles" | "makeFNbottom" | "makeFNmid" | "swapnumbers" | "popQED"
+            | "singlespace" => {}
+            "pushQED" | "spacing" => {
+                let _ = self.read_macro_arg();
+            }
+            "appendixpage" => {
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::SectionHeading {
+                    level: 1,
+                    number: None,
+                    title: String::from("Appendices"),
+                    span,
+                    safe_offset,
+                    line,
+                });
+            }
+            "cline" => {
+                let _ = self.read_macro_arg();
+            }
+            "cmidrule" | "tabucline" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_paren_text();
+                let _ = self.read_macro_arg();
+            }
+            "addlinespace" => {
+                let _ = self.try_read_bracket_tokens();
+            }
+            "specialrule" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_wave4_string_loop_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "IfSubStr" | "IfBeginWith" | "IfEndWith" | "IfEq" | "IfStrEq" | "IfInteger"
+            | "IfDecimal" | "IfStrEqCase" | "StrSubstitute" | "StrBehind" | "StrBefore"
+            | "StrLen" | "isempty" => {
+                let toks = self.eval_wave4_string_expand(cs_id, span);
+                self.push_tokens(toks);
+            }
+            "foreach" => {
+                let mut vars: Vec<CsId> = Vec::new();
+                while let Some(tok) = self.next_raw_token() {
+                    match tok.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        }
+                        | TokenKind::Char { ch: '/', .. } => continue,
+                        TokenKind::Char { ch: '[', .. } => {
+                            let mut d = 1i32;
+                            while let Some(t2) = self.next_raw_token() {
+                                match t2.kind {
+                                    TokenKind::Char { ch: '[', .. } => d += 1,
+                                    TokenKind::Char { ch: ']', .. } => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        TokenKind::ControlSeq(id) => {
+                            vars.push(id);
+                        }
+                        TokenKind::Char { ch: 'i', .. } => {
+                            if let Some(t2) = self.next_raw_token() {
+                                if matches!(t2.kind, TokenKind::Char { ch: 'n', .. }) {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let list_str = self.read_braced_or_word_text();
+                let body = self.read_macro_arg();
+                let raw_items: Vec<&str> = list_str.split(',').map(str::trim).collect();
+                let mut expanded_items: Vec<String> = Vec::new();
+                let mut idx = 0usize;
+                while idx < raw_items.len() && expanded_items.len() < 256 {
+                    if idx + 2 < raw_items.len()
+                        && (raw_items[idx + 1] == "..." || raw_items[idx + 1] == "\\dots")
+                    {
+                        if let (Ok(a), Ok(b)) = (
+                            raw_items[idx].parse::<i64>(),
+                            raw_items[idx + 2].parse::<i64>(),
+                        ) {
+                            let step = if idx >= 1 {
+                                raw_items[idx - 1]
+                                    .parse::<i64>()
+                                    .map(|prev| (a - prev).abs().max(1))
+                                    .unwrap_or(1)
+                            } else {
+                                1
+                            };
+                            let mut v = a;
+                            if a <= b {
+                                while v <= b && expanded_items.len() < 256 {
+                                    expanded_items.push(v.to_string());
+                                    v += step;
+                                }
+                            } else {
+                                while v >= b && expanded_items.len() < 256 {
+                                    expanded_items.push(v.to_string());
+                                    v -= step;
+                                }
+                            }
+                            idx += 3;
+                            continue;
+                        }
+                    }
+                    if !raw_items[idx].is_empty() {
+                        expanded_items.push(raw_items[idx].to_string());
+                    }
+                    idx += 1;
+                }
+                let mut out = Vec::new();
+                for item in expanded_items {
+                    out.push(Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    ));
+                    let parts: Vec<&str> = item.split('/').collect();
+                    for (vi, &vid) in vars.iter().enumerate() {
+                        let val = parts.get(vi).copied().unwrap_or(item.as_str()).trim();
+                        out.push(Token::new(
+                            TokenKind::ControlSeq(self.interner.intern("def")),
+                            span,
+                        ));
+                        out.push(Token::new(TokenKind::ControlSeq(vid), span));
+                        out.push(Token::new(
+                            TokenKind::Char {
+                                ch: '{',
+                                cat: CatCode::BeginGroup,
+                            },
+                            span,
+                        ));
+                        out.extend(self.tokenize_tex_snippet(val, span));
+                        out.push(Token::new(
+                            TokenKind::Char {
+                                ch: '}',
+                                cat: CatCode::EndGroup,
+                            },
+                            span,
+                        ));
+                    }
+                    out.extend(body.clone());
+                    out.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                }
+                self.push_tokens(out);
+            }
+            "NewEnviron" | "RenewEnviron" => {
+                let _ = self.consume_optional_star();
+                let env_name = self.read_braced_or_word_text();
+                let param_count = self
+                    .try_read_bracket_tokens()
+                    .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                let optional_default = self.try_read_bracket_tokens();
+                let _opt2 = self.try_read_bracket_tokens();
+                let wrap_code = self.read_macro_arg();
+                let clean = env_name.trim();
+                if !clean.is_empty() {
+                    let body_cs = self.interner.intern("BODY");
+                    let uses_body = wrap_code.iter().any(|t| t.kind == TokenKind::ControlSeq(body_cs));
+                    if wrap_code.is_empty() || !uses_body {
+                        // Environment discards `\BODY` (e.g. `\NewEnviron{killcontents}{}`):
+                        // register `clean` to consume everything up to `\end{clean}` when empty,
+                        // or run `wrap_code`.
+                        let id = self.interner.intern(clean);
+                        let compiled = Self::compile_param_slots(&wrap_code);
+                        let mid = self.macros.alloc(MacroDef {
+                            name: id,
+                            param_count,
+                            prefix_tokens: Vec::new(),
+                            param_delimiters: vec![Vec::new(); param_count as usize],
+                            optional_default,
+                            long: true,
+                            outer: false,
+                            protected: false,
+                            body: compiled,
+                        });
+                        self.eqtb.set_cs(id, CsBinding::Macro(mid), true);
+                        self.define_simple_macro(&format!("end{clean}"), 0, "", span);
+                    } else {
+                        // Replace `\BODY` with empty and let the environment body stream naturally
+                        self.define_simple_macro("BODY", 0, "", span);
+                        let id = self.interner.intern(clean);
+                        let filtered: Vec<Token> = wrap_code
+                            .into_iter()
+                            .filter(|t| t.kind != TokenKind::ControlSeq(body_cs))
+                            .collect();
+                        let compiled = Self::compile_param_slots(&filtered);
+                        let mid = self.macros.alloc(MacroDef {
+                            name: id,
+                            param_count,
+                            prefix_tokens: Vec::new(),
+                            param_delimiters: vec![Vec::new(); param_count as usize],
+                            optional_default,
+                            long: true,
+                            outer: false,
+                            protected: false,
+                            body: compiled,
+                        });
+                        self.eqtb.set_cs(id, CsBinding::Macro(mid), true);
+                        self.define_simple_macro(&format!("end{clean}"), 0, "", span);
+                    }
+                }
+            }
+            "excludecomment" => {
+                let env_name = self.read_braced_or_word_text();
+                let clean = env_name.trim();
+                if !clean.is_empty() {
+                    self.define_simple_macro(clean, 0, "\\iffalse", span);
+                    self.define_simple_macro(&format!("end{clean}"), 0, "\\fi", span);
+                }
+            }
+            "includecomment" => {
+                let env_name = self.read_braced_or_word_text();
+                let clean = env_name.trim();
+                if !clean.is_empty() {
+                    self.define_simple_macro(clean, 0, "", span);
+                    self.define_simple_macro(&format!("end{clean}"), 0, "", span);
+                }
+            }
+            "specialcomment" => {
+                let env_name = self.read_braced_or_word_text();
+                let beg = self.read_macro_arg();
+                let end = self.read_macro_arg();
+                let clean = env_name.trim();
+                if !clean.is_empty() {
+                    let bid = self.interner.intern(clean);
+                    let m1 = self.macros.alloc(MacroDef {
+                        name: bid,
+                        param_count: 0,
+                        prefix_tokens: Vec::new(),
+                        param_delimiters: Vec::new(),
+                        optional_default: None,
+                        long: true,
+                        outer: false,
+                        protected: false,
+                        body: beg,
+                    });
+                    self.eqtb.set_cs(bid, CsBinding::Macro(m1), true);
+                    let eid = self.interner.intern(&format!("end{clean}"));
+                    let m2 = self.macros.alloc(MacroDef {
+                        name: eid,
+                        param_count: 0,
+                        prefix_tokens: Vec::new(),
+                        param_delimiters: Vec::new(),
+                        optional_default: None,
+                        long: true,
+                        outer: false,
+                        protected: false,
+                        body: end,
+                    });
+                    self.eqtb.set_cs(eid, CsBinding::Macro(m2), true);
+                }
+            }
+            "xpatchcmd" => {
+                let pc_id = self.interner.intern("patchcmd");
+                return self.dispatch_primitive(PrimId::EtoolboxStmt, pc_id, span);
+            }
+            "newaliascnt" => {
+                let new_c = self.read_braced_or_word_text();
+                let old_c = self.read_braced_or_word_text();
+                let reg = self.ensure_latex_counter(old_c.trim());
+                let nc_cs = self.interner.intern(new_c.trim());
+                self.eqtb.set_cs(nc_cs, CsBinding::CountDef(reg as u16), true);
+            }
+            "aliascntresetthe" => {
+                let _ = self.read_macro_arg();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn format_mhchem_tokens(&self, raw: &[Token]) -> String {
+        let serialized = self.tokens_to_serialized_tex(raw);
+        let mut out = String::with_capacity(serialized.len() + 16);
+        let bytes = serialized.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if serialized[i..].starts_with("<=>") {
+                out.push_str(" \\rightleftharpoons ");
+                i += 3;
+                continue;
+            }
+            if serialized[i..].starts_with("<->") {
+                out.push_str(" \\leftrightarrow ");
+                i += 3;
+                continue;
+            }
+            if serialized[i..].starts_with("->") {
+                out.push_str(" \\rightarrow ");
+                i += 2;
+                continue;
+            }
+            if serialized[i..].starts_with("<-") {
+                out.push_str(" \\leftarrow ");
+                i += 2;
+                continue;
+            }
+            let ch = serialized[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch == '\\' {
+                out.push('\\');
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+                if i < bytes.len() && !bytes[i].is_ascii_alphabetic() && out.ends_with('\\') {
+                    let c2 = serialized[i..].chars().next().unwrap();
+                    out.push(c2);
+                    i += c2.len_utf8();
+                }
+                continue;
+            }
+            if ch.is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                out.push_str("\\mathrm{");
+                out.push_str(&serialized[start..i]);
+                out.push('}');
+                if i < bytes.len() && bytes[i].is_ascii_digit() {
+                    let dstart = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    out.push_str("_{");
+                    out.push_str(&serialized[dstart..i]);
+                    out.push('}');
+                }
+                continue;
+            }
+            if ch == '^' && i + 1 < bytes.len() && bytes[i + 1] != b'{' {
+                i += 1;
+                let cstart = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'-')) {
+                    i += 1;
+                }
+                if i > cstart {
+                    out.push_str("^{");
+                    out.push_str(&serialized[cstart..i]);
+                    out.push('}');
+                } else {
+                    out.push('^');
+                }
+                continue;
+            }
+            out.push(ch);
+            i += ch_len;
+        }
+        out
+    }
+
+    fn handle_wave4_chem_ref_link_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "ce" => {
+                let raw = self.read_macro_arg();
+                let tex = self.format_mhchem_tokens(&raw);
+                self.in_hmode_hint = true;
+                self.push_tex_snippet(&format!("${tex}$"), span);
+            }
+            "hyperlink" => {
+                let dest = self.read_braced_or_word_text();
+                let text = self.read_braced_or_word_text();
+                if self.hyperref_cfg.enabled {
+                    return self.emit_hyperlink_with_text(
+                        LinkTarget::InternalDest(format!("target:{}", dest.trim())),
+                        &text,
+                        self.hyperref_cfg.link_rgba,
+                        false,
+                        span,
+                    );
+                }
+                self.push_tokens(Self::str_to_other_tokens(&text, span));
+            }
+            "hypertarget" => {
+                let dest = self.read_braced_or_word_text();
+                let text_toks = self.read_macro_arg();
+                self.push_tokens(text_toks);
+                return Some(StomachCommand::AnchorDest {
+                    name: format!("target:{}", dest.trim()),
+                });
+            }
+            "prettyref" | "aref" => {
+                let key = self.read_braced_or_word_text();
+                let kt = key.trim();
+                let resolved = self
+                    .labels
+                    .get(kt)
+                    .cloned()
+                    .unwrap_or_else(|| String::from("??"));
+                let kind = self
+                    .label_kinds
+                    .get(kt)
+                    .cloned()
+                    .unwrap_or_else(|| Self::infer_kind_from_label_prefix(kt));
+                let formatted = if kind == "Equation" {
+                    format!("({resolved})")
+                } else {
+                    format!("{kind} {resolved}")
+                };
+                if self.hyperref_cfg.enabled {
+                    return self.emit_hyperlink_with_text(
+                        LinkTarget::InternalDest(format!("label:{kt}")),
+                        &formatted,
+                        self.hyperref_cfg.link_rgba,
+                        false,
+                        span,
+                    );
+                }
+                self.push_tokens(Self::str_to_other_tokens(&formatted, span));
+            }
+            "crefformat" | "Crefformat" | "crefrangeformat" | "Crefrangeformat" | "crefalias"
+            | "labelformat" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "crefmultiformat" | "Crefmultiformat" => {
+                for _ in 0..5 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "pdfstringdefDisableCommands" => {
+                let _ = self.read_macro_arg();
+            }
+            "pdftooltip" => {
+                let body = self.read_macro_arg();
+                let _tip = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "cites" | "parencite" | "citen" | "citeNS" => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let c_id = self.interner.intern("cite");
+                return self.dispatch_primitive(PrimId::Cite, c_id, span);
+            }
+            "linkable" | "burl" => {
+                let url_id = self.interner.intern("url");
+                return self.dispatch_primitive(PrimId::Url, url_id, span);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn eval_wave4_imsart_expand(&mut self, cs_id: CsId, span: SourceSpan) -> Vec<Token> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "printead" => {
+                let star = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let ids = self.read_braced_or_word_text();
+                let mut emails = Vec::new();
+                for raw_id in ids.split(',') {
+                    let k = raw_id.trim();
+                    if k.is_empty() {
+                        continue;
+                    }
+                    let val = self
+                        .interner
+                        .lookup(&format!("__ftx_ead_{k}"))
+                        .and_then(|mid_cs| match self.eqtb.cs(mid_cs) {
+                            CsBinding::Macro(mid) => {
+                                Some(self.tokens_to_plain_text(&self.macros.get(mid).body))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| k.to_string());
+                    emails.push(val);
+                }
+                let joined = emails.join(", ");
+                let out = if star {
+                    joined
+                } else {
+                    format!("E-mail: {joined}")
+                };
+                Self::str_to_other_tokens(&out, span)
+            }
+            "thanksmark" => {
+                let _ = self.try_read_bracket_tokens();
+                if self.peek_is_begin_group() {
+                    let _ = self.read_macro_arg();
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_wave4_imsart_bib_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "printead" | "thanksmark" => {
+                let toks = self.eval_wave4_imsart_expand(cs_id, span);
+                if !toks.is_empty() {
+                    self.in_hmode_hint = true;
+                    self.push_tokens(toks);
+                }
+            }
+            "setattribute" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "arxiv" | "sname" | "stitle" | "sdescription" | "sdatatype" | "sfilename" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            "slink" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_verbatim_url_arg(false);
+            }
+            "bauthor" | "beditor" | "bsnm" | "bfnm" | "binits" | "bparticle" | "bsuffix"
+            | "bseries" | "bvolume" | "byear" | "bpages" | "bdoi" | "bmrnumber" | "banumber"
+            | "bnote" | "bpublisher" | "blocation" | "bedition" | "baddress" | "bchapter"
+            | "bcomment" | "bhowpublished" | "bissn" | "bisbn" | "showDOI" | "showURL"
+            | "shownote" | "showarticletitle" => {
+                let body = self.read_macro_arg();
+                let mut out = body;
+                out.extend(Self::str_to_other_tokens(" ", span));
+                self.push_tokens(out);
+            }
+            "btitle" | "bjournal" => {
+                let body = self.read_macro_arg();
+                let mut out = self.tokenize_tex_snippet("\\emph{", span);
+                out.extend(body);
+                out.extend(self.tokenize_tex_snippet("} ", span));
+                self.push_tokens(out);
+            }
+            "showISBNx" | "showISBNxiii" | "showISSN" | "showLCCN" | "showCODEN" => {
+                let _ = self.read_macro_arg();
+            }
+            "showeprint" => {
+                let _ = self.try_read_bracket_tokens();
+                let id = self.read_braced_or_word_text();
+                self.push_tokens(Self::str_to_other_tokens(
+                    &format!("arXiv:{}", id.trim()),
+                    span,
+                ));
+            }
+            "bbook" | "barticle" | "bincollection" | "binproceedings" | "bmisc" | "endbarticle"
+            | "endbbook" | "endbincollection" | "endbinproceedings" | "endbmisc"
+            | "endbibitem" => {}
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_wave4_acm_apacite_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "acmNumber" | "acmVolume" | "acmArticle" | "acmMonth" | "acmJournal" | "acmformat"
+            | "startPage" | "department" | "teaser" | "orcidA" | "orcidB" | "orcidC"
+            | "APACinsertmetastar" | "PrintBackRefs" | "mcitemaxwidthsubitemform" | "doinum"
+            | "jyear" | "issue" | "issuenum" | "artmonth" | "copyrtyr" | "toappear" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+                if name == "mcitemaxwidthsubitemform" {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "copyrightinfo" | "slugger" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+                if name == "slugger" {
+                    for _ in 0..5 {
+                        if self.peek_is_begin_group() {
+                            let _ = self.read_macro_arg();
+                        }
+                    }
+                }
+            }
+            "mciteSetBstSublistLabelBeginEnd" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "mciteBstWouldAddEndPuncttrue" | "mciteBstWouldAddEndPunctfalse" | "CurrentBib" => {}
+            "authors" => {
+                let txt = self.read_braced_or_word_text();
+                if !txt.trim().is_empty() {
+                    self.author_text = txt;
+                }
+            }
+            "BBA" | "BBAA" => self.push_tokens(Self::str_to_other_tokens("&", span)),
+            "BBAB" => self.push_tokens(Self::str_to_other_tokens("and", span)),
+            "BBOQ" => self.push_tokens(Self::str_to_other_tokens("\u{201C}", span)),
+            "BBCQ" => self.push_tokens(Self::str_to_other_tokens("\u{201D}", span)),
+            "BBOP" => self.push_tokens(Self::str_to_other_tokens("(", span)),
+            "BBCP" => self.push_tokens(Self::str_to_other_tokens(")", span)),
+            "BCBT" | "BCBL" => self.push_tokens(Self::str_to_other_tokens(",", span)),
+            "BPBI" => self.push_tokens(Self::str_to_other_tokens(". ", span)),
+            "BHBI" => self.push_tokens(Self::str_to_other_tokens(".-", span)),
+            "APACyear" | "APACrefauth" => {
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "APACrefYearMonthDay" => {
+                let yr = self.read_braced_or_word_text();
+                let _m = self.read_macro_arg();
+                let _d = self.read_macro_arg();
+                if !yr.trim().is_empty() {
+                    self.push_tokens(Self::str_to_other_tokens(&format!("({})", yr.trim()), span));
+                }
+            }
+            "APACrefatitle" | "APACrefbtitle" => {
+                let _a = self.read_macro_arg();
+                let b = self.read_macro_arg();
+                if name == "APACrefbtitle" {
+                    let mut out = self.tokenize_tex_snippet("\\emph{", span);
+                    out.extend(b);
+                    out.extend(self.tokenize_tex_snippet("}", span));
+                    self.push_tokens(out);
+                } else {
+                    self.push_tokens(b);
+                }
+            }
+            "APACjournalVolNumPages" => {
+                let j = self.read_macro_arg();
+                let v = self.read_braced_or_word_text();
+                let _n = self.read_macro_arg();
+                let p = self.read_braced_or_word_text();
+                let mut out = self.tokenize_tex_snippet("\\emph{", span);
+                out.extend(j);
+                out.extend(self.tokenize_tex_snippet("}", span));
+                if !v.trim().is_empty() {
+                    out.extend(Self::str_to_other_tokens(&format!(", {}", v.trim()), span));
+                }
+                if !p.trim().is_empty() {
+                    out.extend(Self::str_to_other_tokens(&format!(", {}", p.trim()), span));
+                }
+                self.push_tokens(out);
+            }
+            "APACaddressPublisher" => {
+                let _a = self.read_macro_arg();
+                let p = self.read_macro_arg();
+                self.push_tokens(p);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_wave4_astro_class_plot_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "plotone" => {
+                let f = self.read_braced_or_word_text();
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd("width=0.9\\linewidth", &f, span));
+            }
+            "plottwo" => {
+                let f1 = self.read_braced_or_word_text();
+                let f2 = self.read_braced_or_word_text();
+                let snip = format!(
+                    "\\includegraphics[width=0.47\\linewidth]{{{}}}\\hfill\\includegraphics[width=0.47\\linewidth]{{{}}}",
+                    f1.trim(),
+                    f2.trim()
+                );
+                self.push_tex_snippet(&snip, span);
+            }
+            "plotfiddle" => {
+                let f = self.read_braced_or_word_text();
+                let vsz = self.read_braced_or_word_text();
+                for _ in 0..5 {
+                    let _ = self.read_macro_arg();
+                }
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd(
+                    &format!("height={}", vsz.trim()),
+                    &f,
+                    span,
+                ));
+            }
+            "epsscale" => {
+                let _ = self.read_macro_arg();
+            }
+            "epsfbox" | "epsffile" => {
+                let _ = self.try_read_bracket_tokens();
+                let f = self.read_braced_or_word_text();
+                let xsz = self.eqtb.dimen(3876);
+                let ysz = self.eqtb.dimen(3877);
+                let mut opts = Vec::new();
+                if xsz.sp() > 0 {
+                    opts.push(format!("width={}sp", xsz.sp()));
+                    self.eqtb.set_dimen(3876, Scaled::ZERO, false);
+                }
+                if ysz.sp() > 0 {
+                    opts.push(format!("height={}sp", ysz.sp()));
+                    self.eqtb.set_dimen(3877, Scaled::ZERO, false);
+                }
+                self.in_hmode_hint = true;
+                return Some(self.build_includegraphics_cmd(&opts.join(","), &f, span));
+            }
+            "apss" => self.push_tokens(Self::str_to_other_tokens("Astrophys. Space Sci.", span)),
+            "say" => {
+                let body = self.read_macro_arg();
+                let mut out = Self::str_to_other_tokens("\u{201C}", span);
+                out.extend(body);
+                out.extend(Self::str_to_other_tokens("\u{201D}", span));
+                self.push_tokens(out);
+            }
+            "tbl" => {
+                let cap = self.read_macro_arg();
+                let opt_tab = if self.peek_is_begin_group() {
+                    Some(self.read_macro_arg())
+                } else {
+                    None
+                };
+                let mut out = self.tokenize_tex_snippet("\\caption{", span);
+                out.extend(cap);
+                out.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                if let Some(tab) = opt_tab {
+                    out.extend(tab);
+                }
+                self.push_tokens(out);
+            }
+            "JournalTitle" => {
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "Title" | "AtlasTitle" => {
+                let _ = self.try_read_bracket_tokens();
+                self.title_text = self.read_braced_or_word_text();
+            }
+            "maketitleabstract" => {
+                return Some(StomachCommand::MakeTitle {
+                    title: self.title_text.clone(),
+                    author: self.author_text.clone(),
+                    date: self.date_text.clone(),
+                    span,
+                });
+            }
+            "authorcr" => {
+                self.push_tex_snippet("\\\\", span);
+            }
+            "coltauthor" | "editors" => {
+                let txt = self.read_braced_or_word_text();
+                if !txt.trim().is_empty() {
+                    self.author_text = txt;
+                }
+            }
+            "oneauthor" => {
+                let a = self.read_braced_or_word_text();
+                let b = self.read_braced_or_word_text();
+                self.author_text = format!("{}\n\u{1E}{}", a.trim(), b.trim());
+            }
+            "jmlrproceedings" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "IEEEyesnumber" | "IEEEnonumber" | "Online" => {}
+            "AtlasAbstract" => {
+                let body = self.read_macro_arg();
+                let mut out = self.tokenize_tex_snippet("\\begin{abstract}", span);
+                out.extend(body);
+                out.extend(self.tokenize_tex_snippet("\\end{abstract}", span));
+                self.push_tokens(out);
+            }
+            "software" | "facilities" | "facility" | "zap" | "offprints" | "history"
+            | "lineheight" | "extraAuth" | "IEEEaftertitletext" | "pretitle" | "posttitle"
+            | "preauthor" | "postauthor" | "predate" | "postdate" | "reftitle" | "keyword"
+            | "abbreviations" | "authorcontributions" | "conflictsofinterest"
+            | "PreprintIdNumber" | "AtlasRefCode" | "AtlasJournal" | "EventShortTitle"
+            | "EventLongTitle" | "EventDate" | "EventLocation" | "EventYear" | "EventLogo"
+            | "EventAcronym" | "supplement" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_wave4_misc_pkg_cmd(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let name = self.bound_prim_name(cs_id).to_string();
+        match name.as_str() {
+            "algtext" => {
+                let star = self.consume_optional_star();
+                let _kw = self.read_macro_arg();
+                if !star && self.peek_is_begin_group() {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "nllabel" => {
+                let lbl_id = self.interner.intern("label");
+                return self.dispatch_primitive(PrimId::Label, lbl_id, span);
+            }
+            "KwSty" | "underbar" => {
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "textproc" => {
+                let sc_id = self.interner.intern("textsc");
+                return self.dispatch_primitive(PrimId::TextWrapPass, sc_id, span);
+            }
+            "SetAlgorithmName" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "SetAlgoInsideSkip" | "SetEndCharOfAlgoLine" | "pgfkeys" | "SelectInputMappings"
+            | "AddToShipoutPictureFG" | "AtBeginShipout" | "SetWatermarkText"
+            | "cftpagenumbersoff" | "fxusetheme" | "fxsetface" | "setaddedmarkup" | "OutputFile"
+            | "AppendGraphicsExtensions" | "quotingsetup" | "DeclareCaptionType"
+            | "DeclareFloatFont" | "theoremsep" | "ocis" | "eads" | "tikzmark" | "motscles"
+            | "tabto" | "runheading" | "enauthor" | "Volume" | "pubdiscuss" | "published" => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            "dontprintsemicolon" | "glsresetall" | "squeezetable" | "OnePageChapter"
+            | "ToCisShort" | "LoFisShort" | "LoTisShort" | "fl" | "noautomath"
+            | "appendixtables" | "appendixfigures" | "noappendix" => {}
+            "mintinline" => {
+                let _ = self.try_read_bracket_tokens();
+                let _lang = self.read_braced_or_word_text();
+                let text = self.read_raw_verb_inline(true);
+                self.in_hmode_hint = true;
+                return Some(StomachCommand::CodeInline { text, span });
+            }
+            "Rotatebox" => {
+                let _ = self.try_read_bracket_tokens();
+                let _deg = self.read_macro_arg();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "resume" => {
+                let body = self.read_macro_arg();
+                let mut out = self.tokenize_tex_snippet("\\begin{abstract}", span);
+                out.extend(body);
+                out.extend(self.tokenize_tex_snippet("\\end{abstract}", span));
+                self.push_tokens(out);
+            }
+            "now" => {
+                self.push_tokens(Self::str_to_other_tokens("12:00", span));
+            }
+            "savestack" => {
+                let cmd_toks = self.read_macro_arg();
+                let body = self.read_macro_arg();
+                for t in cmd_toks {
+                    if let Some(id) = self.token_to_definable_cs(t) {
+                        let m = self.macros.alloc(MacroDef {
+                            name: id,
+                            param_count: 0,
+                            prefix_tokens: Vec::new(),
+                            param_delimiters: Vec::new(),
+                            optional_default: None,
+                            long: true,
+                            outer: false,
+                            protected: false,
+                            body,
+                        });
+                        self.eqtb.set_cs(id, CsBinding::Macro(m), false);
+                        break;
+                    }
+                }
+            }
+            "reference" => {
+                self.push_tex_snippet("\\par\\noindent ", span);
+            }
+            "tikzexternalize" | "setminted" | "definechangesauthor" | "loadglsentries"
+            | "setcapindent" => {
+                let _ = self.consume_optional_star();
+                let _ = self.try_read_bracket_tokens();
+                if self.peek_is_begin_group() {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "pgfmathdeclarefunction" | "epstopdfDeclareGraphicsRule" | "presetkeys"
+            | "define@key" => {
+                let n = if name == "epstopdfDeclareGraphicsRule" { 4 } else { 3 };
+                for _ in 0..n {
+                    let _ = self.try_read_bracket_tokens();
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "pgfplotsboxplotvalue" => {
+                let _ = self.read_macro_arg();
+                self.push_tokens(Self::str_to_other_tokens("0", span));
+            }
+            "includestandalone" => {
+                let opt_s = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_serialized_tex(&t))
+                    .unwrap_or_default();
+                let f = self.read_braced_or_word_text();
+                let clean = f.trim();
+                if self.try_resolve_graphic(clean).is_some()
+                    || self.try_resolve_eps_graphic(clean).is_some()
+                {
+                    self.in_hmode_hint = true;
+                    return Some(self.build_includegraphics_cmd(&opt_s, clean, span));
+                }
+                let tex_cand = if clean.ends_with(".tex") {
+                    clean.to_string()
+                } else {
+                    format!("{clean}.tex")
+                };
+                if let Some(bytes) = self.lookup_virtual_or_vfs_bytes(&tex_cand) {
+                    let fid = self.register_input_file(&tex_cand);
+                    self.push_frame(InputFrame::from_source(fid, bytes, 0, 1));
+                }
+            }
+            "added" => {
+                let _ = self.try_read_bracket_tokens();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "deleted" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            "replaced" => {
+                let _ = self.try_read_bracket_tokens();
+                let new_t = self.read_macro_arg();
+                let _old_t = self.read_macro_arg();
+                self.push_tokens(new_t);
+            }
+            "WarningFilter" | "ErrorFilter" | "sidecaptionvpos" | "setkomafont" | "newdir"
+            | "dept" | "advisor" | "nullbox" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "DeclareAcronym" => {
+                let id = self.read_braced_or_word_text();
+                let kv_toks = self.read_macro_arg();
+                let kv_s = self.tokens_to_plain_text(&kv_toks);
+                let mut short = id.trim().to_string();
+                let mut long = short.clone();
+                for part in kv_s.split(',') {
+                    if let Some((k, v)) = part.split_once('=') {
+                        let kt = k.trim();
+                        let vt = v.trim().trim_matches(|c| c == '{' || c == '}').trim();
+                        if kt == "short" && !vt.is_empty() {
+                            short = vt.to_string();
+                        } else if kt == "long" && !vt.is_empty() {
+                            long = vt.to_string();
+                        }
+                    }
+                }
+                let k = id.trim();
+                if !k.is_empty() {
+                    self.define_simple_macro(&format!("__ftx_acr_s_{k}"), 0, &short, span);
+                    self.define_simple_macro(&format!("__ftx_acr_l_{k}"), 0, &long, span);
+                }
+            }
+            "newacro" => {
+                let id = self.read_braced_or_word_text();
+                let short_opt = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t));
+                let long = self.read_braced_or_word_text();
+                let k = id.trim();
+                let s = short_opt.as_deref().unwrap_or(k).trim();
+                if !k.is_empty() {
+                    self.define_simple_macro(&format!("__ftx_acr_s_{k}"), 0, s, span);
+                    self.define_simple_macro(&format!("__ftx_acr_l_{k}"), 0, long.trim(), span);
+                }
+            }
+            "newsiamremark" | "newsiamthm" => {
+                let env_name = self.read_braced_or_word_text();
+                let _ = self.try_read_bracket_tokens();
+                let title = self.read_braced_or_word_text();
+                let _ = self.try_read_bracket_tokens();
+                let clean = env_name.trim().to_string();
+                if !clean.is_empty() {
+                    self.theorem_defs.insert(
+                        clean,
+                        TheoremEnvSpec {
+                            title: title.trim().to_string(),
+                            numbered: true,
+                            counter_reg: CountReg::THEOREM_NO,
+                            within_section: false,
+                            italic_body: name == "newsiamthm",
+                        },
+                    );
+                }
+            }
+            "spdefaulttheorem" => {
+                let env_name = self.read_braced_or_word_text();
+                let title = self.read_braced_or_word_text();
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+                let clean = env_name.trim().to_string();
+                if !clean.is_empty() {
+                    self.theorem_defs.insert(
+                        clean,
+                        TheoremEnvSpec {
+                            title: title.trim().to_string(),
+                            numbered: true,
+                            counter_reg: CountReg::THEOREM_NO,
+                            within_section: false,
+                            italic_body: true,
+                        },
+                    );
+                }
+            }
+            "frame" => {
+                let _ = self.try_read_bracket_tokens();
+                let body = self.read_macro_arg();
+                self.push_tokens(body);
+            }
+            "alt" => {
+                // Beamer `\alt<overlay>{default}{alternative}` or `\alt{a}{b}`
+                while let Some(t) = self.next_raw_token() {
+                    match t.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        } => continue,
+                        TokenKind::Char { ch: '<', .. } => {
+                            while let Some(t2) = self.next_raw_token() {
+                                if matches!(t2.kind, TokenKind::Char { ch: '>', .. }) {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        _ => {
+                            self.back_input(t);
+                            break;
+                        }
+                    }
+                }
+                let a = self.read_macro_arg();
+                let _b = self.read_macro_arg();
+                self.push_tokens(a);
+            }
+            "numprint" => {
+                let unit_opt = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t));
+                let val = self.read_macro_arg();
+                let mut out = val;
+                if let Some(u) = unit_opt {
+                    if !u.trim().is_empty() {
+                        out.extend(Self::str_to_other_tokens(&format!(" {}", u.trim()), span));
+                    }
+                }
+                self.push_tokens(out);
+            }
+            "ndash" => self.push_tex_snippet("--", span),
+            "mdash" => self.push_tex_snippet("---", span),
+            "Letter" => self.push_tokens(Self::str_to_other_tokens("\u{2709}", span)),
+            "textchi" => self.push_tex_snippet("$\\chi$", span),
+            "diaghead" => {
+                let _ = self.try_read_paren_text();
+                let _w = self.read_macro_arg();
+                let a = self.read_macro_arg();
+                let b = self.read_macro_arg();
+                let mut out = a;
+                out.extend(Self::str_to_other_tokens(" / ", span));
+                out.extend(b);
+                self.push_tokens(out);
+            }
+            "sidesubfloat" | "subtable" => {
+                let sf_id = self.interner.intern("subfloat");
+                return self.dispatch_primitive(PrimId::SubFloat, sf_id, span);
+            }
+            "otherdegrees" | "reader" | "dedication" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.read_macro_arg();
+            }
+            "includemovie" => {
+                let _ = self.try_read_bracket_tokens();
+                let _w = self.read_macro_arg();
+                let _h = self.read_macro_arg();
+                let _f = self.read_macro_arg();
+            }
+            "black" => {
+                self.eqtb.set_color_rgba(0x0000_00ff, false);
+            }
+            "rmi" => self.push_tex_snippet("\\mathrm{i}", span),
+            "meter" | "nano" | "kilo" | "mega" | "giga" | "milli" | "centi" | "second"
+            | "hertz" | "watt" | "volt" | "ampere" | "kelvin" | "gram" | "TeV" | "GeV" | "MeV"
+            | "keV" | "eV" => {
+                let u = match name.as_str() {
+                    "meter" => "m",
+                    "nano" => "n",
+                    "kilo" => "k",
+                    "mega" => "M",
+                    "giga" => "G",
+                    "milli" => "m",
+                    "centi" => "c",
+                    "second" => "s",
+                    "hertz" => "Hz",
+                    "watt" => "W",
+                    "volt" => "V",
+                    "ampere" => "A",
+                    "kelvin" => "K",
+                    "gram" => "g",
+                    other => other,
+                };
+                self.push_tokens(Self::str_to_other_tokens(u, span));
+            }
+            _ => {}
         }
         None
     }
@@ -17565,7 +19861,7 @@ impl<'a> TexVm<'a> {
         self.push_tokens(toks);
     }
 
-    fn tokenize_tex_snippet(&mut self, s: &str, span: SourceSpan) -> Vec<Token> {
+    pub(crate) fn tokenize_tex_snippet(&mut self, s: &str, span: SourceSpan) -> Vec<Token> {
         let mut out = Vec::with_capacity(s.len());
         let mut chars = s.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -18183,83 +20479,75 @@ impl<'a> TexVm<'a> {
     }
 
     fn parse_latex_tabular(&mut self, col_spec: &str, target_env: &str) -> (Vec<ColAlign>, Vec<TableRow>) {
+        let expanded_spec = Self::expand_repeat_col_spec(col_spec);
         let mut col_aligns = Vec::new();
-        let mut chars = col_spec.chars().peekable();
+        let mut col_templates: Vec<(Vec<Token>, Vec<Token>, ColAlign)> = Vec::new();
+        let mut has_template_tokens = false;
+        let mut pending_pre: Vec<Token> = Vec::new();
+        let span = SourceSpan::default();
+        let mut chars = expanded_spec.chars().peekable();
+        let read_braced_str = |chars: &mut core::iter::Peekable<core::str::Chars<'_>>| -> Option<String> {
+            while matches!(chars.peek(), Some(' ' | '\t')) {
+                chars.next();
+            }
+            if !matches!(chars.peek(), Some('{')) {
+                return None;
+            }
+            chars.next();
+            let mut s = String::new();
+            let mut d = 1i32;
+            while let Some(c2) = chars.next() {
+                if c2 == '{' {
+                    d += 1;
+                    s.push(c2);
+                } else if c2 == '}' {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                    s.push(c2);
+                } else {
+                    s.push(c2);
+                }
+            }
+            Some(s)
+        };
         while let Some(ch) = chars.next() {
             match ch {
-                'l' | 'p' | 'm' | 'b' | 'X' | 'L' | 'J' => col_aligns.push(ColAlign::Left),
-                'c' | 'C' => col_aligns.push(ColAlign::Center),
-                'r' | 'R' => col_aligns.push(ColAlign::Right),
-                // Skip `{...}` arguments of `p{3cm}`, `@{...}`, `>{...}`, `<{...}`, `!{...}`, `*{N}{...}`
-                '@' | '>' | '<' | '!' | 'w' | 'W' | 'D' | 'S' => {
-                    while matches!(chars.peek(), Some(' ' | '\t')) {
-                        chars.next();
+                '>' => {
+                    if let Some(s) = read_braced_str(&mut chars) {
+                        let toks = self.tokenize_tex_snippet(&s, span);
+                        if !toks.is_empty() {
+                            has_template_tokens = true;
+                            pending_pre.extend(toks);
+                        }
                     }
-                    if matches!(chars.peek(), Some('{')) {
-                        chars.next();
-                        let mut d = 1i32;
-                        while let Some(c2) = chars.next() {
-                            if c2 == '{' {
-                                d += 1;
-                            } else if c2 == '}' {
-                                d -= 1;
-                                if d == 0 {
-                                    break;
-                                }
+                }
+                '<' => {
+                    if let Some(s) = read_braced_str(&mut chars) {
+                        let toks = self.tokenize_tex_snippet(&s, span);
+                        if !toks.is_empty() {
+                            has_template_tokens = true;
+                            if let Some(last) = col_templates.last_mut() {
+                                last.1.extend(toks);
                             }
                         }
                     }
                 }
-                '*' => {
-                    // `*{num}{cols}`: expand repeated column spec!
-                    while matches!(chars.peek(), Some(' ' | '\t')) {
-                        chars.next();
+                'l' | 'p' | 'm' | 'b' | 'X' | 'L' | 'J' | 'c' | 'C' | 'r' | 'R' => {
+                    if matches!(ch, 'p' | 'm' | 'b') {
+                        let _ = read_braced_str(&mut chars);
                     }
-                    let mut n_str = String::new();
-                    if matches!(chars.peek(), Some('{')) {
-                        chars.next();
-                        while let Some(c2) = chars.next() {
-                            if c2 == '}' {
-                                break;
-                            }
-                            n_str.push(c2);
-                        }
-                    }
-                    while matches!(chars.peek(), Some(' ' | '\t')) {
-                        chars.next();
-                    }
-                    let mut sub_spec = String::new();
-                    if matches!(chars.peek(), Some('{')) {
-                        chars.next();
-                        let mut d = 1i32;
-                        while let Some(c2) = chars.next() {
-                            if c2 == '{' {
-                                d += 1;
-                                sub_spec.push(c2);
-                            } else if c2 == '}' {
-                                d -= 1;
-                                if d == 0 {
-                                    break;
-                                }
-                                sub_spec.push(c2);
-                            } else {
-                                sub_spec.push(c2);
-                            }
-                        }
-                    }
-                    let rep = n_str.trim().parse::<usize>().unwrap_or(1).min(64);
-                    for _ in 0..rep {
-                        for sc in sub_spec.chars() {
-                            match sc {
-                                'l' | 'p' | 'm' | 'b' | 'X' | 'L' | 'J' => {
-                                    col_aligns.push(ColAlign::Left)
-                                }
-                                'c' | 'C' => col_aligns.push(ColAlign::Center),
-                                'r' | 'R' => col_aligns.push(ColAlign::Right),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let align = match ch {
+                        'c' | 'C' => ColAlign::Center,
+                        'r' | 'R' => ColAlign::Right,
+                        _ => ColAlign::Left,
+                    };
+                    col_aligns.push(align);
+                    col_templates.push((core::mem::take(&mut pending_pre), Vec::new(), align));
+                }
+                '@' | '!' | 'w' | 'W' | 'D' | 'S' => {
+                    let _ = read_braced_str(&mut chars);
                 }
                 '{' => {
                     let mut d = 1i32;
@@ -18279,6 +20567,7 @@ impl<'a> TexVm<'a> {
         }
         if col_aligns.is_empty() {
             col_aligns.push(ColAlign::Left);
+            col_templates.push((Vec::new(), Vec::new(), ColAlign::Left));
         }
 
         let is_table_env = |name: &str| {
@@ -18286,7 +20575,14 @@ impl<'a> TexVm<'a> {
             t == target_env
                 || matches!(
                     t,
-                    "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"
+                    "tabular"
+                        | "tabular*"
+                        | "tabularx"
+                        | "tabulary"
+                        | "longtable"
+                        | "oldtabular"
+                        | "tabu"
+                        | "longtabu"
                 )
         };
 
@@ -18346,7 +20642,14 @@ impl<'a> TexVm<'a> {
             }
             body_tokens.push(tok);
         }
-        let rows = self.parse_alignment_rows(&body_tokens, None);
+        let rows = self.parse_alignment_rows(
+            &body_tokens,
+            if has_template_tokens {
+                Some(&col_templates)
+            } else {
+                None
+            },
+        );
         (col_aligns, rows)
     }
 
@@ -19217,9 +21520,25 @@ impl<'a> TexVm<'a> {
             }
         }
 
-        let (resolved_path, nat_w, nat_h, _) = self.resolve_and_measure_graphic(raw_file, span);
-        let (width, height) =
-            Self::compute_scaled_dimensions(nat_w, nat_h, req_w, req_h, scale, keep_aspect);
+        let (resolved_path, nat_w, nat_h, _, is_eps) =
+            self.resolve_and_measure_graphic_ext(raw_file, span);
+        let rot_quarter = {
+            let m = angle_deg.rem_euclid(360.0);
+            (60.0..=120.0).contains(&m) || (240.0..=300.0).contains(&m)
+        };
+        let (eff_nat_w, eff_nat_h) = if is_eps && rot_quarter {
+            (nat_h, nat_w)
+        } else {
+            (nat_w, nat_h)
+        };
+        let (width, height) = Self::compute_scaled_dimensions(
+            eff_nat_w,
+            eff_nat_h,
+            req_w,
+            req_h,
+            scale,
+            keep_aspect,
+        );
         let angle_milli_deg = (angle_deg * 1000.0).round() as i32;
         let memo_key = det_hash128(&(
             "includegraphics",
@@ -19229,6 +21548,20 @@ impl<'a> TexVm<'a> {
             page_num,
             angle_milli_deg,
         ));
+
+        if is_eps {
+            return StomachCommand::TikzDiagram {
+                diagram: CompiledTikzDiagram {
+                    width,
+                    height,
+                    ops: Vec::new(),
+                    labels: Vec::new(),
+                },
+                evaluated_labels: Vec::new(),
+                memo_key,
+                span,
+            };
+        }
 
         StomachCommand::IncludeImage {
             asset_path: resolved_path,
@@ -19246,8 +21579,32 @@ impl<'a> TexVm<'a> {
         raw_file: &str,
         span: SourceSpan,
     ) -> (String, Scaled, Scaled, u32) {
-        if let Some(found) = self.try_resolve_graphic(raw_file) {
-            return found;
+        let (path, w, h, pages, is_eps) = self.resolve_and_measure_graphic_ext(raw_file, span);
+        let tagged = if is_eps {
+            format!("__eps__:{path}")
+        } else {
+            path
+        };
+        (tagged, w, h, pages)
+    }
+
+    fn resolve_and_measure_graphic_ext(
+        &mut self,
+        raw_file: &str,
+        span: SourceSpan,
+    ) -> (String, Scaled, Scaled, u32, bool) {
+        if let Some((path, w, h, pages)) = self.try_resolve_graphic(raw_file) {
+            return (path, w, h, pages, false);
+        }
+        if let Some((eps_path, w, h)) = self.try_resolve_eps_graphic(raw_file) {
+            self.report(
+                Severity::Warning,
+                span,
+                format!(
+                    "EPS graphic `{eps_path}' has no PDF/PNG conversion; using BoundingBox dimensions"
+                ),
+            );
+            return (eps_path, w, h, 1, true);
         }
         let clean = raw_file.trim().trim_matches('"');
         self.report(
@@ -19260,66 +21617,268 @@ impl<'a> TexVm<'a> {
             Scaled::from_pt_int(160),
             Scaled::from_pt_int(100),
             1,
+            false,
         )
     }
 
-    fn try_resolve_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled, u32)> {
-        let clean = raw_file.trim().trim_matches('"');
-        let has_ext = clean
-            .rsplit('/')
-            .next()
-            .unwrap_or(clean)
-            .contains('.');
-        let exts: &[&str] = if has_ext {
-            &[""]
-        } else {
-            &[".pdf", ".png", ".jpg", ".jpeg", ""]
-        };
-
-        let mut prefixes = Vec::with_capacity(self.graphics_paths.len() + 1);
+    fn graphic_search_prefixes(&self) -> Vec<String> {
+        let mut prefixes = Vec::with_capacity(self.graphics_paths.len() + 4);
         prefixes.push(String::new());
         for gp in &self.graphics_paths {
-            prefixes.push(gp.clone());
+            if !prefixes.contains(gp) {
+                prefixes.push(gp.clone());
+            }
+            let stripped = gp.trim_start_matches("./").to_string();
+            if !stripped.is_empty() && !prefixes.contains(&stripped) {
+                prefixes.push(stripped);
+            }
         }
-
-        for pref in &prefixes {
-            for ext in exts {
-                let cand = format!("{pref}{clean}{ext}");
-                if let Some(bytes) = self.vfs.read_file(&cand) {
-                    if let Some(meta) = inspect_graphic_bytes(&bytes) {
-                        return Some((
-                            cand,
-                            meta.natural_width,
-                            meta.natural_height,
-                            meta.page_count,
-                        ));
+        for frame in self.input_stack.iter().rev() {
+            if let InputFrame::Source { file_id, .. } = frame {
+                if let Some(fname) = self.input_files.get(file_id.0 as usize) {
+                    if let Some((dir, _)) = fname.rsplit_once('/') {
+                        let d = dir.trim_start_matches("./");
+                        if !d.is_empty() && d != "." {
+                            let pref = format!("{d}/");
+                            if !prefixes.contains(&pref) {
+                                prefixes.push(pref);
+                            }
+                        }
                     }
                 }
             }
-            // `epstopdf` fallback: when `foo.eps` or `foo.ps` is requested, check pre-converted PDFs.
-            let lower = clean.to_ascii_lowercase();
-            if lower.ends_with(".eps") || lower.ends_with(".ps") {
-                let dot = clean.rfind('.').unwrap_or(clean.len());
-                let stem = &clean[..dot];
-                for alt in [
-                    format!("{pref}{stem}-eps-converted-to.pdf"),
-                    format!("{pref}{stem}.pdf"),
-                    format!("{pref}{stem}.png"),
-                ] {
-                    if let Some(bytes) = self.vfs.read_file(&alt) {
-                        if let Some(meta) = inspect_graphic_bytes(&bytes) {
-                            return Some((
-                                alt,
-                                meta.natural_width,
-                                meta.natural_height,
-                                meta.page_count,
-                            ));
+        }
+        prefixes
+    }
+
+    fn graphic_case_stems(path: &str) -> Vec<String> {
+        let mut out = vec![path.to_string()];
+        if let Some(stripped) = path.strip_prefix("./") {
+            if !stripped.is_empty() && !out.contains(&stripped.to_string()) {
+                out.push(stripped.to_string());
+            }
+        }
+        let (dir_prefix, base) = match path.trim_start_matches("./").rsplit_once('/') {
+            Some((d, b)) => (format!("{d}/"), b),
+            None => (String::new(), path.trim_start_matches("./")),
+        };
+        if !base.is_empty() {
+            let mut chars = base.chars();
+            if let Some(first) = chars.next() {
+                let rest = chars.as_str();
+                for alt_first in [first.to_ascii_uppercase(), first.to_ascii_lowercase()] {
+                    let cand = format!("{dir_prefix}{alt_first}{rest}");
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+            }
+            let up = format!("{dir_prefix}{}", base.to_ascii_uppercase());
+            if !out.contains(&up) {
+                out.push(up);
+            }
+            let lo = format!("{dir_prefix}{}", base.to_ascii_lowercase());
+            if !out.contains(&lo) {
+                out.push(lo);
+            }
+        }
+        out
+    }
+
+    fn try_resolve_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled, u32)> {
+        let unquoted = raw_file.trim().replace('"', "");
+        let clean = unquoted.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let base_part = clean.rsplit('/').next().unwrap_or(clean);
+        let has_ext = base_part.contains('.');
+        let lower_base = base_part.to_ascii_lowercase();
+        let is_ps_ext = lower_base.ends_with(".eps")
+            || lower_base.ends_with(".ps")
+            || lower_base.ends_with(".epsi")
+            || lower_base.ends_with(".epsf");
+
+        let prefixes = self.graphic_search_prefixes();
+        let stems = Self::graphic_case_stems(clean);
+
+        for pref in &prefixes {
+            if !has_ext {
+                for s in &stems {
+                    for ext in [
+                        ".pdf", ".PDF", ".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG", "",
+                    ] {
+                        let cand = format!("{pref}{s}{ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    cand,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if !is_ps_ext {
+                for s in &stems {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem_part = &s[..dot];
+                    let ext_part = &s[dot..];
+                    for alt_ext in [
+                        ext_part.to_string(),
+                        ext_part.to_ascii_lowercase(),
+                        ext_part.to_ascii_uppercase(),
+                    ] {
+                        let cand = format!("{pref}{stem_part}{alt_ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    cand,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // `epstopdf` fallback: when `foo.eps` or `foo.ps` is requested, check pre-converted PDFs/PNGs/JPGs first.
+                for s in &stems {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem = &s[..dot];
+                    for alt in [
+                        format!("{pref}{stem}-eps-converted-to.pdf"),
+                        format!("{pref}{stem}-eps-converted-to.PDF"),
+                        format!("{pref}{stem}.pdf"),
+                        format!("{pref}{stem}.PDF"),
+                        format!("{pref}{stem}.png"),
+                        format!("{pref}{stem}.PNG"),
+                        format!("{pref}{stem}.jpg"),
+                        format!("{pref}{stem}.JPG"),
+                    ] {
+                        if let Some(bytes) = self.vfs.read_file(&alt) {
+                            if let Some(meta) = inspect_graphic_bytes(&bytes) {
+                                return Some((
+                                    alt,
+                                    meta.natural_width,
+                                    meta.natural_height,
+                                    meta.page_count,
+                                ));
+                            }
                         }
                     }
                 }
             }
         }
         None
+    }
+
+    fn try_resolve_eps_graphic(&self, raw_file: &str) -> Option<(String, Scaled, Scaled)> {
+        let unquoted = raw_file.trim().replace('"', "");
+        let clean = unquoted.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let base_part = clean.rsplit('/').next().unwrap_or(clean);
+        let has_ext = base_part.contains('.');
+        let lower_base = base_part.to_ascii_lowercase();
+        let is_ps_ext = lower_base.ends_with(".eps")
+            || lower_base.ends_with(".ps")
+            || lower_base.ends_with(".epsi")
+            || lower_base.ends_with(".epsf");
+        if has_ext && !is_ps_ext {
+            return None;
+        }
+
+        let prefixes = self.graphic_search_prefixes();
+        let stems = Self::graphic_case_stems(clean);
+        for pref in &prefixes {
+            for s in &stems {
+                if has_ext {
+                    let dot = s.rfind('.').unwrap_or(s.len());
+                    let stem_part = &s[..dot];
+                    let ext_part = &s[dot..];
+                    for alt_ext in [
+                        ext_part.to_string(),
+                        ext_part.to_ascii_lowercase(),
+                        ext_part.to_ascii_uppercase(),
+                    ] {
+                        let cand = format!("{pref}{stem_part}{alt_ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            let (w, h) = Self::parse_eps_bounding_box(&bytes);
+                            return Some((cand, w, h));
+                        }
+                    }
+                } else {
+                    for ext in [".eps", ".EPS", ".ps", ".PS", ".epsi", ".epsf"] {
+                        let cand = format!("{pref}{s}{ext}");
+                        if let Some(bytes) = self.vfs.read_file(&cand) {
+                            let (w, h) = Self::parse_eps_bounding_box(&bytes);
+                            return Some((cand, w, h));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_eps_bounding_box(bytes: &[u8]) -> (Scaled, Scaled) {
+        fn scan_chunk(chunk: &[u8]) -> Option<(f64, f64)> {
+            let text = String::from_utf8_lossy(chunk);
+            let mut fallback_bb: Option<(f64, f64)> = None;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                let (is_hires, rest) = if let Some(r) = trimmed.strip_prefix("%%HiResBoundingBox:") {
+                    (true, r.trim())
+                } else if let Some(r) = trimmed.strip_prefix("%%BoundingBox:") {
+                    (false, r.trim())
+                } else {
+                    continue;
+                };
+                if rest.starts_with("(atend)") {
+                    continue;
+                }
+                let mut nums = rest
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<f64>().ok());
+                if let (Some(llx), Some(lly), Some(urx), Some(ury)) =
+                    (nums.next(), nums.next(), nums.next(), nums.next())
+                {
+                    let w_bp = (urx - llx).abs();
+                    let h_bp = (ury - lly).abs();
+                    if w_bp > 0.1 && h_bp > 0.1 && w_bp.is_finite() && h_bp.is_finite() {
+                        if is_hires {
+                            return Some((w_bp, h_bp));
+                        }
+                        if fallback_bb.is_none() {
+                            fallback_bb = Some((w_bp, h_bp));
+                        }
+                    }
+                }
+            }
+            fallback_bb
+        }
+
+        let head_len = bytes.len().min(32768);
+        let found = scan_chunk(&bytes[..head_len]).or_else(|| {
+            if bytes.len() > 8192 {
+                scan_chunk(&bytes[bytes.len() - 8192..])
+            } else {
+                None
+            }
+        });
+        if let Some((w_bp, h_bp)) = found {
+            // 1 PostScript big point (bp) = 72.27 / 72.0 TeX pt.
+            let w_pt = (w_bp * 72.27 / 72.0).clamp(1.0, 2000.0);
+            let h_pt = (h_bp * 72.27 / 72.0).clamp(1.0, 2000.0);
+            (Scaled::from_pt_f64(w_pt), Scaled::from_pt_f64(h_pt))
+        } else {
+            (Scaled::from_pt_int(180), Scaled::from_pt_int(120))
+        }
     }
 
     /// Read a URL argument of `\url` / `\path` / `\doi` / `\href` without `%` acting as a comment
@@ -19500,7 +22059,7 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_cs(c_cs, CsBinding::CountDef(reg as u16), true);
         let the_cs = self.interner.intern(&format!("the{cname}"));
         if matches!(self.eqtb.cs(the_cs), CsBinding::Undefined) {
-            let body = Self::str_to_tokens(&format!("\\arabic{{{cname}}}"), SourceSpan::default());
+            let body = self.tokenize_tex_snippet(&format!("\\arabic{{{cname}}}"), SourceSpan::default());
             let mid = self.macros.alloc(MacroDef {
                 name: the_cs,
                 param_count: 0,
@@ -19630,7 +22189,7 @@ impl<'a> TexVm<'a> {
         match name {
             "mbox" | "fbox" | "text" => {
                 let body = self.read_macro_arg();
-                let mut seq = Self::str_to_tokens("\\hbox{", span);
+                let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
                 seq.extend(body);
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -19654,13 +22213,13 @@ impl<'a> TexVm<'a> {
                     let al = align_opt
                         .map(|t| self.tokens_to_plain_text(&t))
                         .unwrap_or_else(|| "c".into());
-                    let mut seq = Self::str_to_tokens(&format!("\\hbox to {}sp{{", w.sp()), span);
+                    let mut seq = self.tokenize_tex_snippet(&format!("\\hbox to {}sp{{", w.sp()), span);
                     if !al.contains('l') {
-                        seq.extend(Self::str_to_tokens("\\hss ", span));
+                        seq.extend(self.tokenize_tex_snippet("\\hss ", span));
                     }
                     seq.extend(body);
                     if !al.contains('r') {
-                        seq.extend(Self::str_to_tokens("\\hss", span));
+                        seq.extend(self.tokenize_tex_snippet("\\hss", span));
                     }
                     seq.push(Token::new(
                         TokenKind::Char {
@@ -19671,7 +22230,7 @@ impl<'a> TexVm<'a> {
                     ));
                     self.push_tokens(seq);
                 } else {
-                    let mut seq = Self::str_to_tokens("\\hbox{", span);
+                    let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
                     seq.extend(body);
                     seq.push(Token::new(
                         TokenKind::Char {
@@ -19714,7 +22273,7 @@ impl<'a> TexVm<'a> {
                 let body = self.read_macro_arg();
                 let lift_s = self.tokens_to_serialized_tex(&lift_toks);
                 let lift = self.parse_dimen_from_str(&lift_s);
-                let mut seq = Self::str_to_tokens(&format!("\\raise {}sp\\hbox{{", lift.sp()), span);
+                let mut seq = self.tokenize_tex_snippet(&format!("\\raise {}sp\\hbox{{", lift.sp()), span);
                 seq.extend(body);
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -19729,13 +22288,13 @@ impl<'a> TexVm<'a> {
             }
             "centerline" | "leftline" | "rightline" => {
                 let body = self.read_macro_arg();
-                let mut seq = Self::str_to_tokens("\\hbox to \\hsize{", span);
+                let mut seq = self.tokenize_tex_snippet("\\hbox to \\hsize{", span);
                 if name != "leftline" {
-                    seq.extend(Self::str_to_tokens("\\hss ", span));
+                    seq.extend(self.tokenize_tex_snippet("\\hss ", span));
                 }
                 seq.extend(body);
                 if name != "rightline" {
-                    seq.extend(Self::str_to_tokens("\\hss", span));
+                    seq.extend(self.tokenize_tex_snippet("\\hss", span));
                 }
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -19749,13 +22308,13 @@ impl<'a> TexVm<'a> {
             }
             "llap" | "rlap" => {
                 let body = self.read_macro_arg();
-                let mut seq = Self::str_to_tokens("\\hbox to 0pt{", span);
+                let mut seq = self.tokenize_tex_snippet("\\hbox to 0pt{", span);
                 if name == "llap" {
-                    seq.extend(Self::str_to_tokens("\\hss ", span));
+                    seq.extend(self.tokenize_tex_snippet("\\hss ", span));
                 }
                 seq.extend(body);
                 if name == "rlap" {
-                    seq.extend(Self::str_to_tokens("\\hss", span));
+                    seq.extend(self.tokenize_tex_snippet("\\hss", span));
                 }
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -19815,7 +22374,7 @@ impl<'a> TexVm<'a> {
                         }
                     }
                 }
-                let mut seq = Self::str_to_tokens(&format!("\\setbox{reg}=\\hbox{{"), span);
+                let mut seq = self.tokenize_tex_snippet(&format!("\\setbox{reg}=\\hbox{{"), span);
                 seq.extend(body);
                 seq.push(Token::new(
                     TokenKind::Char {
@@ -19855,9 +22414,39 @@ impl<'a> TexVm<'a> {
     }
 
     fn handle_author_meta_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
-        let name = self.bound_prim_name(cs_id);
-        let _ = self.try_read_bracket_tokens();
-        match name {
+        let name = self.bound_prim_name(cs_id).to_string();
+        let opt_s = self
+            .try_read_bracket_tokens()
+            .map(|t| self.tokens_to_plain_text(&t));
+        match name.as_str() {
+            "ead" => {
+                let email = self.read_verbatim_url_arg(false);
+                let clean_email = email.trim();
+                if let Some(ref os) = opt_s {
+                    for part in os.split(',') {
+                        if let Some((k, v)) = part.split_once('=') {
+                            if k.trim() == "label" && !v.trim().is_empty() {
+                                let mid_id =
+                                    self.interner.intern(&format!("__ftx_ead_{}", v.trim()));
+                                let body = Self::str_to_other_tokens(clean_email, span);
+                                let mid = self.macros.alloc(MacroDef {
+                                    name: mid_id,
+                                    param_count: 0,
+                                    prefix_tokens: Vec::new(),
+                                    param_delimiters: Vec::new(),
+                                    optional_default: None,
+                                    long: true,
+                                    outer: false,
+                                    protected: false,
+                                    body,
+                                });
+                                self.eqtb.set_cs(mid_id, CsBinding::Macro(mid), true);
+                            }
+                        }
+                    }
+                }
+                None
+            }
             "IEEEauthorblockN" | "IEEEauthorblockA" | "IEEEmembership" => {
                 let body = self.read_macro_arg();
                 let txt = self.tokens_to_plain_text(&body);
@@ -21339,5 +23928,84 @@ $\xymatrix{ X \ar[r]^{f} & Y \ar[d]_{g} \\ U & V } \Hat{x} \Big{\langle} z \Big{
             ckpt.count(CountReg::NEXT_ALLOC_REG),
             vm.eqtb.count(CountReg::NEXT_ALLOC_REG)
         );
+    }
+
+    #[test]
+    fn test_wave4_eps_boundingbox_and_latex_features() {
+        let vfs = MemoryVfs::new();
+        vfs.insert_file(
+            "fig1.eps",
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 10 20 154 92\nshowpage\n".to_vec(),
+        );
+        let eqtb = Eqtb::new();
+        let mut interner = SymbolInterner::new();
+        let mut macros = MacroArena::new();
+        let mut fonts = FontSystem::load_from_vfs(&vfs);
+        let mut hyphen = HyphenationDict::new();
+
+        let src = br#"\documentclass{imsart}
+\usepackage{mhchem,xstring}
+\begin{document}
+\title{Wave 4 Title}
+\begin{aug}
+\author{Alice\ead[label=e1]{alice@stat.org}}
+\address{Dept\\ \printead{e1}}
+\end{aug}
+\makeatletter
+\@tempdima=15pt
+\@tempdimb=25pt
+\dimen@=40pt
+\def\urlother{\let\do\@makeother \do\$\do\%}
+{\urlother $%}
+\@title|
+\makeatother
+\IfSubStr{ferritex}{tex}{SUB_OK}{SUB_BAD}|
+\foreach \k in {1,...,3} {F\k}
+|\ce{H2O -> H+ + OH-}|
+\includegraphics{fig1}
+$\begin{array}{cc} a & b \\ \cline{1-2} c & d \end{array}$
+\end{document}
+"#;
+        let mut vm = TexVm::new(eqtb, &mut interner, &mut macros, &mut fonts, &mut hyphen, &vfs);
+        vm.mount_main_source(Arc::from(&src[..]), 0, 1);
+
+        let mut out = String::new();
+        let mut maketitle_author = String::new();
+        let mut eps_box: Option<(Scaled, Scaled)> = None;
+        while let Some(cmd) = vm.next_stomach_command() {
+            match cmd {
+                StomachCommand::Char { ch, .. } => out.push(ch),
+                StomachCommand::MakeTitle { author, .. } => maketitle_author = author,
+                StomachCommand::TikzDiagram { diagram, .. } => {
+                    eps_box = Some((diagram.width, diagram.height));
+                }
+                StomachCommand::EndDocument => break,
+                _ => {}
+            }
+        }
+        let errors: Vec<_> = vm
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(
+            vm.diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Warning && d.message.contains("BoundingBox")),
+            "expected EPS BoundingBox warning: {:?}",
+            vm.diagnostics
+        );
+        let (w, h) = eps_box.expect("EPS placeholder box emitted");
+        // 144 bp = 144.54 pt, 72 bp = 72.27 pt
+        assert!((w.to_pt_f64() - 144.54).abs() < 0.1, "w={}", w.to_pt_f64());
+        assert!((h.to_pt_f64() - 72.27).abs() < 0.1, "h={}", h.to_pt_f64());
+        assert_eq!(vm.eqtb.dimen(3873), Scaled::from_pt_int(15));
+        assert_eq!(vm.eqtb.dimen(3874), Scaled::from_pt_int(25));
+        assert_eq!(vm.eqtb.dimen(3870), Scaled::from_pt_int(40));
+        assert!(maketitle_author.contains("alice@stat.org"), "author={maketitle_author}");
+        assert!(out.contains("Wave4Title|"), "out={out}");
+        assert!(out.contains("SUB_OK|"), "out={out}");
+        assert!(out.contains("F1F2F3|"), "out={out}");
     }
 }

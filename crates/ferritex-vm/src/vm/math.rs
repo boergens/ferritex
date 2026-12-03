@@ -303,6 +303,10 @@ fn log_like(name: &str) -> Option<(bool, &'static str)> {
         "lcm" => (false, "lcm"),
         "Var" => (false, "Var"),
         "Cov" => (false, "Cov"),
+        "curl" => (false, "curl"),
+        "poly" => (false, "poly"),
+        "polylog" => (false, "polylog"),
+        "cond" => (false, "cond"),
         _ => return None,
     })
 }
@@ -488,10 +492,10 @@ fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
         // mathtools.
         "vcentcolon" => "\\mathrel{\\mathop\\mathchar\"303A}",
         "dblcolon" => "\\vcentcolon\\mathrel{\\mkern-.9mu}\\vcentcolon",
-        "coloneqq" => "\\vcentcolon\\mathrel{\\mkern-1.2mu}=",
+        "coloneqq" | "colonequals" => "\\vcentcolon\\mathrel{\\mkern-1.2mu}=",
         "Coloneqq" => "\\dblcolon\\mathrel{\\mkern-1.2mu}=",
         "coloneq" => "\\vcentcolon\\mathrel{\\mkern-1.2mu}\\mathrel{-}",
-        "eqqcolon" => "=\\mathrel{\\mkern-1.2mu}\\vcentcolon",
+        "eqqcolon" | "equalscolon" => "=\\mathrel{\\mkern-1.2mu}\\vcentcolon",
         "eqcolon" => "\\mathrel{-}\\mathrel{\\mkern-1.2mu}\\vcentcolon",
         "dotsb" | "dotsm" | "dotsi" if !amsmath => "\\cdots",
         // latexsym / amsfonts / amssymb aliases
@@ -528,10 +532,17 @@ fn composite(name: &str, amsmath: bool) -> Option<&'static str> {
         "ga" => "\\gtrsim",
         "sun" => "\\odot",
         "earth" => "\\oplus",
-        "degr" => "{}^{\\circ}",
+        "degr" | "arcdeg" => "{}^{\\circ}",
         "arcmin" => "{}'",
         "arcsec" => "{}''",
         "Perp" | "bigperp" | "indep" => "\\perp\\mkern-9mu\\perp",
+        "restriction" => "\\upharpoonright",
+        "given" => "\\mid",
+        "varprojlim" | "varinjlim" => "\\lim",
+        "reals" | "RR" => "\\mathbb{R}",
+        "squared" => "{}^{2}",
+        "cubed" => "{}^{3}",
+        "mleftright" => "",
         // upgreek upright/slanted Greek fallbacks
         "upalpha" => "\\alpha",
         "upbeta" => "\\beta",
@@ -1111,10 +1122,19 @@ impl<'a> TexVm<'a> {
                         let v = self.read_integer();
                         return Delimiter::from_code((v & 0xFF_FFFF) as u32);
                     }
+                    if name == "slash" {
+                        if let Some(d) = latex_delcode('/') {
+                            return Delimiter::from_code(d);
+                        }
+                    }
                     let n = match name.as_str() {
                         "{" => "lbrace",
                         "}" => "rbrace",
                         "|" => "Vert",
+                        "llangle" => "langle",
+                        "rrangle" => "rangle",
+                        "llbracket" => "lbrack",
+                        "rrbracket" => "rbrack",
                         other => other,
                     };
                     if let Some(d) = lookup(MATH_DELIMITERS, n) {
@@ -1275,7 +1295,8 @@ impl<'a> TexVm<'a> {
             "array" | "subarray" => {
                 let _ = self.try_read_bracket_tokens();
                 let spec = self.read_braced_or_word_text();
-                let cols: Vec<u8> = spec
+                let expanded_spec = Self::expand_repeat_col_spec(&spec);
+                let cols: Vec<u8> = expanded_spec
                     .bytes()
                     .filter(|b| matches!(b, b'l' | b'c' | b'r'))
                     .collect();
@@ -1550,13 +1571,22 @@ impl<'a> TexVm<'a> {
                     self.skip_cr_options();
                 }
             }
-            "endaligned" | "endgathered" | "endlgathered" | "endrgathered" | "endsplit"
-            | "endequation" => {
+            "endaligned" | "endgathered" | "endlgathered" | "endrgathered" | "endsplit" => {
                 if end
                     .env
                     .as_deref()
                     .map_or(false, |e| format!("end{e}") == name)
                 {
+                    return Some(MathStop::EndEnv);
+                }
+            }
+            "endequation"
+            | "endgather"
+            | "endalign"
+            | "endmultline"
+            | "endflalign"
+            | "endeqnarray" => {
+                if end.env.is_some() {
                     return Some(MathStop::EndEnv);
                 }
             }
@@ -1588,7 +1618,7 @@ impl<'a> TexVm<'a> {
                     return Some(MathStop::Eof);
                 }
             }
-            "right" => {
+            "right" | "mright" => {
                 let d = self.scan_math_delimiter();
                 if end.right {
                     return Some(MathStop::Right(d, span));
@@ -1616,7 +1646,7 @@ impl<'a> TexVm<'a> {
                     self.report(Severity::Error, span, "Extra \\middle.");
                 }
             }
-            "left" => {
+            "left" | "mleft" => {
                 let d = self.scan_math_delimiter();
                 let item = self.math_left(d, st, span);
                 l.push(item);
@@ -1665,13 +1695,24 @@ impl<'a> TexVm<'a> {
                     }
                 }
             }
-            "over" | "atop" | "above" | "overwithdelims" | "atopwithdelims" | "abovewithdelims" => {
+            "over"
+            | "@@over"
+            | "atop"
+            | "@@atop"
+            | "above"
+            | "@@above"
+            | "overwithdelims"
+            | "@@overwithdelims"
+            | "atopwithdelims"
+            | "@@atopwithdelims"
+            | "abovewithdelims"
+            | "@@abovewithdelims" => {
                 let (left, right) = if name.ends_with("withdelims") {
                     (self.scan_math_delimiter(), self.scan_math_delimiter())
                 } else {
                     (Delimiter::NULL, Delimiter::NULL)
                 };
-                let thickness = match name.as_str() {
+                let thickness = match name.trim_start_matches('@') {
                     "atop" | "atopwithdelims" => Some(Scaled::ZERO),
                     "above" | "abovewithdelims" => Some(self.read_stream_dimen()),
                     _ => None,
@@ -2066,7 +2107,7 @@ impl<'a> TexVm<'a> {
             // ---- alphabets ----
             "mathrm" => self.math_alphabet(fam::RM as i32, l, st, span),
             "mathnormal" => self.math_alphabet(fam::MI as i32, l, st, span),
-            "mathcal" => self.math_alphabet(fam::SY as i32, l, st, span),
+            "mathcal" | "EuScript" | "mathbcal" => self.math_alphabet(fam::SY as i32, l, st, span),
             "mathbb" | "mathbbm" | "mathds" | "bbold" | "Bbb" => self.math_alphabet(fam::AMSB as i32, l, st, span),
             "mathbf" => self.math_alphabet(fam::BF as i32, l, st, span),
             "mathit" => self.math_alphabet(fam::IT as i32, l, st, span),
@@ -2091,7 +2132,7 @@ impl<'a> TexVm<'a> {
             "tt" | "ttfamily" => st.fam = fam::TT as i32,
             "cal" => st.fam = fam::SY as i32,
             "mit" => st.fam = fam::MI as i32,
-            "boldsymbol" | "bm" | "pmb" => {
+            "boldsymbol" | "bm" | "pmb" | "mathbfit" => {
                 let saved = st.bold;
                 st.bold = true;
                 let f = self.scan_math_field(st);
@@ -2173,7 +2214,7 @@ impl<'a> TexVm<'a> {
                 let cmd = self.read_macro_arg();
                 let arg = self.read_macro_arg();
                 let mut toks = cmd;
-                toks.extend(Self::str_to_tokens("{\\textstyle}{", span));
+                toks.extend(self.tokenize_tex_snippet("{\\textstyle}{", span));
                 toks.extend(arg);
                 toks.push(Token::new(
                     TokenKind::Char {
@@ -2185,16 +2226,74 @@ impl<'a> TexVm<'a> {
                 let items = self.scan_tokens_as_group(toks, st);
                 l.items.extend(items);
             }
-            "scalerel" | "stretchrel" => {
+            "scalerel" | "stretchrel" | "scaleto" | "stretchto" | "hstretch" | "vstretch" => {
                 let _ = self.consume_optional_star();
                 let _ = self.try_read_bracket_tokens();
                 let a = self.scan_math_field(st);
-                let _b = self.scan_math_field(st);
+                if matches!(name.as_str(), "scaleto" | "stretchto" | "hstretch" | "vstretch") {
+                    let _ = self.read_macro_arg();
+                } else {
+                    let _b = self.scan_math_field(st);
+                }
                 l.noad(NoadKind::Ord, a, span);
+            }
+            "ThisStyle" => {
+                let body = self.read_macro_arg();
+                let items = self.scan_tokens_as_group(body, st);
+                l.items.extend(items);
+            }
+            "SavedStyle" | "MoveEqLeft" | "hline" | "hdashline" => {
+                if name == "MoveEqLeft" {
+                    let _ = self.try_read_bracket_tokens();
+                }
+            }
+            "toprule" | "midrule" | "bottomrule" | "addlinespace" => {
+                let _ = self.try_read_bracket_tokens();
+            }
+            "cline" | "cdashline" | "Xhline" => {
+                let _ = self.read_macro_arg();
+            }
+            "cmidrule" | "tabucline" => {
+                let _ = self.try_read_bracket_tokens();
+                let _ = self.try_read_paren_text();
+                let _ = self.read_macro_arg();
+            }
+            "specialrule" => {
+                for _ in 0..3 {
+                    let _ = self.read_macro_arg();
+                }
+            }
+            "ce" => {
+                let raw = self.read_macro_arg();
+                let tex = self.format_mhchem_tokens(&raw);
+                let toks = self.tokenize_tex_snippet(&tex, span);
+                let items = self.scan_tokens_as_group(toks, st);
+                l.items.extend(items);
+            }
+            "tensor" => {
+                let _ = self.consume_optional_star();
+                let base = self.scan_math_field(st);
+                let scripts = self.read_macro_arg();
+                l.noad(NoadKind::Ord, base, span);
+                let items = self.scan_tokens_as_group(scripts, st);
+                l.items.extend(items);
+            }
+            "cancelto" => {
+                let _v = self.read_macro_arg();
+                let x = self.scan_math_field(st);
+                l.noad(NoadKind::Ord, x, span);
+            }
+            "displaylines" => {
+                if self.peek_is_begin_group() {
+                    let _ = self.next_expanded_token();
+                    let rows = self.scan_math_rows(None, st);
+                    let arr = self.new_math_array(ArrayKind::Aligned, rows, vec![b'c'], false);
+                    l.noad(NoadKind::Ord, MathField::Array(Box::new(arr)), span);
+                }
             }
             // ---- accents ----
             "Hat" | "Check" | "Tilde" | "Acute" | "Grave" | "Dot" | "Ddot" | "Breve" | "Bar"
-            | "Vec" | "widebar" | "overbar" | "vv" => {
+            | "Vec" | "widebar" | "overbar" | "vv" | "vect" | "yvect" | "svect" => {
                 let mapped = match name.as_str() {
                     "Hat" => "hat",
                     "Check" => "check",
@@ -2204,7 +2303,7 @@ impl<'a> TexVm<'a> {
                     "Dot" => "dot",
                     "Ddot" => "ddot",
                     "Breve" => "breve",
-                    "Vec" | "vv" => "vec",
+                    "Vec" | "vv" | "vect" | "yvect" | "svect" => "vec",
                     _ => "bar",
                 };
                 if name == "vv" {
@@ -2519,6 +2618,24 @@ impl<'a> TexVm<'a> {
                 }
                 matrix_src.push_str("\\end{pmatrix}");
                 self.push_scantokens_str(&matrix_src, span);
+            }
+            "bBigg@" => {
+                let f_str = self.read_braced_or_word_text();
+                let factor = f_str.trim().parse::<f64>().unwrap_or(1.5).clamp(0.5, 4.0);
+                let permille = (factor * 1000.0).round() as u16;
+                let kernel = 8.5 * factor;
+                let d = if self.peek_is_begin_group() {
+                    let grp = self.read_macro_arg();
+                    self.delimiter_from_tokens(grp)
+                } else {
+                    self.scan_math_delimiter()
+                };
+                let big = MathField::Big(BigDelimiter {
+                    delim: d,
+                    ams_factor_permille: if ams { permille } else { 0 },
+                    kernel_height: Scaled::from_pt_f64(kernel),
+                });
+                l.noad(NoadKind::Ord, big, span);
             }
             // ---- delimiters ----
             "big" | "Big" | "bigg" | "Bigg" | "biggg" | "Biggg" | "bigl" | "Bigl" | "biggl"
@@ -3507,6 +3624,61 @@ impl<'a> TexVm<'a> {
             op.sup = collapse_field(sup_items);
             l.push(MathItem::Noad(op));
         }
+    }
+
+    pub(crate) fn expand_repeat_col_spec(spec: &str) -> String {
+        let mut out = String::with_capacity(spec.len() + 8);
+        let mut chars = spec.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '*' && out.len() < 512 {
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    chars.next();
+                }
+                let mut n_str = String::new();
+                if matches!(chars.peek(), Some('{')) {
+                    chars.next();
+                    while let Some(c2) = chars.next() {
+                        if c2 == '}' {
+                            break;
+                        }
+                        n_str.push(c2);
+                    }
+                }
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    chars.next();
+                }
+                let mut sub = String::new();
+                if matches!(chars.peek(), Some('{')) {
+                    chars.next();
+                    let mut d = 1i32;
+                    while let Some(c2) = chars.next() {
+                        if c2 == '{' {
+                            d += 1;
+                            sub.push(c2);
+                        } else if c2 == '}' {
+                            d -= 1;
+                            if d == 0 {
+                                break;
+                            }
+                            sub.push(c2);
+                        } else {
+                            sub.push(c2);
+                        }
+                    }
+                }
+                let rep = n_str.trim().parse::<usize>().unwrap_or(1).min(64);
+                let expanded_sub = Self::expand_repeat_col_spec(&sub);
+                for _ in 0..rep {
+                    if out.len() + expanded_sub.len() > 1024 {
+                        break;
+                    }
+                    out.push_str(&expanded_sub);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     }
 }
 
