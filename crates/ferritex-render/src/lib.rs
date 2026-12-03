@@ -425,6 +425,7 @@ fn render_page_svg_into(
                 height,
                 asset_path,
                 angle_milli_deg,
+                crop,
                 span,
                 ..
             } => {
@@ -452,16 +453,46 @@ fn render_page_svg_into(
                             };
                             if let Some(m) = mime {
                                 let b64 = base64_encode(&bytes);
-                                let _ = write!(
-                                    svg,
-                                    r#"<image x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" preserveAspectRatio="none" href="data:{m};base64,{b64}"{rot_attr}"#
-                                );
-                                if span.line > 0 {
-                                    svg.push_str(r#" data-line=""#);
-                                    push_u32(svg, span.line);
-                                    svg.push('"');
+                                if let Some(c) = crop {
+                                    let nw = c.nat_w.sp().max(1) as f64;
+                                    let nh = c.nat_h.sp().max(1) as f64;
+                                    let u0 = c.llx.sp() as f64 / nw;
+                                    let v1 = c.ury.sp() as f64 / nh;
+                                    let du = ((c.urx - c.llx).sp().abs() as f64 / nw).max(1e-4);
+                                    let dv = ((c.ury - c.lly).sp().abs() as f64 / nh).max(1e-4);
+                                    let full_w = w / du;
+                                    let full_h = h / dv;
+                                    let rel_x = -u0 * full_w;
+                                    let rel_y = -(1.0 - v1) * full_h;
+                                    let overflow = if c.clip { "hidden" } else { "visible" };
+                                    if !rot_attr.is_empty() {
+                                        let _ = write!(svg, "<g{rot_attr}>");
+                                    }
+                                    let _ = write!(
+                                        svg,
+                                        r#"<svg x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" overflow="{overflow}"><image x="{rel_x:.2}" y="{rel_y:.2}" width="{full_w:.2}" height="{full_h:.2}" preserveAspectRatio="none" href="data:{m};base64,{b64}""#
+                                    );
+                                    if span.line > 0 {
+                                        svg.push_str(r#" data-line=""#);
+                                        push_u32(svg, span.line);
+                                        svg.push('"');
+                                    }
+                                    svg.push_str("/></svg>");
+                                    if !rot_attr.is_empty() {
+                                        svg.push_str("</g>");
+                                    }
+                                } else {
+                                    let _ = write!(
+                                        svg,
+                                        r#"<image x="{x_bp:.2}" y="{y_bp:.2}" width="{w:.2}" height="{h:.2}" preserveAspectRatio="none" href="data:{m};base64,{b64}"{rot_attr}"#
+                                    );
+                                    if span.line > 0 {
+                                        svg.push_str(r#" data-line=""#);
+                                        push_u32(svg, span.line);
+                                        svg.push('"');
+                                    }
+                                    svg.push_str("/>");
                                 }
-                                svg.push_str("/>");
                                 embedded = true;
                             }
                         }

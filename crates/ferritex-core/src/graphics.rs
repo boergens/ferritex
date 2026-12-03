@@ -141,22 +141,43 @@ pub struct DecodedPngData {
     pub smask: Option<PdfImageData>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct ImageCrop {
+    /// Cropped region `[llx, lly, urx, ury]` relative to `(0, 0)` at the graphic's bottom-left.
+    pub llx: Scaled,
+    pub lly: Scaled,
+    pub urx: Scaled,
+    pub ury: Scaled,
+    /// Full natural dimensions `(nat_w, nat_h)` of the uncropped graphic at measurement time.
+    pub nat_w: Scaled,
+    pub nat_h: Scaled,
+    /// Whether `clip` (`clip` / `clip=true` / `\includegraphics*`) is active.
+    pub clip: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedPdfForm {
     /// `[x0, y0, x1, y1]` in PDF points (`bp`).
     pub bbox_bp: [f64; 4],
     /// Raw (uncompressed) PDF content stream operators of the imported figure page.
     pub content_stream: Vec<u8>,
+    /// Selected 1-based page's PDF object ID in the source file (if resolved via `/Page` tree).
+    pub page_obj_id: Option<u32>,
 }
 
 /// Inspect PNG, JPEG, or PDF graphic bytes and return exact natural dimensions (`Scaled`) + format info.
 pub fn inspect_graphic_bytes(bytes: &[u8]) -> Option<GraphicMetadata> {
+    inspect_graphic_page_bytes(bytes, 1)
+}
+
+/// Inspect PNG, JPEG, or a specific 1-based `page_num` of PDF graphic bytes.
+pub fn inspect_graphic_page_bytes(bytes: &[u8], page_num: u32) -> Option<GraphicMetadata> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         parse_png_metadata(bytes)
     } else if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
         parse_jpeg_metadata(bytes)
     } else if bytes.starts_with(b"%PDF-") || find_subslice(bytes.get(..64).unwrap_or(bytes), b"%PDF-").is_some() {
-        parse_pdf_metadata(bytes)
+        parse_pdf_metadata(bytes, page_num)
     } else {
         None
     }
@@ -960,8 +981,645 @@ fn parse_jpeg_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
     })
 }
 
-fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
-    let bbox = parse_pdf_box_bytes(bytes, b"/CropBox")
+#[derive(Clone)]
+enum IndexedPdfObj<'a> {
+    Body(std::borrow::Cow<'a, [u8]>),
+    Stream { dict: &'a [u8], data: &'a [u8] },
+}
+
+impl<'a> IndexedPdfObj<'a> {
+    #[inline]
+    fn dict_or_body(&self) -> &[u8] {
+        match self {
+            Self::Body(b) => b.as_ref(),
+            Self::Stream { dict, .. } => dict,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfScanTok<'a> {
+    DictStart,
+    DictEnd,
+    ArrStart,
+    ArrEnd,
+    Name(&'a [u8]),
+    Raw(&'a [u8]),
+    Atom(&'a [u8]),
+}
+
+#[inline]
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+#[inline]
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn skip_pdf_ws_and_comments(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if is_pdf_ws(b) {
+            *pos += 1;
+        } else if b == b'%' {
+            *pos += 1;
+            while *pos < bytes.len() && !matches!(bytes[*pos], b'\r' | b'\n') {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn next_pdf_scan_tok<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<PdfScanTok<'a>> {
+    skip_pdf_ws_and_comments(bytes, pos);
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    match bytes[start] {
+        b'<' if bytes.get(start + 1) == Some(&b'<') => {
+            *pos += 2;
+            Some(PdfScanTok::DictStart)
+        }
+        b'>' if bytes.get(start + 1) == Some(&b'>') => {
+            *pos += 2;
+            Some(PdfScanTok::DictEnd)
+        }
+        b'[' => {
+            *pos += 1;
+            Some(PdfScanTok::ArrStart)
+        }
+        b']' => {
+            *pos += 1;
+            Some(PdfScanTok::ArrEnd)
+        }
+        b'(' => {
+            *pos += 1;
+            let mut depth = 1usize;
+            while *pos < bytes.len() && depth > 0 {
+                match bytes[*pos] {
+                    b'\\' => *pos = (*pos + 2).min(bytes.len()),
+                    b'(' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            Some(PdfScanTok::Raw(&bytes[start..*pos]))
+        }
+        b'<' => {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos] != b'>' {
+                *pos += 1;
+            }
+            if *pos < bytes.len() {
+                *pos += 1;
+            }
+            Some(PdfScanTok::Raw(&bytes[start..*pos]))
+        }
+        b'/' => {
+            *pos += 1;
+            while *pos < bytes.len() && !is_pdf_ws(bytes[*pos]) && !is_pdf_delim(bytes[*pos]) {
+                *pos += 1;
+            }
+            Some(PdfScanTok::Name(&bytes[start..*pos]))
+        }
+        b')' | b'>' | b'{' | b'}' => {
+            *pos += 1;
+            Some(PdfScanTok::Raw(&bytes[start..*pos]))
+        }
+        _ => {
+            while *pos < bytes.len() && !is_pdf_ws(bytes[*pos]) && !is_pdf_delim(bytes[*pos]) {
+                *pos += 1;
+            }
+            Some(PdfScanTok::Atom(&bytes[start..*pos]))
+        }
+    }
+}
+
+fn parse_pdf_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+}
+
+fn parse_pdf_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    core::str::from_utf8(s).ok()?.parse::<u16>().ok()
+}
+
+fn skip_pdf_scan_value(bytes: &[u8], pos: &mut usize) -> bool {
+    let Some(tok) = next_pdf_scan_tok(bytes, pos) else {
+        return false;
+    };
+    match tok {
+        PdfScanTok::DictStart => {
+            let mut depth = 1usize;
+            while let Some(t) = next_pdf_scan_tok(bytes, pos) {
+                match t {
+                    PdfScanTok::DictStart => depth += 1,
+                    PdfScanTok::DictEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        PdfScanTok::ArrStart => {
+            let mut depth = 1usize;
+            while let Some(t) = next_pdf_scan_tok(bytes, pos) {
+                match t {
+                    PdfScanTok::ArrStart => depth += 1,
+                    PdfScanTok::ArrEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        PdfScanTok::Atom(a) if parse_pdf_u32(a).is_some() => {
+            let save = *pos;
+            if let (Some(PdfScanTok::Atom(g)), Some(PdfScanTok::Atom(b"R"))) =
+                (next_pdf_scan_tok(bytes, pos), next_pdf_scan_tok(bytes, pos))
+            {
+                if parse_pdf_u16(g).is_some() {
+                    return true;
+                }
+            }
+            *pos = save;
+            true
+        }
+        _ => true,
+    }
+}
+
+fn extract_pdf_scan_dict_entry<'a>(dict_bytes: &'a [u8], want_key: &[u8]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    let PdfScanTok::DictStart = next_pdf_scan_tok(dict_bytes, &mut pos)? else {
+        return None;
+    };
+    loop {
+        let tok = next_pdf_scan_tok(dict_bytes, &mut pos)?;
+        match tok {
+            PdfScanTok::DictEnd => return None,
+            PdfScanTok::Name(k) => {
+                skip_pdf_ws_and_comments(dict_bytes, &mut pos);
+                let val_start = pos;
+                if !skip_pdf_scan_value(dict_bytes, &mut pos) {
+                    return None;
+                }
+                if k == want_key {
+                    return Some(&dict_bytes[val_start..pos]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_pdf_indirect_ref(val: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    let PdfScanTok::Atom(id_s) = next_pdf_scan_tok(val, &mut pos)? else {
+        return None;
+    };
+    let PdfScanTok::Atom(gen_s) = next_pdf_scan_tok(val, &mut pos)? else {
+        return None;
+    };
+    let PdfScanTok::Atom(b"R") = next_pdf_scan_tok(val, &mut pos)? else {
+        return None;
+    };
+    if next_pdf_scan_tok(val, &mut pos).is_some() {
+        return None;
+    }
+    let _ = parse_pdf_u16(gen_s)?;
+    parse_pdf_u32(id_s)
+}
+
+fn parse_pdf_ref_array(val: &[u8]) -> Vec<u32> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    let Some(PdfScanTok::ArrStart) = next_pdf_scan_tok(val, &mut pos) else {
+        return out;
+    };
+    while let Some(tok) = next_pdf_scan_tok(val, &mut pos) {
+        match tok {
+            PdfScanTok::ArrEnd => break,
+            PdfScanTok::Atom(id_s) => {
+                if let Some(id) = parse_pdf_u32(id_s) {
+                    let save = pos;
+                    if let (Some(PdfScanTok::Atom(g)), Some(PdfScanTok::Atom(b"R"))) =
+                        (next_pdf_scan_tok(val, &mut pos), next_pdf_scan_tok(val, &mut pos))
+                    {
+                        if parse_pdf_u16(g).is_some() {
+                            out.push(id);
+                            continue;
+                        }
+                    }
+                    pos = save;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_pdf_box_array_slice(val: &[u8]) -> Option<[f64; 4]> {
+    let mut pos = 0usize;
+    let PdfScanTok::ArrStart = next_pdf_scan_tok(val, &mut pos)? else {
+        return None;
+    };
+    let mut nums = [0.0f64; 4];
+    let mut count = 0usize;
+    while let Some(tok) = next_pdf_scan_tok(val, &mut pos) {
+        match tok {
+            PdfScanTok::ArrEnd => break,
+            PdfScanTok::Atom(a) => {
+                let v = core::str::from_utf8(a).ok()?.parse::<f64>().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                if count < 4 {
+                    nums[count] = v;
+                    count += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if count == 4 {
+        Some([
+            nums[0].min(nums[2]),
+            nums[1].min(nums[3]),
+            nums[0].max(nums[2]),
+            nums[1].max(nums[3]),
+        ])
+    } else {
+        None
+    }
+}
+
+fn trim_pdf_ws_slice(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if is_pdf_ws(b) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if is_pdf_ws(b) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn index_pdf_objects_borrowed<'a>(
+    bytes: &'a [u8],
+) -> std::collections::HashMap<u32, IndexedPdfObj<'a>> {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    let mut objs: HashMap<u32, IndexedPdfObj<'a>> = HashMap::new();
+    let mut obj_streams: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+    let mut pos = 0usize;
+    let mut prev2: Option<&'a [u8]> = None;
+    let mut prev1: Option<&'a [u8]> = None;
+
+    while let Some(tok) = next_pdf_scan_tok(bytes, &mut pos) {
+        if tok == PdfScanTok::Atom(b"obj") {
+            if let (Some(id_s), Some(gen_s)) = (prev2, prev1) {
+                if let (Some(id), Some(_)) = (parse_pdf_u32(id_s), parse_pdf_u16(gen_s)) {
+                    skip_pdf_ws_and_comments(bytes, &mut pos);
+                    let body_start = pos;
+                    if skip_pdf_scan_value(bytes, &mut pos) {
+                        let val_end = pos;
+                        let after_val = pos;
+                        match next_pdf_scan_tok(bytes, &mut pos) {
+                            Some(PdfScanTok::Atom(b"stream")) => {
+                                let dict = trim_pdf_ws_slice(&bytes[body_start..val_end]);
+                                let mut s_start = pos;
+                                if bytes.get(s_start) == Some(&b'\r')
+                                    && bytes.get(s_start + 1) == Some(&b'\n')
+                                {
+                                    s_start += 2;
+                                } else if matches!(bytes.get(s_start), Some(b'\n' | b'\r')) {
+                                    s_start += 1;
+                                }
+                                let direct_len = extract_pdf_scan_dict_entry(dict, b"/Length")
+                                    .and_then(|v| parse_pdf_u32(trim_pdf_ws_slice(v)))
+                                    .map(|n| n as usize);
+                                let (s_end, next_pos) = if let Some(len) = direct_len.filter(|&l| {
+                                    s_start.checked_add(l).is_some_and(|end| {
+                                        end <= bytes.len() && {
+                                            let mut p = end;
+                                            skip_pdf_ws_and_comments(bytes, &mut p);
+                                            bytes[p..].starts_with(b"endstream")
+                                        }
+                                    })
+                                }) {
+                                    let end = s_start + len;
+                                    let mut p = end;
+                                    skip_pdf_ws_and_comments(bytes, &mut p);
+                                    (end, (p + 9).min(bytes.len()))
+                                } else if let Some(rel) = find_subslice(&bytes[s_start..], b"endstream") {
+                                    let mut end = s_start + rel;
+                                    if end >= s_start + 2 && &bytes[end - 2..end] == b"\r\n" {
+                                        end -= 2;
+                                    } else if end > s_start && matches!(bytes[end - 1], b'\n' | b'\r') {
+                                        end -= 1;
+                                    }
+                                    (end, (s_start + rel + 9).min(bytes.len()))
+                                } else {
+                                    (s_start, bytes.len())
+                                };
+                                let data = &bytes[s_start..s_end];
+                                pos = next_pos;
+                                let save_end = pos;
+                                if next_pdf_scan_tok(bytes, &mut pos) != Some(PdfScanTok::Atom(b"endobj")) {
+                                    pos = save_end;
+                                }
+                                if extract_pdf_scan_dict_entry(dict, b"/Type")
+                                    .map(trim_pdf_ws_slice)
+                                    == Some(b"/ObjStm")
+                                {
+                                    obj_streams.push((dict, data));
+                                }
+                                objs.insert(id, IndexedPdfObj::Stream { dict, data });
+                                prev2 = None;
+                                prev1 = None;
+                                continue;
+                            }
+                            Some(PdfScanTok::Atom(b"endobj")) => {
+                                let body = trim_pdf_ws_slice(&bytes[body_start..val_end]);
+                                objs.insert(id, IndexedPdfObj::Body(Cow::Borrowed(body)));
+                                prev2 = None;
+                                prev1 = None;
+                                continue;
+                            }
+                            _ => {
+                                pos = after_val;
+                                let body = trim_pdf_ws_slice(&bytes[body_start..val_end]);
+                                objs.insert(id, IndexedPdfObj::Body(Cow::Borrowed(body)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prev2 = prev1;
+        prev1 = match tok {
+            PdfScanTok::Atom(a) => Some(a),
+            _ => None,
+        };
+    }
+
+    // Unpack PDF 1.5+ `/Type /ObjStm` compressed object streams (bounded to <= 32 MiB total).
+    let mut unpacked_budget = 32usize << 20;
+    for (dict, raw) in obj_streams {
+        if unpacked_budget == 0 {
+            break;
+        }
+        let Some(n_objs) = extract_pdf_scan_dict_entry(dict, b"/N")
+            .and_then(|v| parse_pdf_u32(trim_pdf_ws_slice(v)))
+            .map(|n| n as usize)
+        else {
+            continue;
+        };
+        let Some(first_off) = extract_pdf_scan_dict_entry(dict, b"/First")
+            .and_then(|v| parse_pdf_u32(trim_pdf_ws_slice(v)))
+            .map(|n| n as usize)
+        else {
+            continue;
+        };
+        let is_flate = extract_pdf_scan_dict_entry(dict, b"/Filter")
+            .is_some_and(|f| find_subslice(f, b"/FlateDecode").is_some());
+        let decoded_buf;
+        let unpacked: &[u8] = if is_flate {
+            let cap = unpacked_budget.min(16 << 20);
+            let Ok(dec) = crate::zlib::zlib_decompress_limited(raw, cap) else {
+                continue;
+            };
+            unpacked_budget = unpacked_budget.saturating_sub(dec.len());
+            decoded_buf = dec;
+            &decoded_buf
+        } else {
+            raw
+        };
+        if first_off > unpacked.len() || n_objs > 8192 {
+            continue;
+        }
+        let mut hpos = 0usize;
+        let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(n_objs.min(256));
+        for _ in 0..n_objs {
+            let Some(PdfScanTok::Atom(id_s)) = next_pdf_scan_tok(&unpacked[..first_off], &mut hpos)
+            else {
+                break;
+            };
+            let Some(PdfScanTok::Atom(off_s)) = next_pdf_scan_tok(&unpacked[..first_off], &mut hpos)
+            else {
+                break;
+            };
+            let (Some(oid), Some(rel)) = (parse_pdf_u32(id_s), parse_pdf_u32(off_s)) else {
+                break;
+            };
+            let Some(abs) = first_off
+                .checked_add(rel as usize)
+                .filter(|&a| a <= unpacked.len())
+            else {
+                break;
+            };
+            pairs.push((oid, abs));
+        }
+        for (i, &(oid, start)) in pairs.iter().enumerate() {
+            if objs.contains_key(&oid) {
+                continue;
+            }
+            let end = pairs
+                .get(i + 1)
+                .map_or(unpacked.len(), |&(_, next_s)| next_s.max(start));
+            let slice = trim_pdf_ws_slice(&unpacked[start..end]);
+            if !slice.is_empty() {
+                objs.insert(oid, IndexedPdfObj::Body(Cow::Owned(slice.to_vec())));
+            }
+        }
+    }
+
+    objs
+}
+
+fn collect_pdf_leaf_pages(objs: &std::collections::HashMap<u32, IndexedPdfObj<'_>>) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    let mut sorted_ids: Vec<u32> = objs.keys().copied().collect();
+    sorted_ids.sort_unstable();
+
+    let catalog_pages = sorted_ids.iter().find_map(|&id| {
+        let d = objs.get(&id)?.dict_or_body();
+        if extract_pdf_scan_dict_entry(d, b"/Type").map(trim_pdf_ws_slice) == Some(b"/Catalog") {
+            extract_pdf_scan_dict_entry(d, b"/Pages")
+                .map(trim_pdf_ws_slice)
+                .and_then(parse_pdf_indirect_ref)
+        } else {
+            None
+        }
+    });
+
+    let root_pages = catalog_pages.or_else(|| {
+        sorted_ids.iter().copied().find(|&id| {
+            let Some(o) = objs.get(&id) else { return false };
+            let d = o.dict_or_body();
+            extract_pdf_scan_dict_entry(d, b"/Type").map(trim_pdf_ws_slice) == Some(b"/Pages")
+                && extract_pdf_scan_dict_entry(d, b"/Parent").is_none()
+        })
+    });
+
+    let mut leaves = Vec::new();
+    if let Some(root_id) = root_pages {
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = vec![root_id];
+        while let Some(nid) = stack.pop() {
+            if leaves.len() >= 4096 || !visited.insert(nid) {
+                continue;
+            }
+            let Some(obj) = objs.get(&nid) else { continue };
+            let d = obj.dict_or_body();
+            let ty = extract_pdf_scan_dict_entry(d, b"/Type").map(trim_pdf_ws_slice);
+            if ty == Some(b"/Page") {
+                leaves.push(nid);
+            } else if let Some(kids_raw) = extract_pdf_scan_dict_entry(d, b"/Kids") {
+                let trimmed = trim_pdf_ws_slice(kids_raw);
+                let kids = if let Some(arr_id) = parse_pdf_indirect_ref(trimmed) {
+                    objs.get(&arr_id)
+                        .map(|o| parse_pdf_ref_array(o.dict_or_body()))
+                        .unwrap_or_default()
+                } else {
+                    parse_pdf_ref_array(trimmed)
+                };
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+
+    if leaves.is_empty() {
+        for id in sorted_ids {
+            if let Some(obj) = objs.get(&id) {
+                if extract_pdf_scan_dict_entry(obj.dict_or_body(), b"/Type")
+                    .map(trim_pdf_ws_slice)
+                    == Some(b"/Page")
+                {
+                    leaves.push(id);
+                }
+            }
+        }
+    }
+
+    leaves
+}
+
+fn resolve_pdf_box_entry(
+    objs: &std::collections::HashMap<u32, IndexedPdfObj<'_>>,
+    dict: &[u8],
+    key: &[u8],
+) -> Option<[f64; 4]> {
+    let raw = trim_pdf_ws_slice(extract_pdf_scan_dict_entry(dict, key)?);
+    if let Some(ref_id) = parse_pdf_indirect_ref(raw) {
+        parse_pdf_box_array_slice(objs.get(&ref_id)?.dict_or_body())
+    } else {
+        parse_pdf_box_array_slice(raw)
+    }
+}
+
+fn resolve_pdf_page_bbox(
+    objs: &std::collections::HashMap<u32, IndexedPdfObj<'_>>,
+    page_id: u32,
+) -> Option<[f64; 4]> {
+    let mut cur_id = Some(page_id);
+    let mut crop_box: Option<([f64; 4], usize)> = None;
+    let mut media_box: Option<([f64; 4], usize)> = None;
+    for depth in 0..8 {
+        let Some(cid) = cur_id else { break };
+        let Some(obj) = objs.get(&cid) else { break };
+        let dict = obj.dict_or_body();
+        if crop_box.is_none() {
+            if let Some(cb) = resolve_pdf_box_entry(objs, dict, b"/CropBox") {
+                crop_box = Some((cb, depth));
+            }
+        }
+        if media_box.is_none() {
+            if let Some(mb) = resolve_pdf_box_entry(objs, dict, b"/MediaBox") {
+                media_box = Some((mb, depth));
+            }
+        }
+        if crop_box.is_some() && media_box.is_some() {
+            break;
+        }
+        cur_id = extract_pdf_scan_dict_entry(dict, b"/Parent")
+            .map(trim_pdf_ws_slice)
+            .and_then(parse_pdf_indirect_ref);
+    }
+    match (crop_box, media_box) {
+        (Some((cb, cb_d)), Some((mb, mb_d))) => {
+            if cb_d <= mb_d {
+                Some(cb)
+            } else {
+                // Child `/Page` overrode `/MediaBox` while `/CropBox` was on an ancestor `/Pages`:
+                // intersect if overlapping, else use child's `/MediaBox`.
+                let ix0 = cb[0].max(mb[0]);
+                let iy0 = cb[1].max(mb[1]);
+                let ix1 = cb[2].min(mb[2]);
+                let iy1 = cb[3].min(mb[3]);
+                if ix1 > ix0 && iy1 > iy0 {
+                    Some([ix0, iy0, ix1, iy1])
+                } else {
+                    Some(mb)
+                }
+            }
+        }
+        (Some((cb, _)), None) => Some(cb),
+        (None, Some((mb, _))) => Some(mb),
+        (None, None) => None,
+    }
+}
+
+fn parse_pdf_metadata(bytes: &[u8], page_num: u32) -> Option<GraphicMetadata> {
+    let objs = index_pdf_objects_borrowed(bytes);
+    let leaves = collect_pdf_leaf_pages(&objs);
+    let target_page = if leaves.is_empty() {
+        None
+    } else {
+        let idx = (page_num.saturating_sub(1) as usize).min(leaves.len() - 1);
+        Some(leaves[idx])
+    };
+
+    let bbox = target_page
+        .and_then(|pid| resolve_pdf_page_bbox(&objs, pid))
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/CropBox"))
         .or_else(|| parse_pdf_box_bytes(bytes, b"/MediaBox"))
         .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
@@ -970,20 +1628,7 @@ fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
     // 1 PDF bp = 72.27 / 72.0 TeX pt
     let w_pt = w_bp * (72.27 / 72.0);
     let h_pt = h_bp * (72.27 / 72.0);
-
-    let mut pages = 0u32;
-    let mut search_from = 0usize;
-    while let Some(rel) = find_subslice(&bytes[search_from..], b"/Type") {
-        let mut idx = search_from + rel + 5;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        let rest = &bytes[idx..];
-        if rest.starts_with(b"/Page") && !rest.starts_with(b"/Pages") {
-            pages += 1;
-        }
-        search_from = idx;
-    }
+    let pages = (leaves.len() as u32).max(1);
 
     Some(GraphicMetadata {
         format: GraphicFormat::Pdf,
@@ -991,7 +1636,7 @@ fn parse_pdf_metadata(bytes: &[u8]) -> Option<GraphicMetadata> {
         natural_height: Scaled::from_pt_f64(h_pt),
         pixel_width: w_bp.round() as u32,
         pixel_height: h_bp.round() as u32,
-        page_count: pages.max(1),
+        page_count: pages,
         color_components: 3,
         bits_per_component: 8,
         png_color_type: 0,
@@ -1012,108 +1657,114 @@ fn parse_pdf_box_bytes(bytes: &[u8], key: &[u8]) -> Option<[f64; 4]> {
             nums[count] = v;
             count += 1;
             if count == 4 {
-                return Some(nums);
+                return Some([
+                    nums[0].min(nums[2]),
+                    nums[1].min(nums[3]),
+                    nums[0].max(nums[2]),
+                    nums[1].max(nums[3]),
+                ]);
             }
         }
     }
     None
+}
+
+fn decode_pdf_stream_obj(dict: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let is_flate = extract_pdf_scan_dict_entry(dict, b"/Filter")
+        .is_some_and(|f| find_subslice(f, b"/FlateDecode").is_some());
+    if is_flate {
+        crate::zlib::zlib_decompress_limited(data, 64 << 20).ok()
+    } else {
+        Some(data.to_vec())
+    }
 }
 
 /// Extract the first vector page stream and `/MediaBox` of a standalone `.pdf` plot so it can be
 /// embedded as a native PDF 1.7 `/Subtype /Form` XObject (`\includegraphics{plot.pdf}`).
 pub fn extract_pdf_page_form(bytes: &[u8]) -> Option<ExtractedPdfForm> {
-    let bbox_bp = parse_pdf_box_bytes(bytes, b"/CropBox")
+    extract_pdf_page_form_num(bytes, 1)
+}
+
+/// Extract the 1-based `page_num` page stream and `/CropBox` / `/MediaBox` of a `.pdf` figure,
+/// unpacking PDF 1.5 `/ObjStm` page trees and multi-stream `/Contents` arrays when present.
+pub fn extract_pdf_page_form_num(bytes: &[u8], page_num: u32) -> Option<ExtractedPdfForm> {
+    let objs = index_pdf_objects_borrowed(bytes);
+    let leaves = collect_pdf_leaf_pages(&objs);
+    let target_page = if leaves.is_empty() {
+        None
+    } else {
+        let idx = (page_num.saturating_sub(1) as usize).min(leaves.len() - 1);
+        Some(leaves[idx])
+    };
+
+    let bbox_bp = target_page
+        .and_then(|pid| resolve_pdf_page_bbox(&objs, pid))
+        .or_else(|| parse_pdf_box_bytes(bytes, b"/CropBox"))
         .or_else(|| parse_pdf_box_bytes(bytes, b"/MediaBox"))
         .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
 
-    // Locate page `/Contents N 0 R` if present, otherwise pick the first non-metadata stream
-    let target_obj_prefix = find_contents_obj_id_bytes(bytes).map(|id| format!("{id} 0 obj"));
-
-    let mut pos = 0usize;
-    while let Some(obj_rel) = find_subslice(&bytes[pos..], b" 0 obj") {
-        let obj_end = pos + obj_rel + 6;
-        let line_start = bytes[..pos + obj_rel]
-            .iter()
-            .rposition(|&b| b == b'\n' || b == b'\r')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        let obj_hdr = core::str::from_utf8(&bytes[line_start..obj_end]).unwrap_or("").trim();
-
-        let next_endobj = find_subslice(&bytes[obj_end..], b"endobj")
-            .map(|r| obj_end + r)
-            .unwrap_or(bytes.len());
-        let obj_body = &bytes[obj_end..next_endobj];
-
-        let matches_target = match target_obj_prefix {
-            Some(ref want) => obj_hdr == want,
-            None => {
-                find_subslice(obj_body, b"/Subtype /Type1").is_none()
-                    && find_subslice(obj_body, b"/Type /Metadata").is_none()
-                    && find_subslice(obj_body, b"/Type /XRef").is_none()
-            }
-        };
-
-        if matches_target {
-            if let Some(s_rel) = find_subslice(obj_body, b"stream") {
-                let dict_bytes = &obj_body[..s_rel];
-                let mut data_start = s_rel + 6;
-                if obj_body.get(data_start) == Some(&b'\r') {
-                    data_start += 1;
-                }
-                if obj_body.get(data_start) == Some(&b'\n') {
-                    data_start += 1;
-                }
-                if let Some(e_rel) = find_subslice(&obj_body[data_start..], b"endstream") {
-                    let mut raw_stream = &obj_body[data_start..data_start + e_rel];
-                    if raw_stream.ends_with(b"\r\n") {
-                        raw_stream = &raw_stream[..raw_stream.len() - 2];
-                    } else if raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-                        raw_stream = &raw_stream[..raw_stream.len() - 1];
+    if let Some(pid) = target_page {
+        if let Some(page_obj) = objs.get(&pid) {
+            if let Some(contents_raw) =
+                extract_pdf_scan_dict_entry(page_obj.dict_or_body(), b"/Contents")
+            {
+                let trimmed = trim_pdf_ws_slice(contents_raw);
+                let stream_ids: Vec<u32> = if let Some(cid) = parse_pdf_indirect_ref(trimmed) {
+                    match objs.get(&cid) {
+                        Some(IndexedPdfObj::Stream { .. }) => vec![cid],
+                        Some(IndexedPdfObj::Body(b)) => parse_pdf_ref_array(b),
+                        None => Vec::new(),
                     }
-                    let decoded = if find_subslice(dict_bytes, b"/FlateDecode").is_some() {
-                        zlib_decompress(raw_stream)?
-                    } else {
-                        raw_stream.to_vec()
-                    };
+                } else {
+                    parse_pdf_ref_array(trimmed)
+                };
+                if !stream_ids.is_empty() {
+                    let mut combined = Vec::new();
+                    for sid in stream_ids {
+                        if let Some(IndexedPdfObj::Stream { dict, data }) = objs.get(&sid) {
+                            let part = decode_pdf_stream_obj(dict, data)?;
+                            if !combined.is_empty() && combined.last() != Some(&b'\n') {
+                                combined.push(b'\n');
+                            }
+                            combined.extend_from_slice(&part);
+                        }
+                    }
                     return Some(ExtractedPdfForm {
                         bbox_bp,
-                        content_stream: decoded,
+                        content_stream: combined,
+                        page_obj_id: Some(pid),
                     });
                 }
             }
         }
-        pos = (next_endobj + 6).min(bytes.len());
+    }
+
+    // Fallback for bare PDF fragments without a `/Page` `/Contents` entry: pick the first
+    // non-font, non-metadata, non-xref, non-ObjStm stream in object-id order.
+    let mut sorted_ids: Vec<u32> = objs.keys().copied().collect();
+    sorted_ids.sort_unstable();
+    for oid in sorted_ids {
+        if let Some(IndexedPdfObj::Stream { dict, data }) = objs.get(&oid) {
+            let ty = extract_pdf_scan_dict_entry(dict, b"/Type").map(trim_pdf_ws_slice);
+            let sub = extract_pdf_scan_dict_entry(dict, b"/Subtype").map(trim_pdf_ws_slice);
+            if matches!(ty, Some(b"/Metadata" | b"/XRef" | b"/ObjStm"))
+                || matches!(sub, Some(b"/Type1" | b"/Type1C" | b"/CIDFontType0C" | b"/Image"))
+                || extract_pdf_scan_dict_entry(dict, b"/Length1").is_some()
+            {
+                continue;
+            }
+            if let Some(decoded) = decode_pdf_stream_obj(dict, data) {
+                return Some(ExtractedPdfForm {
+                    bbox_bp,
+                    content_stream: decoded,
+                    page_obj_id: target_page,
+                });
+            }
+        }
     }
 
     None
-}
-
-fn find_contents_obj_id_bytes(bytes: &[u8]) -> Option<u32> {
-    let idx = find_subslice(bytes, b"/Contents")?;
-    let mut i = idx + 9;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'[') {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-    }
-    let window = &bytes[i..bytes.len().min(i + 64)];
-    let s = core::str::from_utf8(window).unwrap_or_else(|e| {
-        core::str::from_utf8(&window[..e.valid_up_to()]).unwrap_or("")
-    });
-    let mut parts = s.split_ascii_whitespace();
-    let id = parts.next()?.parse::<u32>().ok()?;
-    let gen = parts.next()?;
-    let r = parts.next()?;
-    if gen == "0" && r.starts_with('R') {
-        Some(id)
-    } else {
-        None
-    }
 }
 
 #[inline]
@@ -1676,5 +2327,75 @@ mod tests {
         let form = extract_pdf_page_form(pdf_fig).expect("extract PDF Form XObject");
         assert_eq!(form.bbox_bp, [0.0, 0.0, 200.0, 100.0]);
         assert!(String::from_utf8_lossy(&form.content_stream).contains("200 100 re S"));
+    }
+
+    #[test]
+    fn pdf_objstm_page_tree_and_page_mediabox_override_parse_accurately() {
+        // 1) PDF 1.5 with an earlier `/Subtype /Form /BBox [0 0 519 404]` object and the actual
+        //    `/Type /Page` (`[0 0 612 792]`) compressed inside `/Type /ObjStm` (`1804.09210` `ch2dcn`).
+        let obj20 = b"<< /Type /Page /Contents 21 0 R /MediaBox [0 0 612 792] /Parent 24 0 R >>\n";
+        let obj24 = b"<< /Type /Pages /Count 1 /Kids [20 0 R] >>\n";
+        let obj431 = b"<< /Type /Catalog /Pages 24 0 R >>\n";
+        let off20 = 0usize;
+        let off24 = obj20.len();
+        let off431 = off24 + obj24.len();
+        let header = format!("20 {off20} 24 {off24} 431 {off431}\n");
+        let first = header.len();
+        let mut objstm_plain = header.into_bytes();
+        objstm_plain.extend_from_slice(obj20);
+        objstm_plain.extend_from_slice(obj24);
+        objstm_plain.extend_from_slice(obj431);
+        let objstm_z = zlib_compress(&objstm_plain);
+
+        let page_stream = b"q 1 0 0 1 150 450 cm /Fm1 Do Q\n";
+        let page_stream_z = zlib_compress(page_stream);
+
+        let mut pdf15 = Vec::new();
+        pdf15.extend_from_slice(b"%PDF-1.5\n");
+        pdf15.extend_from_slice(
+            b"2 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 519.306 403.653] /Length 10 >>\nstream\n0 0 m 1 1 l\nendstream\nendobj\n",
+        );
+        pdf15.extend_from_slice(
+            format!(
+                "21 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                page_stream_z.len()
+            )
+            .as_bytes(),
+        );
+        pdf15.extend_from_slice(&page_stream_z);
+        pdf15.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf15.extend_from_slice(
+            format!(
+                "23 0 obj\n<< /Type /ObjStm /N 3 /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+                objstm_z.len()
+            )
+            .as_bytes(),
+        );
+        pdf15.extend_from_slice(&objstm_z);
+        pdf15.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let meta15 = inspect_graphic_bytes(&pdf15).expect("inspect PDF 1.5 ObjStm");
+        assert_eq!((meta15.pixel_width, meta15.pixel_height), (612, 792));
+        let form15 = extract_pdf_page_form(&pdf15).expect("extract PDF 1.5 ObjStm form");
+        assert_eq!(form15.bbox_bp, [0.0, 0.0, 612.0, 792.0]);
+        assert_eq!(form15.page_obj_id, Some(20));
+        assert_eq!(form15.content_stream, page_stream);
+
+        // 2) Two-page PDF where `/Type /Pages` has `/MediaBox [0 0 612 792]` BEFORE `/Type /Page`
+        //    overrides (`[0 0 1116 756]` on page 1, `[0 0 400 300]` on page 2).
+        let multi = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /MediaBox [0 0 612 792] /Count 2 /Kids [3 0 R 4 0 R] >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1116 756] /Contents 5 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 6 0 R >>\nendobj\n\
+5 0 obj\n<< /Length 18 >>\nstream\n0 0 1116 756 re S\nendstream\nendobj\n\
+6 0 obj\n<< /Length 17 >>\nstream\n0 0 400 300 re f\nendstream\nendobj\n%%EOF\n";
+        let m1 = inspect_graphic_page_bytes(multi, 1).expect("page 1 meta");
+        assert_eq!((m1.pixel_width, m1.pixel_height, m1.page_count), (1116, 756, 2));
+        let m2 = inspect_graphic_page_bytes(multi, 2).expect("page 2 meta");
+        assert_eq!((m2.pixel_width, m2.pixel_height, m2.page_count), (400, 300, 2));
+        let f2 = extract_pdf_page_form_num(multi, 2).expect("page 2 form");
+        assert_eq!(f2.bbox_bp, [0.0, 0.0, 400.0, 300.0]);
+        assert!(String::from_utf8_lossy(&f2.content_stream).contains("400 300 re f"));
     }
 }

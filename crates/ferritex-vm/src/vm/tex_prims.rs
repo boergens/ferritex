@@ -398,6 +398,7 @@ impl<'a> TexVm<'a> {
                 height: rec.height,
                 page_num: rec.page_num,
                 angle_milli_deg: 0,
+                crop: None,
                 memo_key,
                 span,
             });

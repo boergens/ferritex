@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ferritex_core::{
-    decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes, ArrowKind, DashStyle,
+    decode_png_for_pdf, extract_pdf_page_form_num, inspect_graphic_bytes, ArrowKind, DashStyle,
     DecodedPngData, FontKey, GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, Scaled,
     VectorOp,
 };
@@ -82,26 +82,41 @@ fn write_pdf_inner_mode(
     //  1) Unique external graphics (`PNG`, `JPEG`, and `.pdf` Form XObjects)
     //  2) Named destinations (`\label`, `\section`, `\bibitem`, `\pdfdest`)
     //  3) Hierarchical PDF Bookmarks (`/Outlines`)
-    let mut xobj_map: HashMap<String, EmbeddedXObjectInfo> = HashMap::new();
+    let mut xobj_map: XObjMap = HashMap::new();
     let mut xobj_res_entries = String::new();
     let mut next_xobj_num = 1u32;
 
     if let Some(v) = vfs {
-        let mut seen_assets: HashSet<&str> = HashSet::new();
-        let mut todo_assets: Vec<(String, Arc<[u8]>)> = Vec::new();
+        let mut seen_assets: HashSet<(&str, u32)> = HashSet::new();
+        let mut file_cache: HashMap<&str, Arc<[u8]>> = HashMap::new();
+        let mut todo_assets: Vec<(String, u32, Arc<[u8]>)> = Vec::new();
         for page in pages {
             for el in &page.elements {
-                if let LayoutElement::Image { asset_path, .. } = el {
-                    if seen_assets.insert(asset_path.as_str()) {
-                        if let Some(bytes) = v.read_file(asset_path) {
-                            todo_assets.push((asset_path.clone(), bytes));
+                if let LayoutElement::Image {
+                    asset_path,
+                    page_num,
+                    ..
+                } = el
+                {
+                    let pno = (*page_num).max(1);
+                    if seen_assets.insert((asset_path.as_str(), pno)) {
+                        let bytes_opt = if let Some(b) = file_cache.get(asset_path.as_str()) {
+                            Some(b.clone())
+                        } else if let Some(b) = v.read_file(asset_path) {
+                            file_cache.insert(asset_path.as_str(), b.clone());
+                            Some(b)
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = bytes_opt {
+                            todo_assets.push((asset_path.clone(), pno, bytes));
                         }
                     }
                 }
             }
         }
         let prepared = prepare_xobject_assets(&todo_assets);
-        for ((asset_path, bytes), prep_opt) in todo_assets.into_iter().zip(prepared) {
+        for ((asset_path, pno, bytes), prep_opt) in todo_assets.into_iter().zip(prepared) {
             let Some(prep) = prep_opt else { continue };
             let info = write_prepared_xobject(
                 prep,
@@ -111,7 +126,7 @@ fn write_pdf_inner_mode(
                 &mut offsets,
             );
             let _ = write!(xobj_res_entries, "/{} {} 0 R ", info.alias, info.obj_id);
-            xobj_map.insert(asset_path, info);
+            xobj_map.entry(asset_path).or_default().push((pno, info));
             next_xobj_num += 1;
         }
     }
@@ -350,7 +365,7 @@ fn write_pdf_inner_mode(
 fn build_and_compress_pages_serial(
     pages: &[ShippedPage],
     pf: &mut pdffonts::PdfFonts,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
 ) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
     let mut tfms: Vec<String> = Vec::new();
     let mut seen: HashSet<FontKey> = HashSet::new();
@@ -385,7 +400,7 @@ fn build_and_compress_pages_serial(
 fn build_and_compress_all_pages(
     pages: &[ShippedPage],
     pf: &mut pdffonts::PdfFonts,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
     parallel_pages: bool,
 ) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
     if !parallel_pages || pages.len() < 12 {
@@ -486,7 +501,7 @@ fn build_and_compress_all_pages(
 fn build_and_compress_all_pages(
     pages: &[ShippedPage],
     pf: &mut pdffonts::PdfFonts,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
     _parallel_pages: bool,
 ) -> Vec<(Vec<u8>, BTreeSet<usize>)> {
     build_and_compress_pages_serial(pages, pf, xobj_map)
@@ -567,6 +582,7 @@ struct PreparedPdfXObject {
     bbox_bp: [f64; 4],
     packed_content: Vec<u8>,
     resources_dict: Option<PdfTemplate>,
+    group_dict: Option<PdfTemplate>,
     objects: Vec<PreparedPdfResObj>,
 }
 
@@ -576,19 +592,21 @@ enum PreparedXObject {
     Pdf(PreparedPdfXObject),
 }
 
-fn prepare_pdf_xobject(bytes: &[u8]) -> Option<PreparedPdfXObject> {
-    let form = extract_pdf_page_form(bytes)?;
+fn prepare_pdf_xobject(bytes: &[u8], page_num: u32) -> Option<PreparedPdfXObject> {
+    let form = extract_pdf_page_form_num(bytes, page_num)?;
     let packed_content = ferritex_core::zlib_compress(&form.content_stream);
-    let (resources_dict, objects) = prepare_embedded_pdf_resources(bytes);
+    let (resources_dict, group_dict, objects) =
+        prepare_embedded_pdf_resources(bytes, form.page_obj_id);
     Some(PreparedPdfXObject {
         bbox_bp: form.bbox_bp,
         packed_content,
         resources_dict,
+        group_dict,
         objects,
     })
 }
 
-fn prepare_xobject_asset(bytes: &[u8]) -> Option<PreparedXObject> {
+fn prepare_xobject_asset(bytes: &[u8], page_num: u32) -> Option<PreparedXObject> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return decode_png_for_pdf(bytes).ok().map(PreparedXObject::Png);
     }
@@ -596,28 +614,47 @@ fn prepare_xobject_asset(bytes: &[u8]) -> Option<PreparedXObject> {
     match meta.format {
         GraphicFormat::Jpeg => Some(PreparedXObject::Jpeg(meta)),
         GraphicFormat::Png => decode_png_for_pdf(bytes).ok().map(PreparedXObject::Png),
-        GraphicFormat::Pdf => prepare_pdf_xobject(bytes).map(PreparedXObject::Pdf),
+        GraphicFormat::Pdf => prepare_pdf_xobject(bytes, page_num).map(PreparedXObject::Pdf),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
+fn prepare_xobject_assets(assets: &[(String, u32, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = assets.len().min(avail).min(16);
     if workers <= 1 || assets.len() < 2 {
-        return assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect();
+        return assets
+            .iter()
+            .map(|(_, p, b)| prepare_xobject_asset(b, *p))
+            .collect();
     }
     ferritex_core::par_work_steal(
         assets,
         workers,
         ferritex_core::WORKER_STACK_SMALL,
-        |(_, b)| prepare_xobject_asset(b),
+        |(_, p, b)| prepare_xobject_asset(b, *p),
     )
 }
 
 #[cfg(target_arch = "wasm32")]
-fn prepare_xobject_assets(assets: &[(String, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
-    assets.iter().map(|(_, b)| prepare_xobject_asset(b)).collect()
+fn prepare_xobject_assets(assets: &[(String, u32, Arc<[u8]>)]) -> Vec<Option<PreparedXObject>> {
+    assets
+        .iter()
+        .map(|(_, p, b)| prepare_xobject_asset(b, *p))
+        .collect()
+}
+
+type XObjMap = HashMap<String, Vec<(u32, EmbeddedXObjectInfo)>>;
+
+#[inline]
+fn lookup_xobj<'a>(map: &'a XObjMap, asset_path: &str, page_num: u32) -> Option<&'a EmbeddedXObjectInfo> {
+    let entries = map.get(asset_path)?;
+    let pno = page_num.max(1);
+    entries
+        .iter()
+        .find(|(p, _)| *p == pno)
+        .or_else(|| entries.first())
+        .map(|(_, info)| info)
 }
 
 struct EmbeddedXObjectInfo {
@@ -710,6 +747,16 @@ fn write_prepared_xobject(
             } else {
                 String::from("<< >>")
             };
+            let group_clause = if let Some(ref gtpl) = form.group_dict {
+                let mut grp_bytes = Vec::with_capacity(gtpl.bytes.len() + gtpl.refs.len() * 10);
+                gtpl.stamp_into(base_obj_id, &mut grp_bytes);
+                match String::from_utf8(grp_bytes) {
+                    Ok(s) if !s.trim().is_empty() => format!(" /Group {s}"),
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
             for (slot, obj) in form.objects.into_iter().enumerate() {
                 let dst_id = base_obj_id + slot;
                 offsets[dst_id] = pdf.len();
@@ -735,7 +782,7 @@ fn write_prepared_xobject(
             offsets.push(pdf.len());
             let [x0, y0, x1, y1] = form.bbox_bp;
             let hdr = format!(
-                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{x0:.3} {y0:.3} {x1:.3} {y1:.3}] /Resources {res_dict} /Filter /FlateDecode /Length {} >>\nstream\n",
+                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{x0:.3} {y0:.3} {x1:.3} {y1:.3}]{group_clause} /Resources {res_dict} /Filter /FlateDecode /Length {} >>\nstream\n",
                 form.packed_content.len()
             );
             pdf.extend_from_slice(hdr.as_bytes());
@@ -1289,27 +1336,42 @@ fn compile_pdf_template(
     PdfTemplate { bytes: out, refs }
 }
 
-/// Pre-parse and template the first page's `/Resources` dictionary (and all transitively
-/// referenced font, encoding, ToUnicode, ExtGState, ColorSpace, Pattern, Shading, and nested
-/// XObject objects) from an embedded `.pdf` graphic on a worker thread, using relative object
-/// slots `0..K` that are stamped with `base_obj_id + slot` during sequential PDF assembly.
+/// Pre-parse and template the target page's `/Resources` and `/Group` dictionaries (and all
+/// transitively referenced font, encoding, ToUnicode, ExtGState, ColorSpace, Pattern, Shading,
+/// and nested XObject objects) from an embedded `.pdf` graphic on a worker thread, using relative
+/// object slots `0..K` that are stamped with `base_obj_id + slot` during sequential PDF assembly.
 fn prepare_embedded_pdf_resources(
     src_bytes: &[u8],
-) -> (Option<PdfTemplate>, Vec<PreparedPdfResObj>) {
+    target_page_id: Option<u32>,
+) -> (Option<PdfTemplate>, Option<PdfTemplate>, Vec<PreparedPdfResObj>) {
     let objs = index_embedded_pdf_objects(src_bytes);
     if objs.is_empty() {
-        return (None, Vec::new());
+        return (None, None, Vec::new());
     }
 
-    // Locate the first `/Type /Page` object (in object-id order for determinism).
-    let mut ids: Vec<u32> = objs.keys().copied().collect();
-    ids.sort_unstable();
-    let page_id = ids.iter().copied().find(|id| {
-        matches!(
-            objs.get(id),
-            Some(SrcPdfObj::Body(b))
-                if extract_pdf_dict_entry(b, b"/Type").map(trim_pdf_slice) == Some(b"/Page")
-        )
+    let page_id = target_page_id.filter(|id| objs.contains_key(id)).or_else(|| {
+        let mut ids: Vec<u32> = objs.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter().find(|id| {
+            matches!(
+                objs.get(id),
+                Some(SrcPdfObj::Body(b))
+                    if extract_pdf_dict_entry(b, b"/Type").map(trim_pdf_slice) == Some(b"/Page")
+            )
+        })
+    });
+
+    // Extract `/Group` from the `/Page` dictionary if present (transparency blending color space).
+    let raw_group: Option<Vec<u8>> = page_id.and_then(|pid| {
+        let SrcPdfObj::Body(dict) = objs.get(&pid)? else {
+            return None;
+        };
+        let grp = trim_pdf_slice(extract_pdf_dict_entry(dict, b"/Group")?);
+        if grp.is_empty() {
+            None
+        } else {
+            Some(grp.to_vec())
+        }
     });
 
     // Walk from the page up `/Parent` (up to 8 hops) to find `/Resources`.
@@ -1338,13 +1400,18 @@ fn prepare_embedded_pdf_resources(
             .and_then(parse_indirect_ref);
     }
 
-    let Some(res_bytes) = raw_res else {
-        return (None, Vec::new());
-    };
+    if raw_res.is_none() && raw_group.is_none() {
+        return (None, None, Vec::new());
+    }
 
     let mut remap: HashMap<u32, usize> = HashMap::new();
     let mut queue: Vec<u32> = Vec::new();
-    let res_tpl = compile_pdf_template(&res_bytes, None, &mut remap, &mut queue);
+    let res_tpl = raw_res
+        .as_deref()
+        .map(|rb| compile_pdf_template(rb, None, &mut remap, &mut queue));
+    let grp_tpl = raw_group
+        .as_deref()
+        .map(|gb| compile_pdf_template(gb, None, &mut remap, &mut queue));
 
     let mut prepared_objs = Vec::with_capacity(queue.len());
     let mut q_idx = 0usize;
@@ -1369,7 +1436,7 @@ fn prepare_embedded_pdf_resources(
         }
     }
 
-    (Some(res_tpl), prepared_objs)
+    (res_tpl, grp_tpl, prepared_objs)
 }
 
 /// Write one `/FlateDecode` image XObject for decoded PNG samples.
@@ -1426,7 +1493,7 @@ fn build_page_content_stream(
     page_h_bp: f64,
     pf: &mut pdffonts::PdfFonts,
     used_fonts: &mut BTreeSet<usize>,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
 ) -> Vec<u8> {
     build_page_content_stream_with(page, page_w_bp, page_h_bp, used_fonts, xobj_map, |s, u, f, t, x, y| {
         pf.emit_run(s, u, f, t, x, y);
@@ -1440,7 +1507,7 @@ fn build_page_content_stream_readonly(
     page_h_bp: f64,
     pf: &pdffonts::PdfFonts,
     used_fonts: &mut BTreeSet<usize>,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
 ) -> Vec<u8> {
     build_page_content_stream_with(page, page_w_bp, page_h_bp, used_fonts, xobj_map, |s, u, f, t, x, y| {
         pf.emit_run_readonly(s, u, f, t, x, y);
@@ -1452,7 +1519,7 @@ fn build_page_content_stream_with<F>(
     page_w_bp: f64,
     page_h_bp: f64,
     used_fonts: &mut BTreeSet<usize>,
-    xobj_map: &HashMap<String, EmbeddedXObjectInfo>,
+    xobj_map: &XObjMap,
     mut emit_glyph_run: F,
 ) -> Vec<u8>
 where
@@ -1465,7 +1532,7 @@ where
         let _ = writeln!(s, "0 0 {page_w_bp:.3} {page_h_bp:.3} re f\nQ");
     }
     let mut cur_color = 0x0000_00ffu32;
-    s.push_str("0 0 0 rg 0 0 0 RG\n");
+    s.push_str("0 g 0 G\n");
 
     for el in &page.elements {
         match el {
@@ -1516,30 +1583,68 @@ where
                 width,
                 height,
                 asset_path,
+                page_num,
+                crop,
                 ..
             } => {
                 let x_bp = x.to_bp_f64();
-                let w_bp = width.to_bp_f64().max(1.0);
-                let h_bp = height.to_bp_f64().max(1.0);
+                let w_bp = width.to_bp_f64().max(0.1);
+                let h_bp = height.to_bp_f64().max(0.1);
                 let bottom_y_bp = page_h_bp - top_y.to_bp_f64() - h_bp;
 
-                if let Some(info) = xobj_map.get(asset_path) {
+                if let Some(info) = lookup_xobj(xobj_map, asset_path, *page_num) {
+                    s.push_str("q ");
+                    if crop.is_some_and(|c| c.clip) {
+                        let _ = write!(s, "{x_bp:.3} {bottom_y_bp:.3} {w_bp:.3} {h_bp:.3} re W n ");
+                    }
                     if let Some([bx0, by0, bx1, by1]) = info.form_bbox_bp {
-                        let bw = (bx1 - bx0).abs().max(1.0);
-                        let bh = (by1 - by0).abs().max(1.0);
-                        let sx = w_bp / bw;
-                        let sy = h_bp / bh;
-                        let tx = x_bp - bx0 * sx;
-                        let ty = bottom_y_bp - by0 * sy;
+                        let (crop_x0, crop_y0, crop_bw, crop_bh) = if let Some(c) = crop {
+                            (
+                                bx0 + c.llx.to_bp_f64(),
+                                by0 + c.lly.to_bp_f64(),
+                                (c.urx - c.llx).to_bp_f64().abs().max(0.1),
+                                (c.ury - c.lly).to_bp_f64().abs().max(0.1),
+                            )
+                        } else {
+                            (
+                                bx0,
+                                by0,
+                                (bx1 - bx0).abs().max(0.1),
+                                (by1 - by0).abs().max(0.1),
+                            )
+                        };
+                        let sx = w_bp / crop_bw;
+                        let sy = h_bp / crop_bh;
+                        let tx = x_bp - crop_x0 * sx;
+                        let ty = bottom_y_bp - crop_y0 * sy;
+                        // Reset to PDF 1.7 `/Page` initial graphics state (`DeviceGray` black) before
+                        // invoking the Form XObject so Quartz/Cairo `sc`/`SC` commands see 1-arg gray
+                        // rather than an outer `rg`/`RG` color space.
                         let _ = writeln!(
                             s,
-                            "q {sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm /{} Do Q",
+                            "0 g 0 G 1 w 0 J 0 j 10 M [] 0 d {sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm /{} Do Q",
+                            info.alias
+                        );
+                    } else if let Some(c) = crop {
+                        let nw = c.nat_w.sp().max(1) as f64;
+                        let nh = c.nat_h.sp().max(1) as f64;
+                        let u0 = c.llx.sp() as f64 / nw;
+                        let v0 = c.lly.sp() as f64 / nh;
+                        let du = ((c.urx - c.llx).sp().abs() as f64 / nw).max(1e-4);
+                        let dv = ((c.ury - c.lly).sp().abs() as f64 / nh).max(1e-4);
+                        let sx = w_bp / du;
+                        let sy = h_bp / dv;
+                        let tx = x_bp - u0 * sx;
+                        let ty = bottom_y_bp - v0 * sy;
+                        let _ = writeln!(
+                            s,
+                            "{sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm /{} Do Q",
                             info.alias
                         );
                     } else {
                         let _ = writeln!(
                             s,
-                            "q {w_bp:.3} 0 0 {h_bp:.3} {x_bp:.3} {bottom_y_bp:.3} cm /{} Do Q",
+                            "{w_bp:.3} 0 0 {h_bp:.3} {x_bp:.3} {bottom_y_bp:.3} cm /{} Do Q",
                             info.alias
                         );
                     }
@@ -1912,6 +2017,10 @@ fn write_pdf_literal_bytes(out: &mut String, bytes: &[u8]) {
 }
 
 fn push_pdf_rgb(out: &mut String, rgba: u32) {
+    if (rgba & 0xffff_ff00) == 0 {
+        out.push_str("0 g 0 G\n");
+        return;
+    }
     let r = ((rgba >> 24) & 0xff) as f64 / 255.0;
     let g = ((rgba >> 16) & 0xff) as f64 / 255.0;
     let b = ((rgba >> 8) & 0xff) as f64 / 255.0;
@@ -2066,6 +2175,7 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
                 asset_path: "plot.pdf".to_string(),
                 page_num: 1,
                 angle_milli_deg: 0,
+                crop: None,
                 x: Scaled::from_pt_int(72),
                 top_y: Scaled::from_pt_int(72),
                 width: Scaled::from_pt_int(100),
@@ -2178,5 +2288,194 @@ stability of the discretized variational functional under arbitrary mesh refinem
             pdf_par, pdf_ser,
             "PDF bytes (and SHA-256) diverged between parallel and serial!"
         );
+    }
+
+    #[test]
+    fn form_xobject_resets_devicegray_for_sc_and_preserves_colorspace_group_and_crop() {
+        use ferritex_core::ImageCrop;
+
+        // Quartz-style vector PDF figure:
+        //  - `/Page` starts with `1 sc 0 0 100 50 re f` (relying on PDF's `DeviceGray` 1-arg page default!)
+        //  - `/Resources` defines `/ColorSpace << /Cs1 7 0 R >>` (`[/DeviceRGB]`)
+        //  - `/Page` carries `/Group << /Type /Group /S /Transparency /CS 8 0 R >>`
+        let quartz_stream = b"q 1 sc 0 0 100 50 re f /Cs1 cs 0.2 0.4 0.8 sc 10 10 30 20 re f Q\n";
+        let fig_pdf = format!(
+            "%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Group << /Type /Group /S /Transparency /CS 8 0 R >> /Resources 6 0 R /Contents 5 0 R >>\nendobj\n\
+5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n\
+6 0 obj\n<< /ProcSet [/PDF] /ColorSpace << /Cs1 7 0 R >> >>\nendobj\n\
+7 0 obj\n/DeviceRGB\nendobj\n\
+8 0 obj\n/DeviceRGB\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            quartz_stream.len(),
+            core::str::from_utf8(quartz_stream).unwrap(),
+        );
+
+        let vfs = MemoryVfs::new();
+        vfs.insert_file("quartz.pdf", fig_pdf.into_bytes());
+
+        // Natural size of `100 x 50 bp` in TeX `pt`:
+        let nat_w = Scaled::from_pt_f64(100.0 * 72.27 / 72.0);
+        let nat_h = Scaled::from_pt_f64(50.0 * 72.27 / 72.0);
+        // Crop to `[10bp, 5bp, 90bp, 45bp]` (`80 x 40 bp`), scaled 2x to `160 x 80 bp` with `clip=true`.
+        let llx = Scaled::from_pt_f64(10.0 * 72.27 / 72.0);
+        let lly = Scaled::from_pt_f64(5.0 * 72.27 / 72.0);
+        let urx = Scaled::from_pt_f64(90.0 * 72.27 / 72.0);
+        let ury = Scaled::from_pt_f64(45.0 * 72.27 / 72.0);
+        let box_w = Scaled::from_pt_f64(160.0 * 72.27 / 72.0);
+        let box_h = Scaled::from_pt_f64(80.0 * 72.27 / 72.0);
+
+        let page = ShippedPage {
+            page_number: 1,
+            display_number: 1,
+            page_width: Scaled::from_pt_f64(300.0 * 72.27 / 72.0),
+            page_height: Scaled::from_pt_f64(200.0 * 72.27 / 72.0),
+            page_bg_rgba: None,
+            elements: vec![
+                // Preceding red RGB rule sets outer page graphics state to `/DeviceRGB` (`1.000 0.000 0.000 rg`)!
+                LayoutElement::Rule {
+                    x: Scaled::from_pt_int(10),
+                    top_y: Scaled::from_pt_int(10),
+                    width: Scaled::from_pt_int(20),
+                    height: Scaled::from_pt_int(4),
+                    color_rgba: 0xff00_00ff,
+                    span: SourceSpan::default(),
+                },
+                LayoutElement::Image {
+                    asset_path: "quartz.pdf".to_string(),
+                    page_num: 1,
+                    angle_milli_deg: 0,
+                    crop: Some(ImageCrop {
+                        llx,
+                        lly,
+                        urx,
+                        ury,
+                        nat_w,
+                        nat_h,
+                        clip: true,
+                    }),
+                    x: Scaled::from_pt_f64(40.0 * 72.27 / 72.0),
+                    top_y: Scaled::from_pt_f64(30.0 * 72.27 / 72.0),
+                    width: box_w,
+                    height: box_h,
+                    span: SourceSpan::default(),
+                },
+            ],
+            outlines: Vec::new(),
+            content_hash: 1,
+        };
+
+        let (out_pdf, warnings) = write_pdf_report(&[page], None, Some(&vfs));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let txt = String::from_utf8_lossy(&out_pdf);
+        assert!(txt.contains("/BBox [0.000 0.000 100.000 50.000]"), "Form BBox: {txt}");
+        assert!(txt.contains("/Group << /Type /Group /S /Transparency /CS "), "Form Group: {txt}");
+        assert!(txt.contains("/ColorSpace << /Cs1 "), "Form ColorSpace: {txt}");
+
+        // Inspect uncompressed page stream directly to verify `re W n` clip, `0 g 0 G` reset, and `cm` shift.
+        let mut pf = pdffonts::PdfFonts::new(None, Some(&vfs));
+        let mut used = BTreeSet::new();
+        let mut xmap: XObjMap = HashMap::new();
+        xmap.insert(
+            "quartz.pdf".to_string(),
+            vec![(
+                1,
+                EmbeddedXObjectInfo {
+                    alias: "Im1".to_string(),
+                    obj_id: 5,
+                    form_bbox_bp: Some([0.0, 0.0, 100.0, 50.0]),
+                },
+            )],
+        );
+        let raw_stream = String::from_utf8(build_page_content_stream(
+            &ShippedPage {
+                page_number: 1,
+                display_number: 1,
+                page_width: Scaled::from_pt_f64(300.0 * 72.27 / 72.0),
+                page_height: Scaled::from_pt_f64(200.0 * 72.27 / 72.0),
+                page_bg_rgba: None,
+                elements: vec![LayoutElement::Image {
+                    asset_path: "quartz.pdf".to_string(),
+                    page_num: 1,
+                    angle_milli_deg: 0,
+                    crop: Some(ImageCrop {
+                        llx,
+                        lly,
+                        urx,
+                        ury,
+                        nat_w,
+                        nat_h,
+                        clip: true,
+                    }),
+                    x: Scaled::from_pt_f64(40.0 * 72.27 / 72.0),
+                    top_y: Scaled::from_pt_f64(30.0 * 72.27 / 72.0),
+                    width: box_w,
+                    height: box_h,
+                    span: SourceSpan::default(),
+                }],
+                outlines: Vec::new(),
+                content_hash: 2,
+            },
+            300.0,
+            200.0,
+            &mut pf,
+            &mut used,
+            &xmap,
+        ))
+        .unwrap();
+        // Placed rect is x=40, bottom_y = 200 - 30 - 80 = 90, w=160, h=80;
+        // sx = 160/80 = 2.0, sy = 80/40 = 2.0, tx = 40 - 10*2 = 20, ty = 90 - 5*2 = 80.
+        assert!(
+            raw_stream.contains("40.000 90.000 160.000 80.000 re W n 0 g 0 G 1 w 0 J 0 j 10 M [] 0 d 2.00000 0 0 2.00000 20.000 80.000 cm /Im1 Do Q"),
+            "unexpected cropped Form stream: {raw_stream}"
+        );
+
+        // Verify Poppler (`pdftoppm`) renders with ZERO `sc`/`SC` stderr warnings and white background!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp_pdf = std::env::temp_dir().join(format!(
+                "ftx_quartz_sc_test_{}.pdf",
+                std::process::id()
+            ));
+            if std::fs::write(&tmp_pdf, &out_pdf).is_ok() {
+                if let Ok(out) = std::process::Command::new("pdftoppm")
+                    .args(["-r", "72", "-f", "1", "-l", "1"])
+                    .arg(&tmp_pdf)
+                    .output()
+                {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        out.status.success() && stderr.trim().is_empty(),
+                        "Poppler emitted errors on Form XObject: {stderr}"
+                    );
+                    // Verify center of background in cropped Form XObject is white, not solid black!
+                    let mut hdr_nl = 0usize;
+                    let mut pix_start = 0usize;
+                    for (i, &b) in out.stdout.iter().enumerate() {
+                        if b == b'\n' {
+                            hdr_nl += 1;
+                            if hdr_nl == 3 {
+                                pix_start = i + 1;
+                                break;
+                            }
+                        }
+                    }
+                    let px = &out.stdout[pix_start..];
+                    // At 72 DPI (`1 px = 1 bp`), `(x=150, top_y=50)` is inside the `1 sc` white region of `quartz.pdf`!
+                    let idx = (50 * 300 + 150) * 3;
+                    if idx + 3 <= px.len() {
+                        assert_eq!(
+                            &px[idx..idx + 3],
+                            &[255, 255, 255],
+                            "expected crisp white background fill from `1 sc`, got {:?}",
+                            &px[idx..idx + 3]
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp_pdf);
+            }
+        }
     }
 }

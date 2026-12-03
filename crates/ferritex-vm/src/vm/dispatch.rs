@@ -1084,11 +1084,20 @@ impl<'a> TexVm<'a> {
             }
             PrimId::GraphicsPath => self.prim_graphics_path(),
             PrimId::IncludeGraphics => {
-                let _ = self.consume_optional_star();
-                let opt_s = self
+                let star = self.consume_optional_star();
+                let bracket_s = self
                     .try_read_bracket_tokens()
                     .map(|t| self.tokens_to_serialized_tex(&t))
                     .unwrap_or_default();
+                let opt_s = if star {
+                    if bracket_s.is_empty() {
+                        String::from("clip=true")
+                    } else {
+                        format!("clip=true,{bracket_s}")
+                    }
+                } else {
+                    bracket_s
+                };
                 let raw_file = self.read_braced_or_word_text();
                 self.in_hmode_hint = true;
                 Some(self.build_includegraphics_cmd(&opt_s, &raw_file, span))

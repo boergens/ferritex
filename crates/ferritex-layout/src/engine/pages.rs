@@ -1185,6 +1185,7 @@ pub(in crate::engine) fn compute_page_visual_hash(
                     asset_path,
                     page_num,
                     angle_milli_deg,
+                    crop,
                     ..
                 } => {
                     2u8.hash(h);
@@ -1195,6 +1196,7 @@ pub(in crate::engine) fn compute_page_visual_hash(
                     asset_path.hash(h);
                     page_num.hash(h);
                     angle_milli_deg.hash(h);
+                    crop.hash(h);
                 }
                 LayoutElement::VectorGraphic {
                     x,

@@ -1,6 +1,6 @@
 //! `\includegraphics`, `\includepdf`, image lookup and measurement, TikZ glue, `picture`.
 
-use ferritex_core::{ArrowKind, DashStyle, VectorOp};
+use ferritex_core::{inspect_graphic_page_bytes, ArrowKind, DashStyle, ImageCrop, VectorOp};
 
 use crate::vm::*;
 
@@ -1019,60 +1019,272 @@ impl<'a> TexVm<'a> {
         None
     }
 
+    fn split_graphicx_kv_items(opt_s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (idx, ch) in opt_s.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = (depth - 1).max(0),
+                ',' if depth == 0 => {
+                    out.push(&opt_s[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&opt_s[start..]);
+        out
+    }
+
+    fn strip_outer_braces(mut s: &str) -> &str {
+        loop {
+            s = s.trim();
+            if !(s.starts_with('{') && s.ends_with('}') && s.len() >= 2) {
+                return s;
+            }
+            let inner = &s[1..s.len() - 1];
+            let mut depth = 0i32;
+            let mut balanced = true;
+            for ch in inner.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            balanced = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if balanced && depth == 0 {
+                s = inner;
+            } else {
+                return s;
+            }
+        }
+    }
+
+    /// Parse a single `\Gin@defaultbp` dimension: bare numbers default to PostScript/PDF `bp`,
+    /// while explicit TeX units (`cm`, `mm`, `pt`, `in`, `bp`, `\textwidth`, ...) use `parse_dimen_from_str`.
+    fn parse_gin_bp_dimen(&self, raw: &str) -> Scaled {
+        let s = Self::strip_outer_braces(raw);
+        if s.is_empty() {
+            return Scaled::ZERO;
+        }
+        if s.parse::<f64>().is_ok() {
+            self.parse_dimen_from_str(&format!("{s}bp"))
+        } else {
+            self.parse_dimen_from_str(s)
+        }
+    }
+
+    /// Parse 4 whitespace-separated `\Gin@defaultbp` dimensions (`trim`, `viewport`, `bb`).
+    fn parse_gin_4_dimens(&self, raw: &str) -> Option<[Scaled; 4]> {
+        let s = Self::strip_outer_braces(raw);
+        let mut raw_toks: Vec<&str> = Vec::new();
+        let mut depth = 0i32;
+        let mut tok_start: Option<usize> = None;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '{' => {
+                    if tok_start.is_none() {
+                        tok_start = Some(idx);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = (depth - 1).max(0);
+                    if tok_start.is_none() {
+                        tok_start = Some(idx);
+                    }
+                }
+                c if c.is_ascii_whitespace() && depth == 0 => {
+                    if let Some(st) = tok_start.take() {
+                        raw_toks.push(&s[st..idx]);
+                    }
+                }
+                _ => {
+                    if tok_start.is_none() {
+                        tok_start = Some(idx);
+                    }
+                }
+            }
+        }
+        if let Some(st) = tok_start {
+            raw_toks.push(&s[st..]);
+        }
+
+        // Merge accidental `<number> <unit>` splits (e.g. `1.6 cm`) if > 4 tokens.
+        let mut merged: Vec<String> = Vec::with_capacity(raw_toks.len());
+        let mut i = 0usize;
+        while i < raw_toks.len() {
+            let cur = Self::strip_outer_braces(raw_toks[i]);
+            if i + 1 < raw_toks.len() && cur.parse::<f64>().is_ok() {
+                let nxt = Self::strip_outer_braces(raw_toks[i + 1]);
+                if matches!(
+                    nxt.to_ascii_lowercase().as_str(),
+                    "pt" | "bp" | "in" | "cm" | "mm" | "pc" | "dd" | "cc" | "sp" | "em" | "ex" | "px"
+                ) {
+                    merged.push(format!("{cur}{nxt}"));
+                    i += 2;
+                    continue;
+                }
+            }
+            merged.push(cur.to_string());
+            i += 1;
+        }
+
+        if merged.len() < 4 {
+            return None;
+        }
+        Some([
+            self.parse_gin_bp_dimen(&merged[0]),
+            self.parse_gin_bp_dimen(&merged[1]),
+            self.parse_gin_bp_dimen(&merged[2]),
+            self.parse_gin_bp_dimen(&merged[3]),
+        ])
+    }
+
     pub(in crate::vm) fn build_includegraphics_cmd(
         &mut self,
         opt_s: &str,
         raw_file: &str,
         span: SourceSpan,
     ) -> StomachCommand {
+        #[derive(Clone, Copy)]
+        enum ViewportMode {
+            Viewport([Scaled; 4]),
+            Trim([Scaled; 4]),
+        }
+
         let mut req_w: Option<Scaled> = None;
         let mut req_h: Option<Scaled> = None;
         let mut scale = 1.0f64;
         let mut angle_deg = 0.0f64;
         let mut page_num = 1u32;
         let mut keep_aspect = false;
-        let mut had_crop = false;
+        let mut clip = false;
+        let mut bb_llx: Option<Scaled> = None;
+        let mut bb_lly: Option<Scaled> = None;
+        let mut bb_urx: Option<Scaled> = None;
+        let mut bb_ury: Option<Scaled> = None;
+        let mut nat_w_override: Option<Scaled> = None;
+        let mut nat_h_override: Option<Scaled> = None;
+        let mut vp_mode: Option<ViewportMode> = None;
 
-        for item in opt_s.split(',') {
+        for item in Self::split_graphicx_kv_items(opt_s) {
             let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if trimmed == "keepaspectratio" {
                 keep_aspect = true;
                 continue;
             }
             if trimmed == "clip" {
-                had_crop = true;
+                clip = true;
                 continue;
             }
             if let Some((k_raw, v_raw)) = trimmed.split_once('=') {
                 let k = k_raw.trim();
-                let v = v_raw.trim();
+                let v = Self::strip_outer_braces(v_raw);
                 match k {
                     "width" => req_w = Some(self.parse_dimen_from_str(v)),
                     "height" | "totalheight" => req_h = Some(self.parse_dimen_from_str(v)),
                     "scale" => scale = v.parse::<f64>().unwrap_or(1.0),
                     "angle" => angle_deg = v.parse::<f64>().unwrap_or(0.0),
                     "page" => page_num = v.parse::<u32>().unwrap_or(1).max(1),
-                    "keepaspectratio" => keep_aspect = v != "false",
-                    "trim" | "viewport" | "bb" => had_crop = true,
-                    "clip" if v != "false" => had_crop = true,
+                    "keepaspectratio" => keep_aspect = !v.eq_ignore_ascii_case("false"),
+                    "clip" => clip = !v.eq_ignore_ascii_case("false"),
+                    "bb" => {
+                        if let Some(b) = self.parse_gin_4_dimens(v) {
+                            bb_llx = Some(b[0]);
+                            bb_lly = Some(b[1]);
+                            bb_urx = Some(b[2]);
+                            bb_ury = Some(b[3]);
+                        }
+                    }
+                    "bbllx" => bb_llx = Some(self.parse_gin_bp_dimen(v)),
+                    "bblly" => bb_lly = Some(self.parse_gin_bp_dimen(v)),
+                    "bburx" => bb_urx = Some(self.parse_gin_bp_dimen(v)),
+                    "bbury" => bb_ury = Some(self.parse_gin_bp_dimen(v)),
+                    "natwidth" => nat_w_override = Some(self.parse_gin_bp_dimen(v)),
+                    "natheight" => nat_h_override = Some(self.parse_gin_bp_dimen(v)),
+                    "viewport" => {
+                        if let Some(vp) = self.parse_gin_4_dimens(v) {
+                            vp_mode = Some(ViewportMode::Viewport(vp));
+                        }
+                    }
+                    "trim" => {
+                        if let Some(tr) = self.parse_gin_4_dimens(v) {
+                            vp_mode = Some(ViewportMode::Trim(tr));
+                        }
+                    }
                     _ => {}
                 }
             }
         }
-        if had_crop {
-            self.approximate(span, "\\includegraphics: trim/clip/viewport ignored");
+
+        let (resolved_path, mut nat_w, mut nat_h, _, is_eps) =
+            self.resolve_and_measure_graphic_ext(raw_file, span);
+        if page_num > 1 && !is_eps {
+            if let Some(bytes) = self.vfs.read_file(&resolved_path) {
+                if let Some(meta) = inspect_graphic_page_bytes(&bytes, page_num) {
+                    nat_w = meta.natural_width;
+                    nat_h = meta.natural_height;
+                }
+            }
         }
 
-        let (resolved_path, nat_w, nat_h, _, is_eps) =
-            self.resolve_and_measure_graphic_ext(raw_file, span);
+        let has_bb = bb_llx.is_some()
+            || bb_lly.is_some()
+            || bb_urx.is_some()
+            || bb_ury.is_some()
+            || nat_w_override.is_some()
+            || nat_h_override.is_some();
+        let base_llx = bb_llx.unwrap_or(Scaled::ZERO);
+        let base_lly = bb_lly.unwrap_or(Scaled::ZERO);
+        let base_urx = bb_urx.or(nat_w_override).unwrap_or(nat_w);
+        let base_ury = bb_ury.or(nat_h_override).unwrap_or(nat_h);
+
+        let (llx, lly, urx, ury) = match vp_mode {
+            Some(ViewportMode::Viewport([vx0, vy0, vx1, vy1])) => {
+                (base_llx + vx0, base_lly + vy0, base_llx + vx1, base_lly + vy1)
+            }
+            Some(ViewportMode::Trim([l, b, r, t])) => {
+                (base_llx + l, base_lly + b, base_urx - r, base_ury - t)
+            }
+            None => (base_llx, base_lly, base_urx, base_ury),
+        };
+
+        let crop_w = (urx - llx).max(Scaled::ONE_PT);
+        let crop_h = (ury - lly).max(Scaled::ONE_PT);
+        let crop = if has_bb || vp_mode.is_some() || clip {
+            Some(ImageCrop {
+                llx,
+                lly,
+                urx: llx + crop_w,
+                ury: lly + crop_h,
+                nat_w: nat_w.max(Scaled::ONE_PT),
+                nat_h: nat_h.max(Scaled::ONE_PT),
+                clip,
+            })
+        } else {
+            None
+        };
+
         let rot_quarter = {
             let m = angle_deg.rem_euclid(360.0);
             (60.0..=120.0).contains(&m) || (240.0..=300.0).contains(&m)
         };
         let (eff_nat_w, eff_nat_h) = if is_eps && rot_quarter {
-            (nat_h, nat_w)
+            (crop_h, crop_w)
         } else {
-            (nat_w, nat_h)
+            (crop_w, crop_h)
         };
         let (width, height) = Self::compute_scaled_dimensions(
             eff_nat_w,
@@ -1090,6 +1302,7 @@ impl<'a> TexVm<'a> {
             height.sp(),
             page_num,
             angle_milli_deg,
+            crop,
         ));
 
         if is_eps {
@@ -1112,6 +1325,7 @@ impl<'a> TexVm<'a> {
             height,
             page_num,
             angle_milli_deg,
+            crop,
             memo_key,
             span,
         }

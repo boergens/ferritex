@@ -478,6 +478,7 @@ pub(in crate::engine) fn blit_line_elements(
                 asset_path,
                 page_num,
                 angle_milli_deg,
+                crop,
                 span,
             } => target.push(LayoutElement::Image {
                 x: base_x + x,
@@ -487,6 +488,7 @@ pub(in crate::engine) fn blit_line_elements(
                 asset_path,
                 page_num,
                 angle_milli_deg,
+                crop,
                 span,
             }),
             LayoutElement::VectorGraphic {

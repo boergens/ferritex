@@ -1590,11 +1590,16 @@ impl StomachBuilder {
                 height,
                 page_num,
                 angle_milli_deg,
+                crop,
                 memo_key,
                 span,
             } => {
-                let img_box = if let Some(cached) = box_memo.get(&memo_key).cloned() {
+                let img_box = if let Some(mut cached) = box_memo.get(&memo_key).cloned() {
                     self.memo_hits += 1;
+                    cached.span = span;
+                    if let Some(LayoutElement::Image { span: s, .. }) = cached.elements.first_mut() {
+                        *s = span;
+                    }
                     cached
                 } else {
                     let b = LayoutBox {
@@ -1609,6 +1614,7 @@ impl StomachBuilder {
                             asset_path,
                             page_num,
                             angle_milli_deg,
+                            crop,
                             span,
                         }],
                         span,

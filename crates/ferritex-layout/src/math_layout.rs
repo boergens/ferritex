@@ -170,6 +170,7 @@ pub fn blit_box(
                 asset_path,
                 page_num,
                 angle_milli_deg,
+                crop,
                 span,
             } => target.push(LayoutElement::Image {
                 x: *x + dx,
@@ -179,6 +180,7 @@ pub fn blit_box(
                 asset_path: asset_path.clone(),
                 page_num: *page_num,
                 angle_milli_deg: *angle_milli_deg,
+                crop: *crop,
                 span: *span,
             }),
             LayoutElement::VectorGraphic {

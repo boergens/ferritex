@@ -1,4 +1,4 @@
-use ferritex_core::{FontKey, GlueSpec, LinkTarget, OutlineEntry, Scaled, SourceSpan, VectorOp};
+use ferritex_core::{FontKey, GlueSpec, ImageCrop, LinkTarget, OutlineEntry, Scaled, SourceSpan, VectorOp};
 
 /// Positioned visual or interactive primitive inside a `LayoutBox` or `ShippedPage`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -28,6 +28,7 @@ pub enum LayoutElement {
         asset_path: String,
         page_num: u32,
         angle_milli_deg: i32,
+        crop: Option<ImageCrop>,
         span: SourceSpan,
     },
     VectorGraphic {

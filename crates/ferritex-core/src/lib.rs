@@ -25,9 +25,10 @@ pub use eqtb::{
 };
 pub use format::{FontSlotDescriptor, FormatSnapshot};
 pub use graphics::{
-    base64_encode, decode_png_for_pdf, extract_pdf_page_form, inspect_graphic_bytes,
-    zlib_decompress, zlib_wrap_stored, ArrowKind, DashStyle, DecodedPngData, ExtractedPdfForm,
-    GraphicFormat, GraphicMetadata, LinkTarget, OutlineEntry, PdfImageData, VectorOp,
+    base64_encode, decode_png_for_pdf, extract_pdf_page_form, extract_pdf_page_form_num,
+    inspect_graphic_bytes, inspect_graphic_page_bytes, zlib_decompress, zlib_wrap_stored,
+    ArrowKind, DashStyle, DecodedPngData, ExtractedPdfForm, GraphicFormat, GraphicMetadata,
+    ImageCrop, LinkTarget, OutlineEntry, PdfImageData, VectorOp,
 };
 pub use zlib::{zlib_compress, zlib_compress_parts, zlib_decompress_limited, InflateError};
 pub use hash::{det_hash128, det_hash64, DetHasher};
