@@ -275,7 +275,15 @@ impl<'a> TexVm<'a> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "nipsfinalcopy" | "iclrfinalcopy" | "ijcaifinalcopy" | "nocopyright"
-            | "printccsdesc" | "noaffiliation" | "theendnotes" => {}
+            | "printccsdesc" | "theendnotes" => {}
+            "noaffiliation" => {
+                self.record_revtex_noaffiliation(span);
+            }
+            "alsoaffiliation" => {
+                let opt = self.try_read_bracket_tokens();
+                let raw = self.read_macro_arg();
+                self.append_affiliation_tokens(opt, raw, span);
+            }
             "Author" => {
                 let raw = self.read_macro_arg();
                 if self.author_text.is_empty() {
@@ -664,7 +672,9 @@ impl<'a> TexVm<'a> {
             }
             "address" | "affil" => {
                 let raw = self.read_macro_arg();
-                if self.in_hmode_hint {
+                if self.is_revtex_class() && !self.revtex_maketitle_done() {
+                    self.append_affiliation_tokens(opt_toks, raw, span);
+                } else if self.in_hmode_hint {
                     let mut seq = Self::str_to_other_tokens(" ", span);
                     seq.extend(raw);
                     self.push_tokens(seq);
@@ -690,5 +700,79 @@ impl<'a> TexVm<'a> {
                 None
             }
         }
+    }
+
+    /// `dispatch_primitive` for `PrimId::Affiliation` (`\affiliation`, `\altaffiliation`,
+    /// `\collaboration`, `\email`, `\homepage`, `\thanks`, `\institute`, `\keywords`, `\ccsdesc`).
+    pub(in crate::vm) fn prim_affiliation(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        let cname = self.interner.resolve(cs_id).to_string();
+        let opt = self.try_read_bracket_tokens();
+        match cname.as_str() {
+            "ccsdesc" | "keywords" => {
+                let _ = self.read_macro_arg();
+            }
+            "thanks" => {
+                let body = self.read_macro_arg();
+                if self.in_maketitle_eval() {
+                    return self.emit_thanks_in_eval(body, span);
+                }
+                if self.is_revtex_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.revtex_maketitle_done()
+                {
+                    self.append_revtex_author_note(None, body, span);
+                    return None;
+                }
+                let txt = self.tokens_to_plain_text(&body);
+                if self.in_document && !txt.trim().is_empty() {
+                    self.in_hmode_hint = true;
+                    return Some(StomachCommand::Footnote {
+                        marker: String::from("*"),
+                        inline_superscript: true,
+                        text: txt.trim().to_string(),
+                        font_size: Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0)),
+                        span,
+                    });
+                }
+            }
+            "affiliation" | "institute" => {
+                let raw = self.read_macro_arg();
+                self.append_affiliation_tokens(opt, raw, span);
+            }
+            "collaboration" => {
+                let raw = self.read_macro_arg();
+                self.record_collaboration_tokens(raw, span);
+            }
+            "altaffiliation" => {
+                let raw = self.read_macro_arg();
+                if self.is_revtex_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.revtex_maketitle_done()
+                {
+                    self.append_revtex_author_note(opt, raw, span);
+                }
+            }
+            "email" | "homepage" => {
+                let raw_url = self.read_verbatim_url_arg(false);
+                if self.is_revtex_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.revtex_maketitle_done()
+                {
+                    let trimmed = raw_url.trim();
+                    if !trimmed.is_empty() {
+                        let url_toks = self.url_str_to_roman_tokens(trimmed, span);
+                        self.append_revtex_author_note(opt, url_toks, span);
+                    }
+                }
+            }
+            _ => {
+                let _ = self.read_macro_arg();
+            }
+        }
+        None
     }
 }

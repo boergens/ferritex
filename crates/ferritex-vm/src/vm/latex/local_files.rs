@@ -1492,6 +1492,8 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn set_title_tokens(&mut self, raw: Vec<Token>, span: SourceSpan) {
+        self.set_internal_str("__ftx_maketitle_used", "0", span);
+        self.set_internal_str("__ftx_rvx_maketitle_done", "0", span);
         let preview = self.preview_tokens_without_thanks(&raw);
         let non_empty_preview = if preview.is_empty() && !raw.is_empty() {
             String::from(" ")
@@ -1551,6 +1553,13 @@ impl<'a> TexVm<'a> {
         force_append_sep: Option<&str>,
         span: SourceSpan,
     ) {
+        if force_append_sep.is_none()
+            && self.is_revtex_class()
+            && !self.in_local_pkg_or_cls()
+            && !self.revtex_maketitle_done()
+        {
+            self.record_revtex_author(raw.clone(), span);
+        }
         let mut has_affil_idx = false;
         if let Some(opt) = opt_toks {
             let opt_plain = self.tokens_to_plain_text(&opt);
@@ -1592,6 +1601,13 @@ impl<'a> TexVm<'a> {
         mut raw: Vec<Token>,
         span: SourceSpan,
     ) {
+        if self.is_revtex_class()
+            && !self.in_local_pkg_or_cls()
+            && !self.revtex_maketitle_done()
+        {
+            self.record_revtex_affiliation(raw, span);
+            return;
+        }
         if let Some(opt) = opt_toks {
             let opt_plain = self.tokens_to_plain_text(&opt);
             if Self::looks_like_affil_index_opt(&opt_plain) {
@@ -1797,6 +1813,13 @@ impl<'a> TexVm<'a> {
                     color_rgba,
                     ..
                 } => {
+                    if ch == '\u{1F}' {
+                        items.push(TitleInline::HSkip {
+                            glue: GlueSpec::ZERO,
+                            em_permille: 2000,
+                        });
+                        continue;
+                    }
                     let (st, sc) = self.classify_rich_font(font, default_italic, base_size);
                     let col = (color_rgba != default_color).then_some(color_rgba);
                     Self::push_text_char_to_inlines(&mut items, ch, st, sc, col);
@@ -2215,12 +2238,829 @@ impl<'a> TexVm<'a> {
         AuthorBlock { columns }
     }
 
+    // =========================================================================
+    // Goal 3: REVTeX (`revtex4`, `revtex4-1`, `revtex4-2`) front matter & abstract
+    // =========================================================================
+
+    pub(in crate::vm) fn is_revtex_class(&self) -> bool {
+        (self.eqtb.count(4238) & 0xFF) == 2
+    }
+
+    pub(in crate::vm) fn revtex_maketitle_done(&mut self) -> bool {
+        self.get_internal_str("__ftx_rvx_maketitle_done")
+            .is_some_and(|v| v == "1")
+    }
+
+    fn revtex_address_mode(&mut self) -> (bool, bool) {
+        // Returns `(use_superscript, merge_same_affil_groups)`.
+        // APS default (`aps4-1.rtx`): `groupedaddress` `(false, true)`.
+        // AIP default (`aip4-1.rtx`): `superscriptaddress` `(true, true)`.
+        let mut sup = false;
+        let mut merge_groups = true;
+        if let Some(opts) = self.get_internal_str("__ftx_class_opts") {
+            for raw_opt in opts.split(',') {
+                match raw_opt.trim() {
+                    "superscriptaddress" | "aip" => {
+                        sup = true;
+                        merge_groups = true;
+                    }
+                    "groupedaddress" | "runinaddress" => {
+                        sup = false;
+                        merge_groups = true;
+                    }
+                    "unsortedaddress" => {
+                        sup = false;
+                        merge_groups = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (sup, merge_groups)
+    }
+
+    fn get_internal_usize(&mut self, key: &str) -> usize {
+        self.get_internal_str(key)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    fn normalize_affil_key(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_space = true;
+        for ch in s.chars() {
+            if ch.is_whitespace() {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(ch);
+                prev_space = false;
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    pub(in crate::vm) fn url_str_to_roman_tokens(&mut self, s: &str, span: SourceSpan) -> Vec<Token> {
+        let us_cs = self.interner.intern("_");
+        let mut out = Vec::with_capacity(s.len());
+        for ch in s.chars() {
+            if ch == '_' {
+                out.push(Token::new(TokenKind::ControlSeq(us_cs), span));
+            } else if ch == ' ' {
+                out.push(Token::new(
+                    TokenKind::Char {
+                        ch: ' ',
+                        cat: CatCode::Space,
+                    },
+                    span,
+                ));
+            } else {
+                out.push(Token::new(
+                    TokenKind::Char {
+                        ch,
+                        cat: CatCode::Other,
+                    },
+                    span,
+                ));
+            }
+        }
+        out
+    }
+
+    fn record_revtex_author(&mut self, raw: Vec<Token>, span: SourceSpan) {
+        let n = self.get_internal_usize("__ftx_rvx_n");
+        if self
+            .get_internal_str("__ftx_rvx_open_has_aff")
+            .is_some_and(|v| v == "1")
+        {
+            self.set_internal_str("__ftx_rvx_open_start", &n.to_string(), span);
+            self.set_internal_str("__ftx_rvx_open_has_aff", "0", span);
+        }
+        self.set_internal_str(&format!("__ftx_rvx_kind_{n}"), "au", span);
+        self.set_internal_toks(&format!("__ftx_rvx_toks_{n}"), raw);
+        self.set_internal_toks(&format!("__ftx_rvx_notes_{n}"), Vec::new());
+        self.set_internal_str(&format!("__ftx_rvx_affs_{n}"), "", span);
+        self.set_internal_str("__ftx_rvx_last_au", &n.to_string(), span);
+        self.set_internal_str("__ftx_rvx_n", &(n + 1).to_string(), span);
+    }
+
+    pub(in crate::vm) fn record_collaboration_tokens(&mut self, raw: Vec<Token>, span: SourceSpan) {
+        if self.in_local_pkg_or_cls() {
+            return;
+        }
+        if self.is_revtex_class() && !self.revtex_maketitle_done() {
+            let n = self.get_internal_usize("__ftx_rvx_n");
+            // `\collaboration` finishes any preceding author group and starts its own entry.
+            self.set_internal_str("__ftx_rvx_open_start", &n.to_string(), span);
+            self.set_internal_str("__ftx_rvx_open_has_aff", "0", span);
+            self.set_internal_str(&format!("__ftx_rvx_kind_{n}"), "co", span);
+            self.set_internal_toks(&format!("__ftx_rvx_toks_{n}"), raw);
+            self.set_internal_toks(&format!("__ftx_rvx_notes_{n}"), Vec::new());
+            self.set_internal_str(&format!("__ftx_rvx_affs_{n}"), "", span);
+            self.set_internal_str("__ftx_rvx_last_au", &n.to_string(), span);
+            self.set_internal_str("__ftx_rvx_n", &(n + 1).to_string(), span);
+            return;
+        }
+        let preview = self.preview_tokens_without_thanks(&raw);
+        let trimmed = preview.trim();
+        if !trimmed.is_empty() {
+            let mut wrapped = Self::str_to_other_tokens("(", span);
+            wrapped.extend(raw);
+            wrapped.extend(Self::str_to_other_tokens(")", span));
+            self.set_or_append_author_tokens(None, wrapped, Some(" \\\\ "), span);
+        }
+    }
+
+    pub(in crate::vm) fn record_revtex_noaffiliation(&mut self, span: SourceSpan) {
+        if !self.is_revtex_class() || self.in_local_pkg_or_cls() || self.revtex_maketitle_done() {
+            return;
+        }
+        let n = self.get_internal_usize("__ftx_rvx_n");
+        self.set_internal_str("__ftx_rvx_open_start", &n.to_string(), span);
+        self.set_internal_str("__ftx_rvx_open_has_aff", "0", span);
+    }
+
+    fn record_revtex_affiliation(&mut self, raw: Vec<Token>, span: SourceSpan) {
+        let preview = self.preview_tokens_without_thanks(&raw);
+        let norm_key = Self::normalize_affil_key(&preview);
+        if norm_key.is_empty() {
+            return;
+        }
+        let (_, merge_groups) = self.revtex_address_mode();
+        let aff_n = self.get_internal_usize("__ftx_rvx_aff_n");
+        let mut found_idx = None;
+        if merge_groups {
+            for idx in 1..=aff_n {
+                if self
+                    .get_internal_str(&format!("__ftx_rvx_aff_key_{idx}"))
+                    .is_some_and(|k| k == norm_key)
+                {
+                    found_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let aff_idx = match found_idx {
+            Some(idx) => idx,
+            None => {
+                let next_idx = aff_n + 1;
+                self.set_internal_str(&format!("__ftx_rvx_aff_key_{next_idx}"), &norm_key, span);
+                self.set_internal_toks(&format!("__ftx_rvx_aff_toks_{next_idx}"), raw);
+                self.set_internal_str("__ftx_rvx_aff_n", &next_idx.to_string(), span);
+                next_idx
+            }
+        };
+
+        let n = self.get_internal_usize("__ftx_rvx_n");
+        let open_start = self.get_internal_usize("__ftx_rvx_open_start").min(n);
+        let aff_s = aff_idx.to_string();
+        for k in open_start..n {
+            let key = format!("__ftx_rvx_affs_{k}");
+            let cur = self.get_internal_str(&key).unwrap_or_default();
+            let already = cur.split(',').any(|p| p.trim() == aff_s);
+            if !already {
+                let next_csv = if cur.trim().is_empty() {
+                    aff_s.clone()
+                } else {
+                    format!("{cur},{aff_s}")
+                };
+                self.set_internal_str(&key, &next_csv, span);
+            }
+        }
+        self.set_internal_str("__ftx_rvx_open_has_aff", "1", span);
+    }
+
+    pub(in crate::vm) fn append_revtex_author_note(
+        &mut self,
+        opt_toks: Option<Vec<Token>>,
+        body: Vec<Token>,
+        span: SourceSpan,
+    ) {
+        let mut combined = Vec::new();
+        if let Some(opt) = opt_toks {
+            combined.extend(opt);
+        }
+        combined.extend(body);
+        if combined.is_empty() {
+            return;
+        }
+        if let Some(last_s) = self.get_internal_str("__ftx_rvx_last_au") {
+            if let Ok(k) = last_s.trim().parse::<usize>() {
+                let n = self.get_internal_usize("__ftx_rvx_n");
+                if k < n {
+                    let key = format!("__ftx_rvx_notes_{k}");
+                    let mut cur = self.get_internal_toks(&key).unwrap_or_default();
+                    if !cur.is_empty() {
+                        cur.extend(Self::str_to_other_tokens(";", span));
+                        cur.push(Token::new(
+                            TokenKind::Char {
+                                ch: ' ',
+                                cat: CatCode::Space,
+                            },
+                            span,
+                        ));
+                    }
+                    cur.extend(combined);
+                    self.set_internal_toks(&key, cur);
+                    return;
+                }
+            }
+        }
+        // Before any `\author`: `\title{...}\thanks{...}` attaches footnote to the title!
+        if !self.title_text.is_empty() {
+            let thanks_cs = self.interner.intern("thanks");
+            let mut extra = vec![
+                Token::new(TokenKind::ControlSeq(thanks_cs), span),
+                Token::new(
+                    TokenKind::Char {
+                        ch: '{',
+                        cat: CatCode::BeginGroup,
+                    },
+                    span,
+                ),
+            ];
+            extra.extend(combined);
+            extra.push(Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            ));
+            self.append_internal_toks("__ftx_title_toks", &extra);
+            let updated_sync = self.title_text.clone();
+            self.set_internal_str("__ftx_title_sync", &updated_sync, span);
+        }
+    }
+
+    pub(in crate::vm) fn is_before_begin_document(&self) -> bool {
+        if self.in_document {
+            return false;
+        }
+        // When `TexVm` is reconstructed from a mid-document `Checkpoint`, `self.in_document`
+        // starts `false` even though the main source cursor is already past `\begin{document}`.
+        if let Some(InputFrame::Source {
+            file_id: FileId::MAIN,
+            bytes,
+            pos,
+            ..
+        }) = self.input_stack.first()
+        {
+            let prefix = &bytes[..(*pos).min(bytes.len())];
+            return !prefix.windows(16).any(|w| w == b"\\begin{document}");
+        }
+        false
+    }
+
+    pub(in crate::vm) fn prim_maketitle(
+        &mut self,
+        cs_id: CsId,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        if self
+            .get_internal_str("__ftx_maketitle_used")
+            .is_some_and(|v| v == "1")
+        {
+            return None;
+        }
+        if self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+            && self.eqtb.count(CountReg::COLUMN_COUNT) >= 2
+            && self.interner.resolve(cs_id) == "maketitle"
+        {
+            // article.cls in two-column mode: \twocolumn[\@maketitle], the title block
+            // set across the full text width above both columns.
+            self.open_group();
+            let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
+            self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
+            let inner = self.interner.intern("__ferritex_maketitle");
+            let end_id = self.interner.intern("__ferritex_endspanhdr");
+            self.push_tokens(vec![
+                Token::new(TokenKind::ControlSeq(inner), span),
+                Token::new(TokenKind::ControlSeq(end_id), span),
+            ]);
+            return Some(StomachCommand::SetColumns {
+                columns: 2,
+                spanning_header: true,
+            });
+        }
+        Some(self.make_title_command(span))
+    }
+
+    pub(in crate::vm) fn defer_preamble_abstract(&mut self, span: SourceSpan) {
+        let mut body: Vec<Token> = Vec::new();
+        let mut depth = 1i32;
+        let mut safety = 0usize;
+        while depth > 0 && safety < 65_536 {
+            safety += 1;
+            let Some(tok) = self.next_raw_token() else {
+                break;
+            };
+            if let TokenKind::ControlSeq(cid) = tok.kind {
+                let cname = self.interner.resolve(cid);
+                if cname == "begin" || cname == "end" {
+                    let is_begin = cname == "begin";
+                    let mut look = vec![tok];
+                    while let Some(ws) = self.next_raw_token() {
+                        let is_sp = matches!(ws.kind, TokenKind::Char { cat: CatCode::Space, .. });
+                        look.push(ws);
+                        if !is_sp {
+                            break;
+                        }
+                    }
+                    if look.last().is_some_and(|t| self.is_begin_group_token(t)) {
+                        let mut env_name = String::new();
+                        let mut grp_d = 1i32;
+                        while grp_d > 0 {
+                            let Some(nt) = self.next_raw_token() else {
+                                break;
+                            };
+                            if self.is_begin_group_token(&nt) {
+                                grp_d += 1;
+                                look.push(nt);
+                            } else if self.is_end_group_token(&nt) {
+                                grp_d -= 1;
+                                look.push(nt);
+                            } else {
+                                if grp_d == 1 {
+                                    if let TokenKind::Char { ch, .. } = nt.kind {
+                                        env_name.push(ch);
+                                    }
+                                }
+                                look.push(nt);
+                            }
+                        }
+                        if env_name.trim() == "abstract" {
+                            if is_begin {
+                                depth += 1;
+                            } else {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    body.extend(look);
+                    continue;
+                }
+            }
+            body.push(tok);
+        }
+        let mut wrapped = self.tokenize_tex_snippet("\\begin{abstract}", span);
+        wrapped.extend(body);
+        wrapped.extend(self.tokenize_tex_snippet("\\end{abstract}", span));
+        self.at_begin_document_hooks.push(wrapped);
+    }
+
+    pub(in crate::vm) fn prepare_revtex_abstract_body(&mut self, span: SourceSpan) {
+        // Consume leading whitespace and blank-line `\par` tokens right after `\begin{abstract}`
+        // (e.g. `2010.14097` has a blank line before the first word of the abstract).
+        let mut first_non_ws: Option<Token> = None;
+        while let Some(tok) = self.next_raw_token() {
+            let is_ws_or_par = matches!(tok.kind, TokenKind::Char { cat: CatCode::Space, .. })
+                || tok.kind == TokenKind::ControlSeq(self.par_cs)
+                || matches!(tok.kind, TokenKind::ControlSeq(cid) if self.interner.resolve(cid) == "par");
+            if !is_ws_or_par {
+                first_non_ws = Some(tok);
+                break;
+            }
+        }
+        let Some(first_tok) = first_non_ws else {
+            return;
+        };
+        let is_immediate_end = matches!(
+            first_tok.kind,
+            TokenKind::ControlSeq(cid) if self.interner.resolve(cid) == "end"
+        );
+        self.push_tokens(vec![first_tok]);
+        if is_immediate_end {
+            return;
+        }
+        let preprint = (self.eqtb.count(4238) & (1 << 10)) != 0
+            || self.eqtb.count(CountReg::CLASS_PT) == 12;
+        let setup_snip = if preprint {
+            String::from("\\baselineskip=18pt\\parindent=12pt\\kern12pt\\ignorespaces ")
+        } else {
+            // `aps4-1.rtx`: `\frontmatter@abstractwidth = 400pt`, `\small` (`9pt / 10.5pt`),
+            // `\parindent = 1em` (`9.25pt`). `BeginAbstract` already applies `36pt` side margins.
+            let full_tw = self
+                .eqtb
+                .dimen(DimenReg::FULL_TEXTWIDTH)
+                .max(self.eqtb.dimen(DimenReg::HSIZE));
+            let desired_side = Scaled::from_sp(
+                ((full_tw - Scaled::from_pt_int(400)).sp() / 2).max(0),
+            );
+            let extra_sp = (desired_side - Scaled::from_pt_int(36)).sp().max(0);
+            format!(
+                "\\leftskip={extra_sp}sp\\rightskip={extra_sp}sp\\baselineskip=10.5pt\\parindent=9.25pt\\kern9.25pt\\ignorespaces "
+            )
+        };
+        let setup_toks = self.tokenize_tex_snippet(&setup_snip, span);
+        self.push_tokens(setup_toks);
+    }
+
+    fn clear_revtex_frontmatter_state(&mut self, span: SourceSpan) {
+        self.set_internal_str("__ftx_rvx_n", "0", span);
+        self.set_internal_str("__ftx_rvx_aff_n", "0", span);
+        self.set_internal_str("__ftx_rvx_open_start", "0", span);
+        self.set_internal_str("__ftx_rvx_open_has_aff", "0", span);
+        self.set_internal_str("__ftx_rvx_last_au", "", span);
+        self.set_internal_str("__ftx_rvx_maketitle_done", "1", span);
+    }
+
+    fn build_revtex_author_block(
+        &mut self,
+        author_size: Scaled,
+        affil_size: Scaled,
+        span: SourceSpan,
+    ) -> (AuthorBlock, String) {
+        #[derive(Clone)]
+        struct RvxEntry {
+            is_collab: bool,
+            toks: Vec<Token>,
+            notes: Vec<Token>,
+            aff_ids: Vec<usize>,
+        }
+
+        let n = self.get_internal_usize("__ftx_rvx_n");
+        let aff_n = self.get_internal_usize("__ftx_rvx_aff_n");
+        let (use_superscript, merge_groups) = self.revtex_address_mode();
+
+        let mut entries = Vec::with_capacity(n);
+        for k in 0..n {
+            let is_collab = self
+                .get_internal_str(&format!("__ftx_rvx_kind_{k}"))
+                .is_some_and(|s| s == "co");
+            let toks = self
+                .get_internal_toks(&format!("__ftx_rvx_toks_{k}"))
+                .unwrap_or_default();
+            let notes = self
+                .get_internal_toks(&format!("__ftx_rvx_notes_{k}"))
+                .unwrap_or_default();
+            let aff_ids: Vec<usize> = self
+                .get_internal_str(&format!("__ftx_rvx_affs_{k}"))
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .filter(|&id| id >= 1 && id <= aff_n)
+                .collect();
+            entries.push(RvxEntry {
+                is_collab,
+                toks,
+                notes,
+                aff_ids,
+            });
+        }
+
+        let mut aff_toks_vec: Vec<Vec<Token>> = Vec::with_capacity(aff_n);
+        for idx in 1..=aff_n {
+            aff_toks_vec.push(
+                self.get_internal_toks(&format!("__ftx_rvx_aff_toks_{idx}"))
+                    .unwrap_or_default(),
+            );
+        }
+
+        let fn_pt = Scaled::from_pt_f64((self.base_font_pt - 2.0).max(8.0));
+        let mut dedup_notes: Vec<(String, String)> = Vec::new();
+
+        let mut eval_note = |vm: &mut Self, note_toks: Vec<Token>| -> Option<(String, Vec<TitleInline>)> {
+            if note_toks.is_empty() {
+                return None;
+            }
+            let note_inlines = vm.eval_tokens_to_inlines(note_toks, fn_pt, false, span);
+            let note_plain = Self::normalize_affil_key(&Self::inlines_to_plain_string(&note_inlines));
+            if note_plain.is_empty() && note_inlines.is_empty() {
+                return None;
+            }
+            if let Some((_, existing_sym)) = dedup_notes.iter().find(|(p, _)| *p == note_plain) {
+                return Some((existing_sym.clone(), Vec::new()));
+            }
+            let idx = vm.get_internal_usize("__ftx_thanks_idx") + 1;
+            vm.set_internal_str("__ftx_thanks_idx", &idx.to_string(), span);
+            let sym = Self::fnsymbol_marker(idx);
+            dedup_notes.push((note_plain, sym.clone()));
+            Some((sym, note_inlines))
+        };
+
+        let format_author_group = |vm: &mut Self,
+                                   aus: &[RvxEntry],
+                                   show_aff_nums: bool,
+                                   eval_note_fn: &mut dyn FnMut(&mut Self, Vec<Token>) -> Option<(String, Vec<TitleInline>)>|
+         -> Option<AuthorRow> {
+            let mut rendered_aus: Vec<(Vec<TitleInline>, Vec<usize>, Option<(String, Vec<TitleInline>)>)> =
+                Vec::new();
+            for au in aus {
+                let mut au_items =
+                    vm.eval_tokens_to_inlines(au.toks.clone(), author_size, false, span);
+                while matches!(au_items.first(), Some(TitleInline::Space { non_breaking: false })) {
+                    au_items.remove(0);
+                }
+                while matches!(au_items.last(), Some(TitleInline::Space { non_breaking: false })) {
+                    au_items.pop();
+                }
+                if au_items.is_empty() {
+                    continue;
+                }
+                let note_opt = eval_note_fn(vm, au.notes.clone());
+                rendered_aus.push((au_items, au.aff_ids.clone(), note_opt));
+            }
+            let k_len = rendered_aus.len();
+            if k_len == 0 {
+                return None;
+            }
+            let mut combined: Vec<TitleInline> = Vec::new();
+            for (idx, (au_items, aff_ids, note_opt)) in rendered_aus.into_iter().enumerate() {
+                combined.extend(au_items);
+                // `revtex4-1.cls` `\doauthor`: comma precedes superscripts for `k_len >= 3` on all but last author.
+                if k_len >= 3 && idx + 1 < k_len {
+                    Self::push_text_char_to_inlines(
+                        &mut combined,
+                        ',',
+                        RichStyleKind::Inherit,
+                        1000,
+                        None,
+                    );
+                }
+                let eff_affs: &[usize] = if show_aff_nums { &aff_ids } else { &[] };
+                match (!eff_affs.is_empty(), note_opt) {
+                    (true, None) => {
+                        let nums = eff_affs
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",\\,");
+                        let sup_toks =
+                            vm.tokenize_tex_snippet(&format!("$^{{\\mathrm{{{nums}}}}}$"), span);
+                        combined.extend(vm.eval_tokens_to_inlines(
+                            sup_toks,
+                            author_size,
+                            false,
+                            span,
+                        ));
+                    }
+                    (true, Some((sym, note_items))) => {
+                        let nums = eff_affs
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",\\,");
+                        let sup_toks = vm.tokenize_tex_snippet(
+                            &format!("$^{{\\mathrm{{{nums},\\,}}}}$"),
+                            span,
+                        );
+                        combined.extend(vm.eval_tokens_to_inlines(
+                            sup_toks,
+                            author_size,
+                            false,
+                            span,
+                        ));
+                        combined.push(TitleInline::Thanks {
+                            marker: sym,
+                            items: note_items,
+                        });
+                    }
+                    (false, Some((sym, note_items))) => {
+                        combined.push(TitleInline::Thanks {
+                            marker: sym,
+                            items: note_items,
+                        });
+                    }
+                    (false, None) => {}
+                }
+                if idx + 1 < k_len {
+                    combined.push(TitleInline::Space {
+                        non_breaking: false,
+                    });
+                    if idx + 2 == k_len {
+                        for ch in "and".chars() {
+                            Self::push_text_char_to_inlines(
+                                &mut combined,
+                                ch,
+                                RichStyleKind::Inherit,
+                                1000,
+                                None,
+                            );
+                        }
+                        combined.push(TitleInline::Space {
+                            non_breaking: false,
+                        });
+                    }
+                }
+            }
+            let plain_text = Self::inlines_to_plain_string(&combined);
+            Some(AuthorRow {
+                items: combined,
+                is_affiliation: false,
+                plain_text,
+            })
+        };
+
+        let format_collab = |vm: &mut Self,
+                             co: &RvxEntry,
+                             show_aff_nums: bool,
+                             eval_note_fn: &mut dyn FnMut(&mut Self, Vec<Token>) -> Option<(String, Vec<TitleInline>)>|
+         -> Option<AuthorRow> {
+            let mut inner = vm.eval_tokens_to_inlines(co.toks.clone(), author_size, false, span);
+            while matches!(inner.first(), Some(TitleInline::Space { non_breaking: false })) {
+                inner.remove(0);
+            }
+            while matches!(inner.last(), Some(TitleInline::Space { non_breaking: false })) {
+                inner.pop();
+            }
+            if inner.is_empty() {
+                return None;
+            }
+            let raw_plain = Self::inlines_to_plain_string(&inner);
+            let already_parens = raw_plain.starts_with('(') && raw_plain.ends_with(')');
+            let mut items = Vec::with_capacity(inner.len() + 4);
+            if !already_parens {
+                Self::push_text_char_to_inlines(&mut items, '(', RichStyleKind::Inherit, 1000, None);
+            }
+            items.extend(inner);
+            if !already_parens {
+                Self::push_text_char_to_inlines(&mut items, ')', RichStyleKind::Inherit, 1000, None);
+            }
+            let eff_affs: &[usize] = if show_aff_nums { &co.aff_ids } else { &[] };
+            if !eff_affs.is_empty() {
+                let nums = eff_affs
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",\\,");
+                let sup_toks =
+                    vm.tokenize_tex_snippet(&format!("$^{{\\mathrm{{{nums}}}}}$"), span);
+                items.extend(vm.eval_tokens_to_inlines(sup_toks, author_size, false, span));
+            }
+            if let Some((sym, note_items)) = eval_note_fn(vm, co.notes.clone()) {
+                items.push(TitleInline::Thanks {
+                    marker: sym,
+                    items: note_items,
+                });
+            }
+            let plain_text = Self::inlines_to_plain_string(&items);
+            Some(AuthorRow {
+                items,
+                is_affiliation: false,
+                plain_text,
+            })
+        };
+
+        let mut columns: Vec<Vec<AuthorRow>> = Vec::new();
+        if use_superscript {
+            let mut col_rows: Vec<AuthorRow> = Vec::new();
+            let mut seg_aus: Vec<RvxEntry> = Vec::new();
+            for entry in &entries {
+                if entry.is_collab {
+                    if !seg_aus.is_empty() {
+                        if let Some(row) =
+                            format_author_group(self, &seg_aus, true, &mut eval_note)
+                        {
+                            col_rows.push(row);
+                        }
+                        seg_aus.clear();
+                    }
+                    if let Some(co_row) = format_collab(self, entry, true, &mut eval_note) {
+                        col_rows.push(co_row);
+                    }
+                } else {
+                    seg_aus.push(entry.clone());
+                }
+            }
+            if !seg_aus.is_empty() {
+                if let Some(row) = format_author_group(self, &seg_aus, true, &mut eval_note) {
+                    col_rows.push(row);
+                }
+            }
+            for (i, aff_toks) in aff_toks_vec.into_iter().enumerate() {
+                let aff_num = i + 1;
+                let aff_body = self.eval_tokens_to_inlines(aff_toks, affil_size, true, span);
+                if aff_body.is_empty() {
+                    continue;
+                }
+                let mut row_items = Vec::with_capacity(aff_body.len() + 2);
+                let sup_toks =
+                    self.tokenize_tex_snippet(&format!("$^{{\\mathrm{{{aff_num}}}}}$"), span);
+                row_items.extend(self.eval_tokens_to_inlines(sup_toks, affil_size, false, span));
+                row_items.extend(aff_body);
+                let plain_text = format!("{aff_num} {}", Self::inlines_to_plain_string(&row_items));
+                col_rows.push(AuthorRow {
+                    items: row_items,
+                    is_affiliation: true,
+                    plain_text,
+                });
+            }
+            if !col_rows.is_empty() {
+                columns.push(col_rows);
+            }
+        } else {
+            // `groupedaddress` / `unsortedaddress`: group authors sharing the same affiliation set.
+            let mut i = 0usize;
+            while i < entries.len() {
+                let mut seg_end = i;
+                while seg_end < entries.len() && !entries[seg_end].is_collab {
+                    seg_end += 1;
+                }
+                let slice = &entries[i..seg_end];
+                let mut groups: Vec<(Vec<usize>, Vec<RvxEntry>)> = Vec::new();
+                for au in slice {
+                    if merge_groups {
+                        if let Some((_, list)) =
+                            groups.iter_mut().find(|(affs, _)| *affs == au.aff_ids)
+                        {
+                            list.push(au.clone());
+                            continue;
+                        }
+                    } else if let Some((last_affs, list)) = groups.last_mut() {
+                        if *last_affs == au.aff_ids {
+                            list.push(au.clone());
+                            continue;
+                        }
+                    }
+                    groups.push((au.aff_ids.clone(), vec![au.clone()]));
+                }
+                for (aff_ids, group_aus) in groups {
+                    let mut group_rows = Vec::new();
+                    if let Some(au_row) =
+                        format_author_group(self, &group_aus, false, &mut eval_note)
+                    {
+                        group_rows.push(au_row);
+                    }
+                    for &aid in &aff_ids {
+                        if let Some(aff_toks) = aff_toks_vec.get(aid - 1) {
+                            let aff_items = self.eval_tokens_to_inlines(
+                                aff_toks.clone(),
+                                affil_size,
+                                true,
+                                span,
+                            );
+                            if !aff_items.is_empty() {
+                                let plain_text = Self::inlines_to_plain_string(&aff_items);
+                                group_rows.push(AuthorRow {
+                                    items: aff_items,
+                                    is_affiliation: true,
+                                    plain_text,
+                                });
+                            }
+                        }
+                    }
+                    if !group_rows.is_empty() {
+                        columns.push(group_rows);
+                    }
+                }
+                while seg_end < entries.len() && entries[seg_end].is_collab {
+                    if let Some(co_row) =
+                        format_collab(self, &entries[seg_end], false, &mut eval_note)
+                    {
+                        if let Some(last_col) = columns.last_mut() {
+                            last_col.push(co_row);
+                        } else {
+                            columns.push(vec![co_row]);
+                        }
+                    }
+                    seg_end += 1;
+                }
+                i = seg_end;
+            }
+        }
+
+        let mut flat = String::new();
+        for (ci, col) in columns.iter().enumerate() {
+            if ci > 0 {
+                flat.push('\u{1F}');
+            }
+            for (ri, row) in col.iter().enumerate() {
+                if ri > 0 {
+                    flat.push('\n');
+                }
+                if row.is_affiliation {
+                    flat.push('\u{1E}');
+                }
+                flat.push_str(&row.plain_text);
+            }
+        }
+        (AuthorBlock { columns }, flat)
+    }
+
     /// Build `StomachCommand::MakeTitle` with pre-evaluated rich title, author, and date content.
     pub(in crate::vm) fn make_title_command(&mut self, span: SourceSpan) -> StomachCommand {
         let class_pt = self.eqtb.count(CountReg::CLASS_PT);
-        let cls_kind = self.eqtb.count(4238) & 0xFF;
+        let cls_flags = self.eqtb.count(4238);
+        let cls_kind = cls_flags & 0xFF;
+        let revtex_preprint = (cls_flags & (1 << 10)) != 0 || class_pt == 12;
         let title_pt = match cls_kind {
             1 => 24.0,
+            2 => {
+                if revtex_preprint {
+                    14.4
+                } else {
+                    12.0
+                }
+            }
             5 => match class_pt {
                 11 => 11.0,
                 12 => 12.0,
@@ -2231,11 +3071,22 @@ impl<'a> TexVm<'a> {
         };
         let author_pt = match cls_kind {
             1 => 11.0,
+            2 => {
+                if revtex_preprint {
+                    12.0
+                } else {
+                    10.0
+                }
+            }
             5 => 8.0,
             6 => 10.0,
             _ => latex_size_pt(class_pt, LatexSize::Large).0,
         };
-        let date_pt = latex_size_pt(class_pt, LatexSize::Large).0;
+        let date_pt = if cls_kind == 2 {
+            if revtex_preprint { 10.95 } else { 9.0 }
+        } else {
+            latex_size_pt(class_pt, LatexSize::Large).0
+        };
 
         self.set_internal_str("__ftx_in_maketitle_eval", "1", span);
         self.set_internal_str("__ftx_thanks_idx", "0", span);
@@ -2253,15 +3104,23 @@ impl<'a> TexVm<'a> {
         let author_synced = self
             .get_internal_str("__ftx_author_sync")
             .is_some_and(|s| s == self.author_text);
-        let (rich_author, evaluated_author_str) = if author_synced {
-            let toks = self.get_internal_toks("__ftx_author_toks").unwrap_or_default();
-            self.eval_tokens_to_author_block(toks, Scaled::from_pt_f64(author_pt), span)
-        } else {
-            (
-                Self::plain_author_to_block(&self.author_text),
-                self.author_text.clone(),
-            )
-        };
+        let (rich_author, evaluated_author_str) =
+            if cls_kind == 2 && self.get_internal_usize("__ftx_rvx_n") > 0 {
+                let affil_pt = if revtex_preprint { 10.95 } else { 9.0 };
+                self.build_revtex_author_block(
+                    Scaled::from_pt_f64(author_pt),
+                    Scaled::from_pt_f64(affil_pt),
+                    span,
+                )
+            } else if author_synced {
+                let toks = self.get_internal_toks("__ftx_author_toks").unwrap_or_default();
+                self.eval_tokens_to_author_block(toks, Scaled::from_pt_f64(author_pt), span)
+            } else {
+                (
+                    Self::plain_author_to_block(&self.author_text),
+                    self.author_text.clone(),
+                )
+            };
         if !evaluated_author_str.is_empty() {
             self.author_text = evaluated_author_str.clone();
             self.set_internal_str("__ftx_author_sync", &evaluated_author_str, span);
@@ -2278,6 +3137,14 @@ impl<'a> TexVm<'a> {
         };
 
         self.set_internal_str("__ftx_in_maketitle_eval", "0", span);
+        if cls_kind == 2 {
+            self.clear_revtex_frontmatter_state(span);
+        }
+        if !self.is_before_begin_document() && !self.in_local_pkg_or_cls() {
+            // LaTeX (`article.cls`, `revtex4-1.cls` `\frontmatter@maketitle`): `\global\let\maketitle\relax`
+            // so redundant `\maketitle` calls (e.g. `1804.10294`) do not duplicate the title block.
+            self.set_internal_str("__ftx_maketitle_used", "1", span);
+        }
 
         StomachCommand::MakeTitle {
             title: self.title_text.clone(),
@@ -2491,5 +3358,60 @@ mod tests {
             .iter()
             .any(|it| matches!(it, TitleInline::Thanks { marker, .. } if marker == "*")));
         assert!(mt.2.iter().any(|it| matches!(it, TitleInline::Math(_))));
+    }
+
+    #[test]
+    fn revtex_deduplicates_superscript_affiliations_collaboration_email_and_redundant_maketitle() {
+        let vfs = MemoryVfs::new();
+        let src = br#"\documentclass[reprint,aps,prd,superscriptaddress]{revtex4-1}
+\begin{document}
+\author{R.~Acciarri}\affiliation{Fermi National Accelerator Lab}
+\author{C.~Adams}\affiliation{Yale University}
+\author{F.~Cavanna}\affiliation{Fermi National Accelerator Lab}\affiliation{Yale University}
+\author{T.~Yang}\email{tj_yang@fnal.gov}\affiliation{Fermi National Accelerator Lab}
+\author{G.P.~Zeller}\affiliation{Fermi National Accelerator Lab}
+\collaboration{The ArgoNeuT Collaboration}\noaffiliation
+\begin{abstract}
+We report on the first cross section measurement on argon.
+\end{abstract}
+\title{First measurement of $\nu_\mu$ pion production}
+\date{December 3, 2026}
+\maketitle
+\maketitle
+\section{Introduction}
+Body text.
+\end{document}
+"#;
+        let (_, cmds, diags) = run_vm_doc(&vfs, src);
+        let errors: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error).collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+
+        let maketitles: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                StomachCommand::MakeTitle { rich_author, .. } => Some(rich_author),
+                _ => None,
+            })
+            .collect();
+        // Second `\maketitle` must be suppressed (`\let\maketitle\relax`).
+        assert_eq!(maketitles.len(), 1, "expected exactly 1 MakeTitle command");
+
+        let rows = &maketitles[0].columns[0];
+        // Row 0: joined superscripted authors; Row 1: `(The ArgoNeuT Collaboration)`;
+        // Rows 2..=3: exactly 2 deduplicated affiliations (`Fermi...` and `Yale...`).
+        assert_eq!(rows.len(), 4, "unexpected rows: {rows:?}");
+        assert!(!rows[0].is_affiliation);
+        assert!(rows[0].plain_text.contains("Acciarri,"));
+        assert!(rows[0].plain_text.contains("and G.P. Zeller"));
+        assert!(rows[0]
+            .items
+            .iter()
+            .any(|it| matches!(it, TitleInline::Thanks { marker, .. } if marker == "*")));
+        assert!(!rows[1].is_affiliation);
+        assert_eq!(rows[1].plain_text, "(The ArgoNeuT Collaboration)");
+        assert!(rows[2].is_affiliation);
+        assert!(rows[2].plain_text.contains("Fermi National Accelerator Lab"));
+        assert!(rows[3].is_affiliation);
+        assert!(rows[3].plain_text.contains("Yale University"));
     }
 }

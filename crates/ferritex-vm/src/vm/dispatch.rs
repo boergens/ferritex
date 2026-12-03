@@ -854,28 +854,7 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_count(4238, self.eqtb.count(4238) | 256, true);
                 None
             }
-            PrimId::MakeTitle
-                if self.eqtb.count(CountReg::STANDARD_CLASS) != 0
-                    && self.eqtb.count(CountReg::COLUMN_COUNT) >= 2
-                    && self.interner.resolve(cs_id) == "maketitle" =>
-            {
-                // article.cls in two-column mode: \twocolumn[\@maketitle], the title block
-                // set across the full text width above both columns.
-                self.open_group();
-                let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
-                self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
-                let inner = self.interner.intern("__ferritex_maketitle");
-                let end_id = self.interner.intern("__ferritex_endspanhdr");
-                self.push_tokens(vec![
-                    Token::new(TokenKind::ControlSeq(inner), span),
-                    Token::new(TokenKind::ControlSeq(end_id), span),
-                ]);
-                Some(StomachCommand::SetColumns {
-                    columns: 2,
-                    spanning_header: true,
-                })
-            }
-            PrimId::MakeTitle => Some(self.make_title_command(span)),
+            PrimId::MakeTitle => self.prim_maketitle(cs_id, span),
             PrimId::Section
             | PrimId::Subsection
             | PrimId::Subsubsection
@@ -1748,35 +1727,7 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Include => self.prim_include(span),
-            PrimId::Affiliation => {
-                let cname = self.interner.resolve(cs_id).to_string();
-                let opt = self.try_read_bracket_tokens();
-                if cname == "ccsdesc" {
-                    let _ = self.read_macro_arg();
-                } else if cname == "thanks" {
-                    let body = self.read_macro_arg();
-                    if self.in_maketitle_eval() {
-                        return self.emit_thanks_in_eval(body, span);
-                    }
-                    let txt = self.tokens_to_plain_text(&body);
-                    if self.in_document && !txt.trim().is_empty() {
-                        self.in_hmode_hint = true;
-                        return Some(StomachCommand::Footnote {
-                            marker: String::from("*"),
-                            inline_superscript: true,
-                            text: txt.trim().to_string(),
-                            font_size: Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0)),
-                            span,
-                        });
-                    }
-                } else if matches!(cname.as_str(), "affiliation" | "institute") {
-                    let raw = self.read_macro_arg();
-                    self.append_affiliation_tokens(opt, raw, span);
-                } else {
-                    let _ = self.read_macro_arg();
-                }
-                None
-            }
+            PrimId::Affiliation => self.prim_affiliation(cs_id, span),
             PrimId::CiteT | PrimId::CiteAuthor | PrimId::CiteYear => self.prim_cite_t(prim, span),
             PrimId::SiNum | PrimId::SiAng if !self.in_math => {
                 self.in_hmode_hint = true;

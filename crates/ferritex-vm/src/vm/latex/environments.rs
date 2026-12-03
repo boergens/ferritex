@@ -66,6 +66,10 @@ impl<'a> TexVm<'a> {
                 return Some(StomachCommand::BeginDocument { safe_offset, line });
             }
             "abstract" => {
+                if self.is_before_begin_document() {
+                    self.defer_preamble_abstract(span);
+                    return None;
+                }
                 let need_frontmatter_title = self.env_stack.iter().any(|e| e == "frontmatter")
                     && !self.title_text.is_empty()
                     && !self.env_stack.iter().any(|e| e == "__ftx_titled_fm");
@@ -78,6 +82,9 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 self.env_stack.push(env.clone());
                 self.push_env_hook(&format!("__ftx_env_beg_{env}"));
+                if self.is_revtex_class() && !self.revtex_maketitle_done() {
+                    self.prepare_revtex_abstract_body(span);
+                }
                 return Some(StomachCommand::BeginAbstract { span });
             }
             "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"

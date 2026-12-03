@@ -1084,6 +1084,66 @@ impl StomachBuilder {
         pack_hitems_natural(items, span)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn typeset_revtex_centered_block(
+        &mut self,
+        inlines: &[ferritex_vm::vm::TitleInline],
+        font: FontKey,
+        baselineskip: Scaled,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        if inlines.is_empty() {
+            return;
+        }
+        let saved_font = eqtb.font();
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        let saved_ls = eqtb.skip(SkipReg::LEFT_SKIP);
+        let saved_rs = eqtb.skip(SkipReg::RIGHT_SKIP);
+        let saved_pfs = eqtb.skip(SkipReg::PARFILL_SKIP);
+        let saved_tol = eqtb.count(CountReg::TOLERANCE);
+        let saved_center = self.carryover.centering;
+        let saved_noind = self.carryover.suppress_next_indent;
+
+        let hsize = eqtb.dimen(DimenReg::HSIZE);
+        let flush_stretch = Scaled::round_xn_over_d(hsize.sp().max(1), 300, 1000);
+        let flush_glue = GlueSpec::new(Scaled::ZERO, flush_stretch, Scaled::ZERO);
+
+        eqtb.set_font(font, false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(baselineskip), false);
+        eqtb.set_skip(SkipReg::LEFT_SKIP, flush_glue, false);
+        eqtb.set_skip(SkipReg::RIGHT_SKIP, flush_glue, false);
+        eqtb.set_skip(SkipReg::PARFILL_SKIP, GlueSpec::ZERO, false);
+        eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+        self.carryover.centering = false;
+        self.carryover.suppress_next_indent = true;
+
+        self.push_rich_inlines_to_current_hlist(
+            inlines,
+            font,
+            false,
+            false,
+            fn_hsize,
+            eqtb,
+            fonts,
+            hyphen,
+            span,
+        );
+        self.flush_paragraph(eqtb, fonts, hyphen);
+
+        self.carryover.centering = saved_center;
+        self.carryover.suppress_next_indent = saved_noind;
+        eqtb.set_count(CountReg::TOLERANCE, saved_tol, false);
+        eqtb.set_skip(SkipReg::PARFILL_SKIP, saved_pfs, false);
+        eqtb.set_skip(SkipReg::RIGHT_SKIP, saved_rs, false);
+        eqtb.set_skip(SkipReg::LEFT_SKIP, saved_ls, false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+        eqtb.set_font(saved_font, false);
+    }
+
     /// article.cls's `\@maketitle`: `\null\vskip 2em`, a `center` environment with
     /// `{\LARGE title\par}\vskip 1.5em`, the authors in `\large` tabulars (`\and` between
     /// them: `\hskip 1em plus .17fil`), `\vskip 1em{\large date}`, then `\vskip 1.5em`.
@@ -1106,7 +1166,134 @@ impl StomachBuilder {
         let _ = (title, author);
         let class_pt = eqtb.count(CountReg::CLASS_PT);
         let pt = Scaled::from_pt_f64;
-        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = cls_flags & 0xFF;
+        if cls_kind == 2 {
+            // APS REVTeX (`revtex4`, `revtex4-1`, `revtex4-2`, measured from `aps4-1.rtx` + pdfTeX `\showbox`):
+            // Title (`12pt/14pt` Bold centered at `\topskip`) -> Authors (`10pt/12.5pt` Roman centered with `0.3\hsize`
+            // flushglue, `11.5pt` above) -> `(Collaboration)` (`1.5pt` above) -> Deduplicated affiliations (`9pt/10.5pt`
+            // Italic centered, `3.5pt` above first numbered affiliation) -> `(Dated: ...)` (`9pt/10.5pt` Roman) ->
+            // Deferred abstract (`400pt` centered block, `1em` indent) -> `19.5pt` post-abstract glue before columns.
+            let preprint = (cls_flags & (1 << 10)) != 0 || class_pt == 12;
+            let (title_pt, title_bls) = if preprint { (14.4, 18.0) } else { (12.0, 14.0) };
+            let (au_pt, au_bls) = if preprint { (12.0, 14.5) } else { (10.0, 12.5) };
+            let (aff_pt, aff_bls) = if preprint { (10.95, 13.5) } else { (9.0, 10.5) };
+
+            if !rich_title.is_empty() {
+                self.typeset_rich_standalone_block(
+                    rich_title,
+                    FontKey::styled(FontStyle::Bold, pt(title_pt)),
+                    pt(title_bls),
+                    true,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            for col in &rich_author.columns {
+                let mut saw_affil = false;
+                for (ri, row) in col.iter().enumerate() {
+                    if row.items.is_empty() {
+                        continue;
+                    }
+                    if !row.is_affiliation {
+                        let pre_g = if ri == 0 { pt(11.5) } else { pt(1.5) };
+                        self.push_vertical_glue(GlueSpec::fixed(pre_g), false, span);
+                        self.typeset_revtex_centered_block(
+                            &row.items,
+                            FontKey::styled(FontStyle::Roman, pt(au_pt)),
+                            pt(au_bls),
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    } else {
+                        if !saw_affil {
+                            saw_affil = true;
+                            if matches!(row.items.first(), Some(TitleInline::Math(_))) {
+                                self.push_vertical_glue(GlueSpec::fixed(pt(3.5)), false, span);
+                            }
+                        }
+                        self.typeset_revtex_centered_block(
+                            &row.items,
+                            FontKey::styled(FontStyle::Italic, pt(aff_pt)),
+                            pt(aff_bls),
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    }
+                }
+            }
+            if !rich_date.is_empty() {
+                let trimmed_d = date.trim();
+                let already_wrapped =
+                    trimmed_d.starts_with('(') || trimmed_d.starts_with("Dated:");
+                let mut dated_inlines = Vec::with_capacity(rich_date.len() + 4);
+                if !already_wrapped {
+                    dated_inlines.push(TitleInline::Text {
+                        text: String::from("(Dated:"),
+                        style: RichStyleKind::Inherit,
+                        scale_permille: 1000,
+                        color_rgba: None,
+                    });
+                    dated_inlines.push(TitleInline::Space {
+                        non_breaking: false,
+                    });
+                }
+                dated_inlines.extend(rich_date.iter().cloned());
+                if !already_wrapped {
+                    dated_inlines.push(TitleInline::Text {
+                        text: String::from(")"),
+                        style: RichStyleKind::Inherit,
+                        scale_permille: 1000,
+                        color_rgba: None,
+                    });
+                }
+                self.typeset_rich_standalone_block(
+                    &dated_inlines,
+                    FontKey::styled(FontStyle::Roman, pt(aff_pt)),
+                    pt(aff_bls),
+                    true,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            if !self.deferred_abstract_vitems.is_empty() {
+                let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
+                self.push_vertical_glue(GlueSpec::fixed(pt(5.0)), false, span);
+                if preprint {
+                    self.typeset_standalone_block(
+                        "Abstract",
+                        FontKey::styled(FontStyle::Roman, pt(12.0)),
+                        pt(14.0),
+                        true,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.push_vertical_glue(GlueSpec::fixed(pt(4.0)), false, span);
+                }
+                self.carryover.pending_vitems.extend(abs_items);
+                self.recompute_carryover_totals();
+                self.push_vertical_glue(GlueSpec::fixed(pt(19.5)), false, span);
+            } else {
+                self.push_vertical_glue(GlueSpec::fixed(pt(14.0)), false, span);
+            }
+            return;
+        }
         if cls_kind == 5 {
             // amsart.cls \@maketitle (measured from pdflatex):
             // 25pt top glue, 10pt Bold UPPERCASE centered title (keeping math intact!), 20pt glue,
@@ -1661,5 +1848,235 @@ Body.
             .filter(|e| matches!(e, LayoutElement::GlyphRun { font, .. } if font.style == FontStyle::MathItalic))
             .count();
         assert!(math_it_count >= 2, "expected math italic glyphs for alpha and beta");
+    }
+
+    #[test]
+    fn revtex_abstract_before_title_deduplicates_affiliations_and_flows_twocolumn_on_page1() {
+        let vfs = MemoryVfs::new();
+        let make_doc = |extra_v: &str| {
+            let mut body = String::new();
+            for p in 1..=8 {
+                body.push_str(&format!(
+                    "Paragraph {p}: charged-current single pion production is an important process in few-GeV \
+neutrino-nucleus interactions across multiple detector targets and kinematic phase-space bins, where muon \
+momentum, muon angle, pion angle, and opening angle distributions constrain resonance and final-state models.\n\n"
+                ));
+            }
+            format!(
+                r#"\documentclass[reprint,aps,prd,floatfix,superscriptaddress]{{revtex4-1}}
+\begin{{document}}
+\author{{R.~Acciarri}}\affiliation{{Fermi National Accelerator Lab}}
+\author{{C.~Adams}}\affiliation{{Yale University}}
+\author{{J.~Asaadi}}\affiliation{{University of Texas at Arlington}}
+\author{{B.~Baller}}\affiliation{{Fermi National Accelerator Lab}}
+\author{{F.~Cavanna}}\affiliation{{Fermi National Accelerator Lab}}\affiliation{{Yale University}}
+\author{{T.~Yang}}\email{{tjyang@fnal.gov}}\affiliation{{Fermi National Accelerator Lab}}
+\author{{G.P.~Zeller}}\affiliation{{Fermi National Accelerator Lab}}
+\collaboration{{The ArgoNeuT Collaboration}}\noaffiliation
+\begin{{abstract}}
+We report on the first cross section measurement of charged-current pion production on argon.
+\end{{abstract}}
+\title{{First measurement of the cross section for $\nu_\mu$ pion production on argon}}
+\date{{December 3, 2026}}
+\maketitle
+\maketitle
+\section{{Introduction}}
+Precision neutrino cross section measurements are crucial in order to characterize interactions.
+{extra_v}
+{body}
+\clearpage
+Second page continuation text for incremental checkpoint verification.
+\end{{document}}
+"#
+            )
+        };
+
+        let doc1 = make_doc("\\vspace{1mm}");
+        let mut engine = IncrementalEngine::new(&vfs);
+        let res = engine.compile_cold(doc1.as_bytes(), &vfs);
+        let errs: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ferritex_vm::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert!(engine.pages().len() >= 2);
+
+        let p1 = &engine.pages()[0];
+        let mut glyphs: Vec<(Scaled, Scaled, &str, FontStyle)> = Vec::new();
+        for el in &p1.elements {
+            if let LayoutElement::GlyphRun {
+                x,
+                baseline_y,
+                text,
+                font,
+                ..
+            } = el
+            {
+                glyphs.push((*x, *baseline_y, text.as_str(), font.style));
+            }
+        }
+
+        // Title appears exactly once (duplicate `\maketitle` suppressed).
+        let title_hits: Vec<_> = glyphs
+            .iter()
+            .filter(|&&(_, _, t, s)| t.contains("measurement") && s == FontStyle::Bold)
+            .collect();
+        assert_eq!(title_hits.len(), 1, "expected single bold title run, got {title_hits:?}");
+
+        // `Fermi` appears in italic affiliation exactly once despite 5 authors sharing it!
+        let fermi_italic_hits: Vec<_> = glyphs
+            .iter()
+            .filter(|&&(_, _, t, s)| t.contains("Fermi") && s == FontStyle::Italic)
+            .collect();
+        assert_eq!(
+            fermi_italic_hits.len(),
+            1,
+            "expected deduplicated Fermi affiliation once, got {fermi_italic_hits:?}"
+        );
+        let yale_italic_hits: Vec<_> = glyphs
+            .iter()
+            .filter(|&&(_, _, t, s)| t.contains("Yale") && s == FontStyle::Italic)
+            .collect();
+        assert_eq!(
+            yale_italic_hits.len(),
+            1,
+            "expected deduplicated Yale affiliation once, got {yale_italic_hits:?}"
+        );
+
+        // Verify canonical REVTeX top-to-bottom vertical order on page 1:
+        // Title -> Authors -> `(The ArgoNeuT Collaboration)` -> Affiliations (1, 2, 3) -> `(Dated: ...)` -> Abstract -> `I. INTRODUCTION` -> `* tjyang@fnal.gov`!
+        let y_of = |needle: &str| -> Scaled {
+            glyphs
+                .iter()
+                .find(|&&(_, _, t, _)| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing `{needle}` on page 1 in {glyphs:?}"))
+                .1
+        };
+        let y_title = title_hits[0].1;
+        let y_author = y_of("Acciarri");
+        let y_collab = y_of("ArgoNeuT");
+        let y_aff1 = fermi_italic_hits[0].1;
+        let y_aff2 = yale_italic_hits[0].1;
+        let y_aff3 = y_of("Arlington");
+        let y_dated = y_of("(Dated:");
+        let y_abs = y_of("charged-current");
+        let y_intro = y_of("INTRODUCTION");
+        let y_email = y_of("tjyang@fnal.gov");
+
+        assert!(y_title < y_author, "title before authors: {y_title:?} vs {y_author:?}");
+        assert!(y_author < y_collab, "authors before collaboration: {y_author:?} vs {y_collab:?}");
+        assert!(y_collab < y_aff1, "collaboration before affil 1: {y_collab:?} vs {y_aff1:?}");
+        assert!(y_aff1 < y_aff2 && y_aff2 < y_aff3, "affiliations ordered 1 < 2 < 3");
+        assert!(y_aff3 < y_dated, "affiliations before Dated: {y_aff3:?} vs {y_dated:?}");
+        assert!(y_dated < y_abs, "Dated before abstract: {y_dated:?} vs {y_abs:?}");
+        assert!(y_abs < y_intro, "abstract before I. INTRODUCTION on page 1: {y_abs:?} vs {y_intro:?}");
+        assert!(y_intro < y_email, "email footnote at bottom of column 1: {y_intro:?} vs {y_email:?}");
+
+        // Verify two-column body text starts on page 1 (`x < 140pt` for col 1, `x > 300pt` for col 2).
+        let body_col1 = glyphs
+            .iter()
+            .any(|&(x, y, _, _)| y >= y_intro && y < y_email && x < Scaled::from_pt_int(140));
+        let body_col2 = glyphs
+            .iter()
+            .any(|&(x, y, _, _)| y >= y_abs + Scaled::from_pt_int(30) && x > Scaled::from_pt_int(300));
+        assert!(body_col1 && body_col2, "expected two-column body on page 1 (col1={body_col1}, col2={body_col2})");
+
+        // Incremental edit on page 1 AND page 2 must match cold compile bit-for-bit!
+        let doc2 = make_doc("\\vspace{5mm}");
+        let _inc = engine.compile_incremental(doc2.as_bytes(), &vfs);
+        let mut oracle = IncrementalEngine::new(&vfs);
+        oracle.compile_cold(doc2.as_bytes(), &vfs);
+        assert_eq!(engine.pages().len(), oracle.pages().len());
+        for (i, (a, b)) in engine.pages().iter().zip(oracle.pages().iter()).enumerate() {
+            assert_eq!(a.content_hash, b.content_hash, "page {} hash mismatch!", i + 1);
+        }
+    }
+
+    #[test]
+    fn revtex_supports_title_before_abstract_and_abstract_after_maketitle_fallback() {
+        let vfs = MemoryVfs::new();
+
+        // Case 1: `\title` -> `\author`/`\affiliation` -> `\begin{abstract}` (with leading blank line) -> `\maketitle`.
+        let standard_order = br#"\documentclass[twocolumn,aps,prb,superscriptaddress]{revtex4-2}
+\begin{document}
+\title{Metastable Ising Magnetism in Plateaus}
+\author{L. Edwards}
+\affiliation{Cardiff University}
+\affiliation{ISIS Facility}
+\author{S. R. Giblin}
+\affiliation{Cardiff University}
+\date{December 3, 2026}
+\begin{abstract}
+
+Short-range magnetic correlations define commensurate plateaus.
+
+\end{abstract}
+\maketitle
+\section{Introduction}
+Two-column introduction paragraph on page one.
+\end{document}
+"#;
+        let mut eng1 = IncrementalEngine::new(&vfs);
+        let r1 = eng1.compile_cold(standard_order, &vfs);
+        assert!(
+            r1.diagnostics
+                .iter()
+                .all(|d| d.severity != ferritex_vm::Severity::Error),
+            "diags: {:?}",
+            r1.diagnostics
+        );
+        assert_eq!(eng1.pages().len(), 1);
+        let p1_text: String = eng1.pages()[0]
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(p1_text.contains("Metastable"), "p1_text={p1_text}");
+        assert!(p1_text.contains("commensurate"), "abstract missing: {p1_text}");
+        assert!(p1_text.contains("INTRODUCTION"), "section missing on p1: {p1_text}");
+
+        // Case 2: Non-standard fallback where `\begin{abstract}` is placed AFTER `\maketitle`.
+        let post_maketitle = br#"\documentclass[reprint,aps,prd]{revtex4-2}
+\begin{document}
+\title{Post-Maketitle Abstract Fallback}
+\author{A. Author}
+\affiliation{Institute of Physics}
+\maketitle
+\begin{abstract}
+Fallback abstract placed after maketitle still renders cleanly.
+\end{abstract}
+\section{Introduction}
+Body text after fallback abstract.
+\end{document}
+"#;
+        let mut eng2 = IncrementalEngine::new(&vfs);
+        let r2 = eng2.compile_cold(post_maketitle, &vfs);
+        assert!(
+            r2.diagnostics
+                .iter()
+                .all(|d| d.severity != ferritex_vm::Severity::Error),
+            "diags: {:?}",
+            r2.diagnostics
+        );
+        assert_eq!(eng2.pages().len(), 1);
+        let p2_text: String = eng2.pages()[0]
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            p2_text.contains("Fallback") && p2_text.contains("cleanly"),
+            "post-maketitle abstract vanished: {p2_text}"
+        );
+        assert!(p2_text.contains("INTRODUCTION"), "p2_text={p2_text}");
     }
 }
