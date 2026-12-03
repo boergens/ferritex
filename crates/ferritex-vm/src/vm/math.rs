@@ -77,6 +77,9 @@ pub(crate) struct MathState {
     bold: bool,
     /// Inside `\operatorname`: amsmath's `\newmcodes@` (`-`, `*`, `.`, `/`, `:`, `'` are text).
     opname: bool,
+    /// Minimum `Eqtb::group_level()` owned by the enclosing structural math group (so a stray
+    /// `\endgroup` inside math cannot pop the math group itself).
+    group_floor: u32,
     /// The formula is displayed (amsmath's `\if@display`).
     pub display: bool,
     pub tag: RowTag,
@@ -91,6 +94,7 @@ impl MathState {
             fam: -1,
             bold: false,
             opname: false,
+            group_floor: 0,
             display,
             tag: RowTag::Auto,
             leqno: false,
@@ -710,6 +714,39 @@ impl<'a> TexVm<'a> {
         }
     }
 
+    /// Open an `Eqtb` save-stack group for a math list (`math_shift_group`, `math_group`,
+    /// `math_left_group`, alignment cell), checking both `MAX_GROUP_LEVEL` and native stack.
+    fn enter_math_group(&mut self) -> bool {
+        if !self.enter_math_nesting() {
+            return false;
+        }
+        self.guard.math_depth -= 1;
+        if !self.eqtb.begin_group() {
+            self.overflow(
+                "grouping levels",
+                ferritex_core::eqtb::MAX_GROUP_LEVEL as usize + 1,
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Pop one math save-stack group, restoring `Eqtb` and re-inserting any `\aftergroup` tokens.
+    fn leave_math_group(&mut self) {
+        let (_, after_toks) = self.eqtb.end_group_with_aftergroup();
+        if !after_toks.is_empty() {
+            self.push_tokens(after_toks);
+        }
+    }
+
+    /// Unwind `Eqtb` groups back to `base_level` (cleaning up both the math structural group and
+    /// any unclosed `\begingroup` opened inside it).
+    fn unwind_math_groups(&mut self, base_level: u32) {
+        while self.eqtb.group_level() > base_level {
+            self.leave_math_group();
+        }
+    }
+
     /// `$...$`, `\(...\)` or `\ensuremath`: a formula in text style.
     pub(crate) fn scan_inline_formula(&mut self, end: MathEnd) -> MathFormula {
         let env = self.math_env();
@@ -717,9 +754,11 @@ impl<'a> TexVm<'a> {
         self.in_math = true;
         let mut st = MathState::new(false);
         let mut l = MList::default();
-        if self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if self.enter_math_group() {
+            st.group_floor = self.eqtb.group_level();
             self.scan_math_into(&mut l, &end, &mut st);
-            self.guard.math_depth -= 1;
+            self.unwind_math_groups(base_level);
         }
         self.in_math = prev;
         MathFormula {
@@ -736,10 +775,12 @@ impl<'a> TexVm<'a> {
         self.in_math = true;
         let mut st = MathState::new(false);
         let mut l = MList::default();
-        if self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if self.enter_math_group() {
+            st.group_floor = self.eqtb.group_level();
             let tok = Token::new(TokenKind::ControlSeq(cs), span);
             let _ = self.math_control_sequence(cs, tok, &mut l, &MathEnd::default(), &mut st);
-            self.guard.math_depth -= 1;
+            self.unwind_math_groups(base_level);
         }
         self.in_math = prev;
         MathFormula {
@@ -765,12 +806,30 @@ impl<'a> TexVm<'a> {
             align: multi,
             ..end
         };
-        if self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if self.enter_math_group() {
             let mut cells: Vec<Vec<MathItem>> = Vec::new();
             let mut st = MathState::new(true);
+            st.group_floor = self.eqtb.group_level();
             loop {
                 let mut l = MList::default();
-                let stop = self.scan_math_into(&mut l, &end, &mut st);
+                let stop = if multi {
+                    let cell_base = self.eqtb.group_level();
+                    if self.enter_math_group() {
+                        let prev_floor = st.group_floor;
+                        st.group_floor = self.eqtb.group_level();
+                        let (fam, bold, opname) = (st.fam, st.bold, st.opname);
+                        let s = self.scan_math_into(&mut l, &end, &mut st);
+                        (st.fam, st.bold, st.opname) = (fam, bold, opname);
+                        st.group_floor = prev_floor;
+                        self.unwind_math_groups(cell_base);
+                        s
+                    } else {
+                        MathStop::Eof
+                    }
+                } else {
+                    self.scan_math_into(&mut l, &end, &mut st)
+                };
                 cells.push(l.finish());
                 if stop == MathStop::Amp {
                     continue;
@@ -799,7 +858,7 @@ impl<'a> TexVm<'a> {
                     break;
                 }
             }
-            self.guard.math_depth -= 1;
+            self.unwind_math_groups(base_level);
         }
         self.in_math = prev;
         (rows, env)
@@ -899,18 +958,22 @@ impl<'a> TexVm<'a> {
         }
     }
 
-    /// A math group `{...}` (the `{` has been read): its items, with `\fam` restored after.
+    /// A math group `{...}` (the `{` has been read): its items, with `Eqtb` and `\fam` restored after.
     fn scan_math_group(&mut self, st: &mut MathState) -> Vec<MathItem> {
-        if !self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if !self.enter_math_group() {
             return Vec::new();
         }
+        let prev_floor = st.group_floor;
+        st.group_floor = self.eqtb.group_level();
         let (fam, bold, opname) = (st.fam, st.bold, st.opname);
         let mut l = MList::default();
         self.scan_math_into(&mut l, &MathEnd::group(), st);
         st.fam = fam;
         st.bold = bold;
         st.opname = opname;
-        self.guard.math_depth -= 1;
+        st.group_floor = prev_floor;
+        self.unwind_math_groups(base_level);
         l.finish()
     }
 
@@ -1162,9 +1225,12 @@ impl<'a> TexVm<'a> {
 
     /// `\left`: the list up to the matching `\right`, as an Inner noad (§1191).
     fn math_left(&mut self, d: Delimiter, st: &mut MathState, span: SourceSpan) -> MathItem {
-        if !self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if !self.enter_math_group() {
             return empty_ord(span);
         }
+        let prev_floor = st.group_floor;
+        st.group_floor = self.eqtb.group_level();
         let (f, bold, opname) = (st.fam, st.bold, st.opname);
         let mut l = MList::default();
         l.noad(NoadKind::Left(d), MathField::Empty, span);
@@ -1176,7 +1242,8 @@ impl<'a> TexVm<'a> {
         st.fam = f;
         st.bold = bold;
         st.opname = opname;
-        self.guard.math_depth -= 1;
+        st.group_floor = prev_floor;
+        self.unwind_math_groups(base_level);
         let (rd, rspan) = match stop {
             MathStop::Right(rd, rs) => (rd, rs),
             _ => {
@@ -1240,22 +1307,532 @@ impl<'a> TexVm<'a> {
         l.noad(NoadKind::Op(limits), collapse_field(items), span);
     }
 
-    /// Text in math (`\text`, `\mbox`, ...) in the current text font, or in `style` of it.
-    fn math_text_item(&mut self, scales: bool, style: Option<FontStyle>, span: SourceSpan) -> MathItem {
-        let text = self.read_braced_or_word_text();
-        let mut font = self.eqtb.font();
-        if let Some(s) = style {
-            font = FontKey::styled(s, font.size_sp);
+    /// Consume optional `to <dimen>` or `spread <dimen>` before `\hbox`/`\vbox`/`\vtop` in math.
+    fn consume_optional_box_spec(&mut self) {
+        if self.try_consume_keyword("to") || self.try_consume_keyword("spread") {
+            let _ = self.read_stream_dimen();
         }
-        MathItem::noad(
-            NoadKind::Ord,
-            MathField::Text(Box::new(MathText {
-                text,
-                font,
-                scales_with_style: scales,
-            })),
-            span,
-        )
+    }
+
+    /// Read a balanced `{...}` (or single non-space token) without expanding inside `{...}`.
+    fn read_raw_box_or_word_tokens(&mut self) -> Vec<Token> {
+        while let Some(tok) = self.next_expanded_token() {
+            match tok.kind {
+                TokenKind::Char {
+                    cat: CatCode::Space,
+                    ..
+                } => continue,
+                _ if self.is_begin_group_token(&tok) => {
+                    return self.read_balanced_group_already_opened_general();
+                }
+                _ => return vec![tok],
+            }
+        }
+        Vec::new()
+    }
+
+    /// Text in math (`\text`, `\mbox`, `\hbox`, ...) in the current text font, or in `style` of
+    /// it. Runs inside its own `Eqtb` group in horizontal mode (`in_math = false`), so font/size
+    /// declarations (`\tiny`, `\bf`, `\fontsize`, ...) take effect on the text box and never leak
+    /// out into the surrounding formula or paragraph.
+    fn math_text_item(&mut self, scales: bool, style: Option<FontStyle>, span: SourceSpan) -> MathItem {
+        let raw_toks = self.read_raw_box_or_word_tokens();
+        let base_level = self.eqtb.group_level();
+        if !self.enter_math_group() {
+            return empty_ord(span);
+        }
+        let prev_math = self.in_math;
+        let prev_hmode = self.in_hmode_hint;
+        self.in_math = false;
+        self.in_hmode_hint = true;
+
+        let initial_font = self.eqtb.font();
+        if let Some(s) = style {
+            self.eqtb
+                .set_font(FontKey::styled(s, initial_font.size_sp), false);
+        }
+        let outer_math_sizes = latex_math_sizes(initial_font.size_sp);
+
+        let outer_stack = std::mem::take(&mut self.input_stack);
+        let outer_input_tokens = std::mem::replace(&mut self.guard.input_tokens, 0);
+        self.push_tokens(raw_toks);
+
+        let mut segments: Vec<MathItem> = Vec::new();
+        let mut buf = String::new();
+        let mut size_explicit = false;
+        let mut group_stack: Vec<bool> = Vec::new();
+
+        let flush_buf = |buf: &mut String,
+                         font: FontKey,
+                         size_explicit: bool,
+                         segments: &mut Vec<MathItem>| {
+            if buf.is_empty() {
+                return;
+            }
+            let text = std::mem::take(buf);
+            segments.push(MathItem::noad(
+                NoadKind::Ord,
+                MathField::Text(Box::new(MathText {
+                    text,
+                    font,
+                    scales_with_style: scales && !size_explicit,
+                })),
+                span,
+            ));
+        };
+
+        while let Some(tok) = self.next_expanded_token() {
+            if self.dont_expand {
+                continue;
+            }
+            match tok.kind {
+                TokenKind::Char { ch, cat } => match cat {
+                    CatCode::BeginGroup => {
+                        flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                        group_stack.push(size_explicit);
+                        let _ = self.enter_math_group();
+                    }
+                    CatCode::EndGroup => {
+                        flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                        if let Some(prev_exp) = group_stack.pop() {
+                            size_explicit = prev_exp;
+                            if self.eqtb.group_level() > base_level + 1 {
+                                self.leave_math_group();
+                            }
+                        }
+                    }
+                    CatCode::MathShift => {
+                        flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                        let mut double = false;
+                        if let Some(t2) = self.next_raw_token() {
+                            if matches!(
+                                t2.kind,
+                                TokenKind::Char {
+                                    cat: CatCode::MathShift,
+                                    ..
+                                }
+                            ) {
+                                double = true;
+                            } else {
+                                self.back_input(t2);
+                            }
+                        }
+                        let formula = self.scan_inline_formula(MathEnd {
+                            shift: true,
+                            double,
+                            ..Default::default()
+                        });
+                        if !formula.list.is_empty() {
+                            let mut inner = Vec::with_capacity(formula.list.len() + 1);
+                            if size_explicit {
+                                let cur_sz = self.eqtb.font().size_sp;
+                                let mstyle = if cur_sz <= outer_math_sizes[2] {
+                                    MathStyleCmd::ScriptScript
+                                } else if cur_sz <= outer_math_sizes[1] {
+                                    MathStyleCmd::Script
+                                } else {
+                                    MathStyleCmd::Text
+                                };
+                                inner.push(MathItem::Style(mstyle));
+                            } else if !scales {
+                                inner.push(MathItem::Style(MathStyleCmd::Text));
+                            }
+                            inner.extend(formula.list);
+                            segments.push(MathItem::noad(
+                                NoadKind::Ord,
+                                MathField::List(inner),
+                                tok.span,
+                            ));
+                        }
+                    }
+                    CatCode::Space => buf.push(' '),
+                    CatCode::Active if ch == '~' => buf.push(' '),
+                    _ => buf.push(ch),
+                },
+                TokenKind::ControlSeq(id) => {
+                    let raw_name = self.interner.resolve(id).to_string();
+                    let binding = self.eqtb.cs(id);
+                    let prim_opt = match binding {
+                        CsBinding::Primitive(p) => PrimId::from_u16(p),
+                        _ => None,
+                    };
+                    match raw_name.as_str() {
+                        "'" | "`" | "\"" | "^" | "~" | "=" | "H" | "v" | "u" | "c" | "."
+                        | "d" | "b" | "k" | "r" | "t"
+                            if matches!(prim_opt, Some(PrimId::LatexAccent) | None) =>
+                        {
+                            let base = self.read_braced_or_word_text();
+                            let base_ch = base.chars().next().unwrap_or(' ');
+                            buf.push(apply_latex_accent(&raw_name, base_ch));
+                            continue;
+                        }
+                        "hspace" => {
+                            flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                            let _ = self.consume_optional_star();
+                            let arg = self.read_braced_or_word_text();
+                            let g = self.parse_glue_from_str(&arg);
+                            segments.push(MathItem::Glue {
+                                spec: g,
+                                kind: MathGlueKind::Normal,
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    match binding {
+                        CsBinding::FontDef(slot) => {
+                            flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                            let global = self.take_global_flag();
+                            let fk = self.fonts.slot_font_key(slot);
+                            self.eqtb.set_font(fk, global);
+                            self.flush_after_assignment();
+                            size_explicit = true;
+                        }
+                        CsBinding::CountDef(idx) => {
+                            let global = self.take_global_flag();
+                            self.assign_register(Level::Int, idx as usize, global);
+                        }
+                        CsBinding::DimenDef(idx) => {
+                            let global = self.take_global_flag();
+                            self.assign_register(Level::Dimen, idx as usize, global);
+                        }
+                        CsBinding::SkipDef(idx) => {
+                            let global = self.take_global_flag();
+                            self.assign_register(Level::Glue, idx as usize, global);
+                        }
+                        CsBinding::MuskipDef(idx) => {
+                            let global = self.take_global_flag();
+                            self.assign_register(Level::Mu, idx as usize, global);
+                        }
+                        CsBinding::ToksDef(idx) => {
+                            let global = self.take_global_flag();
+                            self.assign_toks(idx as usize, global);
+                        }
+                        CsBinding::Primitive(p) => match PrimId::from_u16(p) {
+                            Some(
+                                prim @ (PrimId::SizeTiny
+                                | PrimId::SizeScript
+                                | PrimId::SizeFootnote
+                                | PrimId::SizeSmall
+                                | PrimId::SizeNormal
+                                | PrimId::SizeLarge1
+                                | PrimId::SizeLarge2
+                                | PrimId::SizeLarge3
+                                | PrimId::SizeHuge1
+                                | PrimId::SizeHuge2),
+                            ) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let _ = self.dispatch_primitive(prim, id, tok.span);
+                                size_explicit = true;
+                            }
+                            Some(
+                                prim @ (PrimId::SwitchBf
+                                | PrimId::SwitchIt
+                                | PrimId::SwitchTt
+                                | PrimId::SwitchRm
+                                | PrimId::TextBf
+                                | PrimId::TextIt
+                                | PrimId::Emph
+                                | PrimId::TextTt
+                                | PrimId::TextRm
+                                | PrimId::TextColor
+                                | PrimId::Color
+                                | PrimId::TextWrapPass
+                                | PrimId::NfssFontCmd
+                                | PrimId::Wave3FontTextCmd),
+                            ) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let prev_sz = self.eqtb.font().size_sp;
+                                if let Some(StomachCommand::Char { ch, .. }) =
+                                    self.dispatch_primitive(prim, id, tok.span)
+                                {
+                                    buf.push(ch);
+                                }
+                                if self.eqtb.font().size_sp != prev_sz {
+                                    size_explicit = true;
+                                }
+                            }
+                            Some(PrimId::BeginGroup) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                group_stack.push(size_explicit);
+                                let _ = self.enter_math_group();
+                            }
+                            Some(PrimId::EndGroup | PrimId::DeferredEndGroup) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                if let Some(prev_exp) = group_stack.pop() {
+                                    size_explicit = prev_exp;
+                                    if self.eqtb.group_level() > base_level + 1 {
+                                        self.leave_math_group();
+                                    }
+                                }
+                            }
+                            Some(PrimId::MaybeItalicCorrection) => {}
+                            Some(PrimId::Hskip) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let g = self.read_stream_glue();
+                                segments.push(MathItem::Glue {
+                                    spec: g,
+                                    kind: MathGlueKind::Normal,
+                                });
+                            }
+                            Some(PrimId::Kern) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let w = self.read_stream_dimen();
+                                segments.push(MathItem::Kern {
+                                    width: w,
+                                    mu: false,
+                                });
+                            }
+                            Some(PrimId::OpenInlineMath) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let formula = self.scan_inline_formula(MathEnd {
+                                    paren: true,
+                                    ..Default::default()
+                                });
+                                if !formula.list.is_empty() {
+                                    segments.push(MathItem::noad(
+                                        NoadKind::Ord,
+                                        MathField::List(formula.list),
+                                        tok.span,
+                                    ));
+                                }
+                            }
+                            Some(PrimId::Hbox | PrimId::Vbox | PrimId::Vtop | PrimId::Vcenter) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                self.consume_optional_box_spec();
+                                let item = self.math_text_item(false, None, tok.span);
+                                segments.push(item);
+                            }
+                            Some(
+                                prim @ (PrimId::SetBox
+                                | PrimId::Raise
+                                | PrimId::Lower
+                                | PrimId::MoveLeft
+                                | PrimId::MoveRight
+                                | PrimId::Shipout),
+                            ) => {
+                                flush_buf(&mut buf, self.eqtb.font(), size_explicit, &mut segments);
+                                let mut sub = MList::default();
+                                let mut sub_st = MathState::new(false);
+                                sub_st.group_floor = self.eqtb.group_level();
+                                self.math_box_primitive(prim, &mut sub, &mut sub_st, tok.span);
+                                segments.extend(sub.finish());
+                            }
+                            Some(
+                                PrimId::OpenDisplayMath
+                                | PrimId::MathOnly
+                                | PrimId::PhysicsMathMacro
+                                | PrimId::NativeMathCmd
+                                | PrimId::SiNum
+                                | PrimId::SiUnit
+                                | PrimId::SiQty,
+                            ) => {
+                                let plain = self.tokens_to_plain_text(&[tok]);
+                                buf.push_str(&plain);
+                            }
+                            Some(prim) => {
+                                let plain = self.tokens_to_plain_text(&[tok]);
+                                if !plain.is_empty() {
+                                    buf.push_str(&plain);
+                                } else if let Some(StomachCommand::Char { ch, .. }) =
+                                    self.dispatch_primitive(prim, id, tok.span)
+                                {
+                                    buf.push(ch);
+                                }
+                            }
+                            None => {}
+                        },
+                        _ => {
+                            let plain = self.tokens_to_plain_text(&[tok]);
+                            buf.push_str(&plain);
+                        }
+                    }
+                }
+                TokenKind::ParamSlot(_) => {}
+            }
+        }
+
+        let final_font = self.eqtb.font();
+        flush_buf(&mut buf, final_font, size_explicit, &mut segments);
+
+        // Unwind any unclosed inner groups before restoring `outer_stack`, then pop the box's
+        // own group so `\aftergroup` on the box itself lands in `outer_stack`.
+        while self.eqtb.group_level() > base_level + 1 {
+            let _ = self.eqtb.end_group();
+        }
+        while self.pop_frame().is_some() {}
+        if self.guard.stop.is_none() {
+            self.input_stack = outer_stack;
+            self.guard.input_tokens = outer_input_tokens;
+        }
+        self.in_math = prev_math;
+        self.in_hmode_hint = prev_hmode;
+        self.unwind_math_groups(base_level);
+
+        match segments.len() {
+            0 => MathItem::noad(
+                NoadKind::Ord,
+                MathField::Text(Box::new(MathText {
+                    text: String::new(),
+                    font: final_font,
+                    scales_with_style: scales && !size_explicit,
+                })),
+                span,
+            ),
+            1 => segments.pop().unwrap(),
+            _ => MathItem::noad(NoadKind::Ord, MathField::List(segments), span),
+        }
+    }
+
+    /// Handle box-opening primitives (`\setbox`, `\hbox`, `\vbox`, `\vtop`, `\raise`, `\lower`,
+    /// `\moveleft`, `\moveright`, `\shipout`) inside math mode without pushing an unclosed
+    /// `OpenBox` onto `self.box_nest`.
+    fn math_box_primitive(
+        &mut self,
+        prim: PrimId,
+        l: &mut MList,
+        st: &mut MathState,
+        span: SourceSpan,
+    ) {
+        match prim {
+            PrimId::Hbox | PrimId::Vbox | PrimId::Vtop => {
+                self.consume_optional_box_spec();
+                let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            PrimId::Vcenter => {
+                self.consume_optional_box_spec();
+                self.math_comp(NoadKind::VCenter, l, st, span);
+            }
+            PrimId::Raise | PrimId::Lower | PrimId::MoveLeft | PrimId::MoveRight => {
+                let _amount = self.read_stream_dimen();
+                let pname = match prim {
+                    PrimId::Raise => "raise",
+                    PrimId::Lower => "lower",
+                    PrimId::MoveLeft => "moveleft",
+                    _ => "moveright",
+                };
+                self.approximate(span, format!("math: \\{pname} shift dropped"));
+                while let Some(tok) = self.next_expanded_token() {
+                    match tok.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        } => continue,
+                        TokenKind::ControlSeq(cid) => match self.eqtb.cs(cid) {
+                            CsBinding::Primitive(p) => match PrimId::from_u16(p) {
+                                Some(PrimId::Relax) => continue,
+                                Some(PrimId::Hbox | PrimId::Vbox | PrimId::Vtop) => {
+                                    self.consume_optional_box_spec();
+                                    let item = self.math_text_item(false, None, tok.span);
+                                    l.push(item);
+                                    break;
+                                }
+                                Some(PrimId::Vcenter) => {
+                                    self.consume_optional_box_spec();
+                                    self.math_comp(NoadKind::VCenter, l, st, tok.span);
+                                    break;
+                                }
+                                Some(PrimId::BoxUse | PrimId::CopyBox) => {
+                                    let idx = self.scan_register_num();
+                                    if let Some(b) = self.eqtb.box_reg(idx).cloned() {
+                                        if PrimId::from_u16(p) == Some(PrimId::BoxUse) {
+                                            self.eqtb.replace_box_reg_in_place(idx, None);
+                                        }
+                                        l.push(self.text_item_from(b.plain_text.clone(), tok.span));
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    self.back_input(tok);
+                                    break;
+                                }
+                            },
+                            _ => {
+                                self.back_input(tok);
+                                break;
+                            }
+                        },
+                        _ => {
+                            self.back_input(tok);
+                            break;
+                        }
+                    }
+                }
+            }
+            PrimId::SetBox | PrimId::Shipout => {
+                let (global, reg_opt) = if prim == PrimId::SetBox {
+                    let g = self.take_global_flag();
+                    let idx = self.scan_register_num();
+                    self.consume_optional_equals();
+                    (g, Some(idx))
+                } else {
+                    (false, None)
+                };
+                while let Some(tok) = self.next_expanded_token() {
+                    match tok.kind {
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        } => continue,
+                        TokenKind::ControlSeq(cid) => match self.eqtb.cs(cid) {
+                            CsBinding::Primitive(p) => match PrimId::from_u16(p) {
+                                Some(PrimId::Relax) => continue,
+                                Some(
+                                    bprim @ (PrimId::Hbox
+                                    | PrimId::Vbox
+                                    | PrimId::Vtop
+                                    | PrimId::Vcenter),
+                                ) => {
+                                    self.consume_optional_box_spec();
+                                    let raw = self.read_raw_box_or_word_tokens();
+                                    let plain = self.tokens_to_plain_text(&raw);
+                                    if let Some(idx) = reg_opt {
+                                        let data = BoxRegData {
+                                            is_vbox: bprim != PrimId::Hbox,
+                                            width: Scaled::ZERO,
+                                            height: Scaled::ZERO,
+                                            depth: Scaled::ZERO,
+                                            tokens: raw,
+                                            plain_text: plain,
+                                            material: None,
+                                        };
+                                        self.eqtb.set_box_reg(idx, Some(Arc::new(data)), global);
+                                        self.flush_after_assignment();
+                                    }
+                                    break;
+                                }
+                                Some(PrimId::BoxUse | PrimId::CopyBox) => {
+                                    let src_idx = self.scan_register_num();
+                                    let data = self.eqtb.box_reg(src_idx).cloned();
+                                    if PrimId::from_u16(p) == Some(PrimId::BoxUse) {
+                                        self.eqtb.replace_box_reg_in_place(src_idx, None);
+                                    }
+                                    if let Some(idx) = reg_opt {
+                                        self.eqtb.set_box_reg(idx, data, global);
+                                        self.flush_after_assignment();
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    self.back_input(tok);
+                                    break;
+                                }
+                            },
+                            _ => {
+                                self.back_input(tok);
+                                break;
+                            }
+                        },
+                        _ => {
+                            self.back_input(tok);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `\begin{...}` of an environment inside a formula.
@@ -1382,9 +1959,12 @@ impl<'a> TexVm<'a> {
     /// Rows and cells of an alignment inside a formula, up to `\end{env}` (or `}` for
     /// `\substack`).
     fn scan_math_rows(&mut self, env: Option<String>, st: &mut MathState) -> Vec<Vec<Vec<MathItem>>> {
-        if !self.enter_math_nesting() {
+        let base_level = self.eqtb.group_level();
+        if !self.enter_math_group() {
             return Vec::new();
         }
+        let outer_floor = st.group_floor;
+        st.group_floor = self.eqtb.group_level();
         let brace = env.is_none();
         let end = MathEnd {
             align: true,
@@ -1394,10 +1974,21 @@ impl<'a> TexVm<'a> {
         };
         let mut rows: Vec<Vec<Vec<MathItem>>> = Vec::new();
         let mut cells: Vec<Vec<MathItem>> = Vec::new();
-        let (f, bold) = (st.fam, st.bold);
+        let (f, bold, opname) = (st.fam, st.bold, st.opname);
         loop {
             let mut l = MList::default();
-            let stop = self.scan_math_into(&mut l, &end, st);
+            let cell_base = self.eqtb.group_level();
+            let stop = if self.enter_math_group() {
+                let prev_floor = st.group_floor;
+                st.group_floor = self.eqtb.group_level();
+                let s = self.scan_math_into(&mut l, &end, st);
+                (st.fam, st.bold, st.opname) = (f, bold, opname);
+                st.group_floor = prev_floor;
+                self.unwind_math_groups(cell_base);
+                s
+            } else {
+                MathStop::Eof
+            };
             cells.push(l.finish());
             match stop {
                 MathStop::Amp => continue,
@@ -1410,9 +2001,9 @@ impl<'a> TexVm<'a> {
                 }
             }
         }
-        st.fam = f;
-        st.bold = bold;
-        self.guard.math_depth -= 1;
+        (st.fam, st.bold, st.opname) = (f, bold, opname);
+        st.group_floor = outer_floor;
+        self.unwind_math_groups(base_level);
         rows
     }
 
@@ -1569,7 +2160,13 @@ impl<'a> TexVm<'a> {
                 }
                 return None;
             }
-            CsBinding::FontDef(_) => return None,
+            CsBinding::FontDef(slot) => {
+                let global = self.take_global_flag();
+                let fk = self.fonts.slot_font_key(slot);
+                self.eqtb.set_font(fk, global);
+                self.flush_after_assignment();
+                return None;
+            }
             _ => {}
         }
         // If `id` was `\let`-aliased to a registered primitive (e.g. `\let\euclnorm\norm`),
@@ -2178,8 +2775,12 @@ impl<'a> TexVm<'a> {
                 }
             }
             // ---- text ----
-            "text" | "textrm" | "textup" | "textnormal" | "textmd" | "intertext" | "shortintertext" => {
+            "text" | "intertext" | "shortintertext" => {
                 let item = self.math_text_item(ams, None, span);
+                l.push(item);
+            }
+            "textrm" | "textup" | "textnormal" | "textmd" => {
+                let item = self.math_text_item(ams, Some(FontStyle::Roman), span);
                 l.push(item);
             }
             "textit" | "emph" | "textsl" => {
@@ -2194,7 +2795,12 @@ impl<'a> TexVm<'a> {
                 let item = self.math_text_item(ams, Some(FontStyle::Typewriter), span);
                 l.push(item);
             }
-            "mbox" | "hbox" | "fbox" | "textsc" | "textsf" => {
+            "hbox" | "vbox" | "vtop" => {
+                self.consume_optional_box_spec();
+                let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            "mbox" | "fbox" | "textsc" | "textsf" => {
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
@@ -3047,6 +3653,26 @@ impl<'a> TexVm<'a> {
                     CsBinding::Undefined => {
                         self.report(Severity::Error, span, format!("Undefined control sequence \\{name}"));
                     }
+                    CsBinding::CountDef(idx) => {
+                        let global = self.take_global_flag();
+                        self.assign_register(Level::Int, idx as usize, global);
+                    }
+                    CsBinding::DimenDef(idx) => {
+                        let global = self.take_global_flag();
+                        self.assign_register(Level::Dimen, idx as usize, global);
+                    }
+                    CsBinding::SkipDef(idx) => {
+                        let global = self.take_global_flag();
+                        self.assign_register(Level::Glue, idx as usize, global);
+                    }
+                    CsBinding::MuskipDef(idx) => {
+                        let global = self.take_global_flag();
+                        self.assign_register(Level::Mu, idx as usize, global);
+                    }
+                    CsBinding::ToksDef(idx) => {
+                        let global = self.take_global_flag();
+                        self.assign_toks(idx as usize, global);
+                    }
                     CsBinding::Primitive(p) => match PrimId::from_u16(p) {
                         Some(PrimId::MathOnly) => self.report(
                             Severity::Warning,
@@ -3061,6 +3687,52 @@ impl<'a> TexVm<'a> {
                             | PrimId::SiQty,
                         ) => {
                             // Never re-enter `math_command_as_formula` from inside math mode.
+                        }
+                        Some(
+                            prim @ (PrimId::SizeTiny
+                            | PrimId::SizeScript
+                            | PrimId::SizeFootnote
+                            | PrimId::SizeSmall
+                            | PrimId::SizeNormal
+                            | PrimId::SizeLarge1
+                            | PrimId::SizeLarge2
+                            | PrimId::SizeLarge3
+                            | PrimId::SizeHuge1
+                            | PrimId::SizeHuge2),
+                        ) => {
+                            // latex.ltx `\@nomath`: warn and apply in the current group so
+                            // `${\tiny \mbox{...}}$` sees the size while math glyphs keep their
+                            // math-family sizes and the outer text font is restored on group end.
+                            self.report(
+                                Severity::Warning,
+                                span,
+                                format!("Command \\{raw_name} invalid in math mode"),
+                            );
+                            let prev = self.in_math;
+                            let _ = self.dispatch_primitive(prim, id, span);
+                            self.in_math = prev;
+                        }
+                        Some(PrimId::BeginGroup) => {
+                            self.open_group();
+                        }
+                        Some(PrimId::EndGroup | PrimId::DeferredEndGroup) => {
+                            if self.eqtb.group_level() > st.group_floor {
+                                self.leave_math_group();
+                            }
+                        }
+                        Some(
+                            prim @ (PrimId::SetBox
+                            | PrimId::Hbox
+                            | PrimId::Vbox
+                            | PrimId::Vtop
+                            | PrimId::Vcenter
+                            | PrimId::Raise
+                            | PrimId::Lower
+                            | PrimId::MoveLeft
+                            | PrimId::MoveRight
+                            | PrimId::Shipout),
+                        ) => {
+                            self.math_box_primitive(prim, l, st, span);
                         }
                         Some(prim) => {
                             // An assignment or other command with no math meaning: carry it
@@ -3774,6 +4446,138 @@ impl OrDefault for GlueSpec {
             d
         } else {
             self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ferritex_core::eqtb::{Eqtb, FontStyle, MacroArena, SkipReg};
+    use ferritex_core::interner::SymbolInterner;
+    use ferritex_core::scaled::Scaled;
+    use ferritex_core::HyphenationDict;
+    use ferritex_fonts::FontSystem;
+    use ferritex_vfs::MemoryVfs;
+
+    use crate::vm::{Severity, StomachCommand, TexVm};
+
+    #[test]
+    fn math_size_switches_do_not_leak_font_or_baselineskip_from_eqtb() {
+        let vfs = MemoryVfs::new();
+        let eqtb = Eqtb::new();
+        let mut interner = SymbolInterner::new();
+        let mut macros = MacroArena::new();
+        let mut fonts = FontSystem::load_from_vfs(&vfs);
+        let mut hyphen = HyphenationDict::new();
+
+        let src = br#"\documentclass[11pt]{article}
+\usepackage{amsmath}
+\newcommand\lsim{\mathrel{\rlap{\lower4pt\hbox{\hskip1pt$\sim$}}\raise1pt\hbox{$<$}}}
+\begin{document}
+\count0=7
+\def\outerval{OUTER}
+BEFORE
+$d_{{\rm {\tiny fl}}}$
+MID1
+\begin{equation}
+\ddot{d}_{{\rm {\tiny fl}}}-c^{2}_{\gamma}\nabla^{2}d_{{\rm {\tiny fl}}}=\nabla^{2}\Phi_{+}\,.
+\end{equation}
+MID2
+\begin{align}
+\count0=99 x_{{\tiny 0}} &= 1 + \the\count0 \\
+y &= \the\count0
+\end{align}
+MID3
+$\text{\tiny tiny text}$
+MID4
+$\left( \count0=55 \def\outerval{INNER} x \right)$
+MID5:\the\count0:\outerval:$\Delta z \lsim 0.1$
+AFTER
+\end{document}
+"#;
+
+        let mut vm = TexVm::new(eqtb, &mut interner, &mut macros, &mut fonts, &mut hyphen, &vfs);
+        vm.mount_main_source(Arc::from(&src[..]), 0, 1);
+
+        let expected_size = Scaled::from_pt_f64(10.95);
+        let expected_bls = Scaled::from_pt_f64(13.6);
+        let mut body_chars: Vec<(char, Scaled, FontStyle, Scaled, u32)> = Vec::new();
+        let mut out_text = String::new();
+
+        while let Some(cmd) = vm.next_stomach_command() {
+            match cmd {
+                StomachCommand::Char { ch, font, .. } => {
+                    out_text.push(ch);
+                    body_chars.push((
+                        ch,
+                        font.size_sp,
+                        font.style,
+                        vm.eqtb.skip(SkipReg::BASELINESKIP).width,
+                        vm.eqtb.group_level(),
+                    ));
+                }
+                StomachCommand::EndDocument => break,
+                _ => {}
+            }
+        }
+
+        let errors: Vec<_> = vm
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected VM errors: {errors:?}");
+
+        // `\tiny` directly in math mode (4 occurrences: 1 inline, 2 in equation, 1 in align)
+        // emits a LaTeX font warning, whereas `\text{\tiny tiny text}` is in text mode (no warning).
+        let tiny_warnings = vm
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.severity == Severity::Warning
+                    && d.message == "Command \\tiny invalid in math mode"
+            })
+            .count();
+        assert_eq!(
+            tiny_warnings, 4,
+            "expected 4 math-mode \\tiny warnings, got {tiny_warnings}: {:?}",
+            vm.diagnostics
+        );
+
+        assert!(
+            out_text.contains("BEFORE")
+                && out_text.contains("MID1")
+                && out_text.contains("MID2")
+                && out_text.contains("MID3")
+                && out_text.contains("MID4")
+                && out_text.contains("MID5:7:OUTER:")
+                && out_text.contains("AFTER"),
+            "unexpected body text output: {out_text}"
+        );
+
+        let base_group = body_chars[0].4;
+        for &(ch, sz, style, bls, glvl) in &body_chars {
+            assert_eq!(
+                sz, expected_size,
+                "body char '{ch}' font size leaked: got {}pt, expected 10.95pt",
+                sz.to_pt_f64()
+            );
+            assert_eq!(
+                style,
+                FontStyle::Roman,
+                "body char '{ch}' font style leaked: got {style:?}"
+            );
+            assert_eq!(
+                bls, expected_bls,
+                "body char '{ch}' baselineskip leaked: got {}pt, expected 13.6pt",
+                bls.to_pt_f64()
+            );
+            assert_eq!(
+                glvl, base_group,
+                "Eqtb group_level drifted at body char '{ch}': got {glvl}, expected {base_group}"
+            );
         }
     }
 }
