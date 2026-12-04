@@ -63,27 +63,28 @@ Pages matched exactly in 3/10 (19/20 on the tuned `problematic-20` set). Root ca
   `paragraphs.rs`, table auto-shrink in `engine/tables.rs`). The 2,491-paper corpus has only
   2016-2020 papers.
 
-### 1b. Pure-LaTeX experiment (`ferritex initex pdflatex.ini --pure`)
+### 1b. Pure LaTeX / TeX mode (`ferritex initex <ini> --pure`)
 
-`--pure` dumps a format (`<name>+pure`) without the native LaTeX layer, so latex.ltx and the real
-class/package files run. A plain article runs real `article.cls` (citations print `[?]` as in LaTeX)
-but the 10 papers give 2-196 errors each. What blocks it, in order:
+`--pure` dumps a format (`<name>+pure`) without the native LaTeX layer and with pdfTeX's
+INITEX parameter values, and sets `CountReg::TEX_OUTPUT_ROUTINE`: pages are then made by TeX's
+own page builder and `\output` (`crates/ferritex-layout/src/engine/tex_output.rs`), not by
+the native page builder. Status 2026-12-04:
 
-1. **No TeX output routine.** `\shipout` builds and discards its box (`BoxContext::Discard`),
-   `\output` is never fired; pages, floats, footnotes and columns are decided by the native page
-   builder. `\insert` works only for class 254 (turned into a native footnote), `\vsplit` is not
-   implemented, `\vadjust` is set inline. Box registers hold tokens/plain text with optional layout
-   material. Needed: tex.web §980-1028 (page builder with `\insert` classes, `fire_up`), real node
-   lists in box registers, `\vsplit`, `\unvbox` of page material.
-2. **Math is parsed natively, not executed in math mode:** most pure-mode errors are
-   "invalid in math mode" / "allowed only in math mode" / "Missing $ inserted".
-3. Smaller: `tabular` (`\halign` inside `\vcenter`) prints nothing; `trivlist`/`center` gives
-   "missing \item"; empty documents ship 4 pages.
-
-Pure-mode typesetting time is 0.65-2.0 s per paper with errors (pdflatex body: 0.1-1.4 s), so the
-interpreter also needs the fast-path work before it is competitive.
-
-Live demo: <https://ferritex-live.pages.dev> (WebAssembly; see `demo/README.md`).
+- Done: build_page/fire_up/`\box255`/`\outputpenalty`/dead cycles/`\end` (§980-1028, §1054,
+  §1100), `\shipout` (§638), faithful `vpack` (§668), `\vsplit` (§968-977), box registers that
+  keep their lists (`\unvbox`, `\unhbox`), deferred `\write` whatsits (§1341, §1366),
+  `\prevdepth` assignments, global `\deadcycles`/`\insertpenalties`/`\pagegoal`...
+- Measured: plain TeX (`\input pdftexconfig \input plain` as `--pure`) on 55 GPL paragraphs:
+  2718/2718 words at pdftex's positions, same 4 pages. A one-paragraph article with real
+  latex.ltx + article.cls: identical to pdflatex (incl. the page number).
+- Next blockers, in order:
+  1. **`\halign` is a native table parser** (`parse_halign_body`, `vm/dispatch.rs`), not
+     tex.web §768-812: LaTeX's `tabular`/`array`/`eqnarray`, amsmath `align`, and the author
+     block of `\maketitle` run into it (the job silently stops).
+  2. **`\insert`** (only class 254 as a native footnote) and **marks** (`\topmark` etc.).
+  3. **Math is parsed natively**, not executed in math mode ("invalid in math mode" errors).
+  4. Smaller: `trivlist`/`center` "missing `\item`"; `\leaders` dropped; `\discretionary`
+     pre/post text; incremental and parallel builds fall back to a serial cold build.
 
 ## 2. Rules that keep this project healthy
 
