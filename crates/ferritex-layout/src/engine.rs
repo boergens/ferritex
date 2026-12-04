@@ -195,6 +195,7 @@ struct StomachBuilder {
     char_run_font: FontKey,
     saved_caption_centering: Option<bool>,
     caption_start_vitems_len: Option<usize>,
+    in_ieee_table_caption: bool,
     in_spanning_header: bool,
     pending_outlines: Vec<OutlineEntry>,
     active_link: Option<(LinkTarget, Option<u32>, SourceSpan, Vec<HItem>)>,

@@ -167,6 +167,7 @@ pub enum FloatPlacement {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeferredFloat {
     pub placement: FloatPlacement,
+    pub bang: bool,
     pub spanning: bool,
     pub vitems: Vec<VItem>,
     pub natural_height: Scaled,

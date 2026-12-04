@@ -16,6 +16,7 @@ impl StomachBuilder {
             && self.active_link.is_none()
             && self.pending_outlines.is_empty()
             && !self.in_spanning_header
+            && !self.in_ieee_table_caption
             && self.saved_caption_centering.is_none()
             && self.deferred_abstract_ctx.is_none()
             && self.deferred_abstract_vitems.is_empty()
@@ -34,6 +35,7 @@ impl StomachBuilder {
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
             caption_start_vitems_len: None,
+            in_ieee_table_caption: false,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
@@ -58,6 +60,7 @@ impl StomachBuilder {
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
             caption_start_vitems_len: None,
+            in_ieee_table_caption: false,
             in_spanning_header: false,
             pending_outlines: Vec::new(),
             active_link: None,
@@ -112,11 +115,18 @@ impl StomachBuilder {
                 self.flush_paragraph(eqtb, fonts, hyphen);
             }
             StomachCommand::Char {
-                ch,
-                font,
+                mut ch,
+                mut font,
                 color_rgba,
                 span,
             } => {
+                if self.in_ieee_table_caption
+                    && ch.is_ascii_lowercase()
+                    && matches!(font.style, FontStyle::Roman | FontStyle::Bold)
+                {
+                    ch = ch.to_ascii_uppercase();
+                    font.size_sp = Scaled::round_xn_over_d(font.size_sp.sp(), 800, 1000);
+                }
                 if is_combining_mark(ch) && self.try_compose_combining_char(ch, font, color_rgba, span, eqtb, fonts) {
                     return;
                 }
@@ -245,10 +255,12 @@ impl StomachBuilder {
             }
             StomachCommand::ForceLineBreak { extra_vspace, span } => {
                 if !self.hlist.is_empty() {
-                    self.hlist.push(HItem::Glue {
-                        spec: GlueSpec::hfil(),
-                        span,
-                    });
+                    if !self.carryover.centering {
+                        self.hlist.push(HItem::Glue {
+                            spec: GlueSpec::hfil(),
+                            span,
+                        });
+                    }
                     self.hlist.push(HItem::Penalty { penalty: -10_000 });
                     if extra_vspace.sp() != 0 {
                         self.hlist.push(HItem::VAdjust {
@@ -265,9 +277,7 @@ impl StomachBuilder {
             StomachCommand::NewPage { clear_page, .. } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 if clear_page {
-                    if self.carryover.has_boxes_on_page || !self.carryover.col1_vitems.is_empty() {
-                        self.force_ship_current_page(eqtb, fonts);
-                    }
+                    self.flush_all_pending_floats(true, eqtb, fonts);
                 } else {
                     // LaTeX's \newpage is \par\vfil\penalty-10000.
                     self.push_vertical_glue(GlueSpec::hfil(), true, SourceSpan::default());
@@ -840,13 +850,18 @@ impl StomachBuilder {
             StomachCommand::StartCaption { prefix, span } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+                let is_subcap = prefix.starts_with('(');
                 let is_algo = prefix.starts_with("Algorithm ")
                     || (!self.float_stack.is_empty()
                         && !prefix.starts_with("Figure ")
+                        && !prefix.starts_with("Fig.")
                         && !prefix.starts_with("Table ")
-                        && !prefix.starts_with('('));
+                        && !prefix.starts_with("TABLE ")
+                        && !is_subcap);
                 let above_pt = if is_algo {
                     3.0
+                } else if is_subcap {
+                    if self.carryover.has_boxes_on_page { 4.0 } else { 1.0 }
                 } else if self.carryover.has_boxes_on_page {
                     10.0
                 } else {
@@ -857,6 +872,7 @@ impl StomachBuilder {
                 }
                 self.saved_caption_centering = Some(self.carryover.centering);
                 self.caption_start_vitems_len = None;
+                self.in_ieee_table_caption = false;
                 self.carryover.suppress_next_indent = true;
 
                 if cls_kind == 1 && prefix.starts_with("Figure ") {
@@ -882,8 +898,9 @@ impl StomachBuilder {
                         span,
                     });
                 } else if cls_kind == 1 && prefix.starts_with("Table ") {
-                    // IEEEtran table caption: centered `TABLE I` on its own line above centered caption text.
+                    // IEEEtran table caption: centered `TABLE I` on its own line above centered 8pt small-caps caption text.
                     self.carryover.centering = true;
+                    self.in_ieee_table_caption = true;
                     let num_s = prefix.trim_start_matches("Table ").trim_end_matches(':');
                     let rom = num_s
                         .parse::<usize>()
@@ -903,10 +920,6 @@ impl StomachBuilder {
                         false,
                         None,
                     );
-                    self.hlist.push(HItem::Glue {
-                        spec: GlueSpec::hfil(),
-                        span,
-                    });
                     self.hlist.push(HItem::Penalty { penalty: -10_000 });
                 } else {
                     // article.cls \@makecaption: justified when > 1 line, centered when 1 line;
@@ -916,7 +929,11 @@ impl StomachBuilder {
                         self.caption_start_vitems_len = Some(self.carryover.pending_vitems.len());
                     }
                     let class_pt = eqtb.count(CountReg::CLASS_PT);
-                    let (cap_pt, _) = if is_algo {
+                    let std_12pt_cap = cls_kind == 0
+                        && eqtb.count(CountReg::STANDARD_CLASS) != 0
+                        && class_pt == 12
+                        && self.subfig_stack.is_empty();
+                    let (cap_pt, _) = if is_algo || std_12pt_cap {
                         latex_size_pt(class_pt, LatexSize::Normal)
                     } else {
                         latex_size_pt(class_pt, LatexSize::Footnote)
@@ -926,8 +943,12 @@ impl StomachBuilder {
                     } else {
                         prefix.as_str()
                     };
-                    let bold_fk = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt));
                     let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
+                    let bold_fk = if std_12pt_cap {
+                        rm_fk
+                    } else {
+                        FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt))
+                    };
                     for ch in disp_prefix.chars() {
                         if ch == ' ' {
                             // `\figurename\nobreakspace\thefigure`: a tie.
@@ -951,6 +972,7 @@ impl StomachBuilder {
             StomachCommand::EndCaption => {
                 let start_idx = self.caption_start_vitems_len.take();
                 self.flush_paragraph(eqtb, fonts, hyphen);
+                self.in_ieee_table_caption = false;
                 // article.cls \@makecaption: center a single-line caption box inside \hsize.
                 if let Some(s_idx) = start_idx {
                     let line_indices: Vec<usize> = (s_idx..self.carryover.pending_vitems.len())
@@ -993,11 +1015,13 @@ impl StomachBuilder {
                 if let Some(prev) = self.saved_caption_centering.take() {
                     self.carryover.centering = prev;
                 }
-                self.push_vertical_glue(
-                    GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
-                    false,
-                    SourceSpan::default(),
-                );
+                if self.subfig_stack.is_empty() {
+                    self.push_vertical_glue(
+                        GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                        false,
+                        SourceSpan::default(),
+                    );
+                }
             }
             StomachCommand::BeginFloat {
                 placement_spec,
@@ -1042,6 +1066,15 @@ impl StomachBuilder {
                 bottom_rule,
                 span,
             } => {
+                if self.float_stack.is_empty() && glue.width == Scaled::from_sp(-4242) {
+                    // `placeins.sty` `\FloatBarrier` (and `[section]{placeins}`): end paragraph
+                    // and flush pending floats only when floats are actually waiting.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    if self.has_pending_floats() {
+                        self.flush_all_pending_floats(true, eqtb, fonts);
+                    }
+                    return;
+                }
                 if let Some(&(_, _, float_w, _, _)) = self.float_stack.last() {
                     if !self.hlist.is_empty() || !self.char_run.is_empty() {
                         let cur_hs = eqtb.dimen(DimenReg::HSIZE);
@@ -1162,6 +1195,194 @@ impl StomachBuilder {
                 span,
                 ..
             } => {
+                if let Some(fv_kind) = caption
+                    .as_deref()
+                    .filter(|c| c.starts_with("\x00BVerbatim") || c.starts_with("\x00Verbatim"))
+                {
+                    let is_bverb = fv_kind.starts_with("\x00BVerbatim");
+                    let framed = fv_kind.ends_with(":frame");
+                    let tt_sz = eqtb.font().size_sp.max(Scaled::from_pt_f64(3.0));
+                    let tt_fk = FontKey::styled(FontStyle::Typewriter, tt_sz);
+                    let cur_bls = eqtb.skip(SkipReg::BASELINESKIP).width;
+                    let row_bls = if cur_bls > tt_sz {
+                        cur_bls
+                    } else {
+                        Scaled::from_sp(((tt_sz.sp() as f64) * 1.2).round() as i32)
+                    };
+                    let char_adv = fonts.glyph(tt_fk, b'a').width;
+                    let asc = fonts
+                        .glyph(tt_fk, b'A')
+                        .height
+                        .max(Scaled::from_sp(((tt_sz.sp() as f64) * 0.68).round() as i32));
+                    let desc = fonts
+                        .glyph(tt_fk, b'g')
+                        .depth
+                        .max(Scaled::from_sp(((tt_sz.sp() as f64) * 0.22).round() as i32));
+                    let color_rgba = eqtb.color_rgba();
+                    let code_lines: &[String] = if lines.is_empty() {
+                        &[String::new()]
+                    } else {
+                        &lines
+                    };
+
+                    if is_bverb {
+                        // `fancyvrb.sty` `BVerbatim`: natural-width inline box (`HItem::Box`) at
+                        // the active `\fontsize`/`\baselineskip` so `\centering` and `\fbox{...}`
+                        // measure and position the exact verbatim block without wrapping or leakage.
+                        set_space_factor(eqtb, 1000);
+                        let max_chars = code_lines
+                            .iter()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0);
+                        let inner_w = Scaled::from_sp(char_adv.sp() * (max_chars as i32));
+                        let n = code_lines.len();
+                        let inner_h =
+                            Scaled::from_sp(row_bls.sp() * ((n.saturating_sub(1)) as i32)) + asc;
+                        let inner_d = desc;
+                        let (pad, rule) = if framed {
+                            (
+                                eqtb.dimen(DimenReg::LATEX_FBOXSEP)
+                                    .max(Scaled::from_pt_f64(3.0)),
+                                eqtb.dimen(DimenReg::LATEX_FBOXRULE)
+                                    .max(Scaled::from_pt_f64(0.4)),
+                            )
+                        } else {
+                            (Scaled::ZERO, Scaled::ZERO)
+                        };
+                        let total_w = inner_w + (pad + rule) + (pad + rule);
+                        let box_h = inner_h + pad + rule;
+                        let box_d = inner_d + pad + rule;
+                        let mut elems = Vec::with_capacity(n + 4);
+                        if framed {
+                            let tot_v = box_h + box_d;
+                            elems.push(LayoutElement::Rule {
+                                x: Scaled::ZERO,
+                                top_y: -box_h,
+                                width: total_w,
+                                height: rule,
+                                color_rgba,
+                                span,
+                            });
+                            elems.push(LayoutElement::Rule {
+                                x: Scaled::ZERO,
+                                top_y: box_d - rule,
+                                width: total_w,
+                                height: rule,
+                                color_rgba,
+                                span,
+                            });
+                            elems.push(LayoutElement::Rule {
+                                x: Scaled::ZERO,
+                                top_y: -box_h,
+                                width: rule,
+                                height: tot_v,
+                                color_rgba,
+                                span,
+                            });
+                            elems.push(LayoutElement::Rule {
+                                x: total_w - rule,
+                                top_y: -box_h,
+                                width: rule,
+                                height: tot_v,
+                                color_rgba,
+                                span,
+                            });
+                        }
+                        let x0 = pad + rule;
+                        for (idx, code_ln) in code_lines.iter().enumerate() {
+                            if !code_ln.is_empty() {
+                                let base_y = -Scaled::from_sp(
+                                    row_bls.sp() * (((n - 1) - idx) as i32),
+                                );
+                                let run_w = Scaled::from_sp(
+                                    char_adv.sp() * (code_ln.chars().count() as i32),
+                                );
+                                elems.push(LayoutElement::GlyphRun {
+                                    x: x0,
+                                    baseline_y: base_y,
+                                    text: code_ln.clone(),
+                                    font: tt_fk,
+                                    width: run_w,
+                                    color_rgba,
+                                    span,
+                                });
+                            }
+                        }
+                        self.hlist.push(HItem::Box(LayoutBox {
+                            width: total_w,
+                            height: box_h,
+                            depth: box_d,
+                            elements: elems,
+                            span,
+                        }));
+                        return;
+                    }
+
+                    // `fancyvrb.sty` `Verbatim` / `LVerbatim`: full-width lines at active font size.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    let avail_w = (eqtb.dimen(DimenReg::HSIZE)
+                        - self.carryover.left_margin_extra
+                        - self.carryover.right_margin_extra)
+                        .max(Scaled::from_pt_int(80));
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
+                    if framed {
+                        self.carryover.pending_vitems.push(VItem::Rule {
+                            width: avail_w,
+                            height: Scaled::from_pt_f64(0.4),
+                            left_offset: self.carryover.left_margin_extra,
+                            color_rgba,
+                            span,
+                        });
+                        self.carryover.natural_height += Scaled::from_pt_f64(0.4);
+                    }
+                    let prev_bls = eqtb.skip(SkipReg::BASELINESKIP);
+                    eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(row_bls), false);
+                    for code_ln in code_lines {
+                        let mut row_elems = Vec::new();
+                        if !code_ln.is_empty() {
+                            let run_w =
+                                Scaled::from_sp(char_adv.sp() * (code_ln.chars().count() as i32));
+                            row_elems.push(LayoutElement::GlyphRun {
+                                x: Scaled::ZERO,
+                                baseline_y: Scaled::ZERO,
+                                text: code_ln.clone(),
+                                font: tt_fk,
+                                width: run_w,
+                                color_rgba,
+                                span,
+                            });
+                        }
+                        self.append_line_to_vlist(
+                            BrokenLine {
+                                width: avail_w,
+                                height: asc,
+                                depth: desc,
+                                left_offset: self.carryover.left_margin_extra,
+                                elements: row_elems,
+                                vadjusts: Vec::new(),
+                                footnotes: Vec::new(),
+                                span,
+                            },
+                            eqtb,
+                        );
+                    }
+                    eqtb.set_skip(SkipReg::BASELINESKIP, prev_bls, false);
+                    if framed {
+                        self.carryover.pending_vitems.push(VItem::Rule {
+                            width: avail_w,
+                            height: Scaled::from_pt_f64(0.4),
+                            left_offset: self.carryover.left_margin_extra,
+                            color_rgba,
+                            span,
+                        });
+                        self.carryover.natural_height += Scaled::from_pt_f64(0.4);
+                    }
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(5.0)), true, span);
+                    self.carryover.suppress_next_indent = true;
+                    self.try_ship_pages(eqtb, fonts, false);
+                    return;
+                }
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 let is_lstlisting = caption.is_some() || line_numbers;
                 let avail_w = (eqtb.dimen(DimenReg::HSIZE)
@@ -1480,7 +1701,17 @@ impl StomachBuilder {
                 self.subfig_stack.push(saved);
             }
             StomachCommand::EndSubfigure { span } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
+                if let Some(saved) = self.subfig_stack.last() {
+                    let sub_w = saved.width;
+                    if !self.hlist.is_empty() || !self.char_run.is_empty() {
+                        let cur_hs = eqtb.dimen(DimenReg::HSIZE);
+                        eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                        self.flush_paragraph(eqtb, fonts, hyphen);
+                        eqtb.set_dimen(DimenReg::HSIZE, cur_hs, false);
+                    }
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                }
                 if let Some(saved) = self.subfig_stack.pop() {
                     let sub_w = saved.width;
                     let sub_vitems = core::mem::take(&mut self.carryover.pending_vitems);

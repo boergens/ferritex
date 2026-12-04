@@ -176,6 +176,7 @@ impl<'a> TexVm<'a> {
     /// Reads raw inline `\verb*<d>...<d>` or `\lstinline<d>...<d>` / `\lstinline{...}` directly
     /// from the top `InputFrame::Source` byte stream so `# % $ _ & { } \` never trigger catcodes!
     pub(in crate::vm) fn read_raw_verb_inline(&mut self, allow_braces: bool) -> String {
+        self.pop_finished_token_frames();
         if let Some(InputFrame::Source {
             bytes,
             pos,
@@ -365,6 +366,7 @@ impl<'a> TexVm<'a> {
     /// Scans `\begin{verbatim}...\end{verbatim}` or `\begin{lstlisting}...\end{lstlisting}` raw bytes
     /// directly from the source frame so `# % $ _ & { } \` and leading spaces are preserved intact.
     pub(in crate::vm) fn read_raw_verbatim_env(&mut self, env_name: &str) -> Vec<String> {
+        self.pop_finished_token_frames();
         let end_tag = format!("\\end{{{env_name}}}");
         if let Some(InputFrame::Source {
             bytes,

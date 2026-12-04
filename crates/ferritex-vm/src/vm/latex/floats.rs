@@ -5,6 +5,27 @@ use crate::vm::*;
 impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::Section`, `PrimId::Subsection`, `PrimId::Subsubsection`, `PrimId::ParagraphHeading`.
     pub(in crate::vm) fn prim_section(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
+        if prim == PrimId::Section {
+            if self.env_stack.last().is_some_and(|s| s == "__ftx_sec_fb_done") {
+                self.env_stack.pop();
+            } else if self
+                .interner
+                .lookup("__ftx_placeins_section")
+                .is_some_and(|id| self.is_cs_defined_not_relax(id))
+            {
+                self.env_stack.push(String::from("__ftx_sec_fb_done"));
+                let sec_id = self
+                    .scan_status
+                    .cur_cs
+                    .unwrap_or_else(|| self.interner.intern("section"));
+                self.back_input(Token::new(TokenKind::ControlSeq(sec_id), span));
+                return Some(StomachCommand::EndFloat {
+                    glue: GlueSpec::fixed(Scaled::from_sp(-4242)),
+                    bottom_rule: false,
+                    span,
+                });
+            }
+        }
         self.in_hmode_hint = false;
         let star = self.consume_optional_star();
         let opt_short = self.try_read_bracket_tokens();
@@ -144,7 +165,12 @@ impl<'a> TexVm<'a> {
         } else if in_table {
             let n = self.eqtb.count(CountReg::TABLE_NO) + 1;
             self.eqtb.set_count(CountReg::TABLE_NO, n, true);
-            let s = self.format_counter_with_section("table", n);
+            let cls_kind = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
+            let s = if cls_kind == 1 && n >= 1 {
+                Self::to_roman_lower(n).to_ascii_uppercase()
+            } else {
+                self.format_counter_with_section("table", n)
+            };
             self.last_ref_value = s.clone();
             self.last_ref_kind = String::from("Table");
             format!("Table {s}:")
@@ -156,7 +182,15 @@ impl<'a> TexVm<'a> {
             self.last_ref_kind = String::from("Figure");
             format!("Figure {s}:")
         };
-        let fn_id = self.interner.intern("footnotesize");
+        let std_12pt_main_cap = !in_subfigure
+            && (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
+            && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+            && self.eqtb.count(CountReg::CLASS_PT) == 12;
+        let sz_cs_id = self.interner.intern(if std_12pt_main_cap {
+            "normalsize"
+        } else {
+            "footnotesize"
+        });
         let end_cap_id = self.interner.intern("__ferritex_endcaption");
         let mut wrapped = Vec::with_capacity(body_toks.len() + 6);
         wrapped.push(Token {
@@ -168,7 +202,7 @@ impl<'a> TexVm<'a> {
         });
         if !in_algorithm {
             wrapped.push(Token {
-                kind: TokenKind::ControlSeq(fn_id),
+                kind: TokenKind::ControlSeq(sz_cs_id),
                 span,
             });
         }
@@ -228,8 +262,18 @@ impl<'a> TexVm<'a> {
         // `\subfloat[list_cap][subcap]{body}` or `\subfigure[subcap]{body}`
         let opt1 = self.try_read_bracket_tokens();
         let opt2 = self.try_read_bracket_tokens();
+        let has_subcap = opt1.is_some() || opt2.is_some();
         let subcap = opt2.or(opt1);
         let body = self.read_macro_arg();
+        if !has_subcap {
+            let mut seq = Vec::with_capacity(body.len() + 8);
+            seq.extend(self.tokenize_tex_snippet("{\\hbox{", span));
+            seq.extend(body);
+            seq.extend(self.tokenize_tex_snippet("}}", span));
+            self.in_hmode_hint = true;
+            self.push_tokens(seq);
+            return None;
+        }
         let sub_idx = self.eqtb.count(CountReg::ENUM_I) + 1;
         self.eqtb.set_count(CountReg::ENUM_I, sub_idx, true);
         let letter = ((b'a' + ((sub_idx - 1).clamp(0, 25) as u8)) as char).to_string();
@@ -242,32 +286,31 @@ impl<'a> TexVm<'a> {
         let parent_s = self.format_counter_with_section(if in_table { "table" } else { "figure" }, parent_n);
         self.last_ref_value = format!("{parent_s}{letter}");
         self.last_ref_kind = String::from(if in_table { "Table" } else { "Figure" });
-        // `subfig.sty`: measure body (`\box0`) and subcaption (`\box2`); wrap caption to `\wd0`
-        // when the subfigure is at least 48pt wide and the caption exceeds `\wd0`, otherwise
-        // center both `\box0` and `\box2` to `max(\wd0, \wd2)` inside `\vtop`.
-        let mut seq = Vec::with_capacity(body.len() + 64);
-        seq.extend(self.tokenize_tex_snippet("{\\setbox0=\\hbox{", span));
+        // `subfig.sty`: measure body (`\box3996`) and subcaption (`\box3997`) using `\copy` so
+        // `\wd3996` and `\wd3997` remain valid throughout `\vtop` (never voided before `\wd`!).
+        let mut seq = Vec::with_capacity(body.len() + 96);
+        seq.extend(self.tokenize_tex_snippet("{\\setbox3996=\\hbox{", span));
         seq.extend(body);
-        seq.extend(self.tokenize_tex_snippet("}\\setbox2=\\hbox{{\\footnotesize (", span));
+        seq.extend(self.tokenize_tex_snippet("}\\setbox3997=\\hbox{{\\footnotesize (", span));
         seq.extend(Self::str_to_other_tokens(&letter, span));
         if let Some(cap_toks) = subcap.filter(|t| !t.is_empty()) {
             seq.extend(Self::str_to_tokens(") ", span));
             let cap_clone = cap_toks.clone();
             seq.extend(cap_toks);
             seq.extend(self.tokenize_tex_snippet(
-                "}}\\ifdim \\wd2>\\wd0 \\ifdim \\wd0>48pt \\vtop{\\box0\\vskip 4pt\\vbox{\\hsize=\\wd0\\noindent\\centering\\footnotesize (",
+                "}}\\ifdim \\wd3997>\\wd3996 \\ifdim \\wd3996>48pt \\vtop{\\copy3996\\vskip 4pt\\vbox{\\hsize=\\wd3996\\parindent=0pt\\parskip=0pt\\leftskip=0pt\\rightskip=0pt\\tolerance=9999\\emergencystretch=3em\\noindent\\centering\\footnotesize (",
                 span,
             ));
             seq.extend(Self::str_to_other_tokens(&letter, span));
             seq.extend(Self::str_to_tokens(") ", span));
             seq.extend(cap_clone);
             seq.extend(self.tokenize_tex_snippet(
-                "\\par}}\\else \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\fi \\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
+                "\\par}}\\else \\vtop{\\hbox to \\wd3997{\\hss\\copy3996\\hss}\\vskip 4pt\\copy3997}\\fi \\else \\vtop{\\copy3996\\vskip 4pt\\hbox to \\wd3996{\\hss\\copy3997\\hss}}\\fi}",
                 span,
             ));
         } else {
             seq.extend(self.tokenize_tex_snippet(
-                ")}}\\ifdim \\wd2>\\wd0 \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
+                ")}}\\ifdim \\wd3997>\\wd3996 \\vtop{\\hbox to \\wd3997{\\hss\\copy3996\\hss}\\vskip 4pt\\copy3997}\\else \\vtop{\\copy3996\\vskip 4pt\\hbox to \\wd3996{\\hss\\copy3997\\hss}}\\fi}",
                 span,
             ));
         }
@@ -469,19 +512,34 @@ impl<'a> TexVm<'a> {
                 let parent_s = self.format_counter_with_section(if in_table { "table" } else { "figure" }, parent_n);
                 self.last_ref_value = format!("{parent_s}{letter}");
                 self.last_ref_kind = String::from(if in_table { "Table" } else { "Figure" });
-                let mut out = Vec::with_capacity(body.len() + heading.len() + 64);
-                out.extend(self.tokenize_tex_snippet("{\\setbox0=\\hbox{", span));
+                let mut out = Vec::with_capacity(body.len() + heading.len() + 96);
+                out.extend(self.tokenize_tex_snippet("{\\setbox3996=\\hbox{", span));
                 out.extend(body);
-                out.extend(self.tokenize_tex_snippet("}\\setbox2=\\hbox{{\\footnotesize (", span));
+                out.extend(self.tokenize_tex_snippet("}\\setbox3997=\\hbox{{\\footnotesize (", span));
                 out.extend(Self::str_to_other_tokens(&letter, span));
+                let heading_clone = heading.clone();
                 if !heading.is_empty() {
                     out.extend(Self::str_to_tokens(") ", span));
                     out.extend(heading);
                 }
-                out.extend(self.tokenize_tex_snippet(
-                    ")}}\\ifdim \\wd2>\\wd0 \\vtop{\\hbox to \\wd2{\\hss\\box0\\hss}\\vskip 4pt\\box2}\\else \\vtop{\\box0\\vskip 4pt\\hbox to \\wd0{\\hss\\box2\\hss}}\\fi}",
-                    span,
-                ));
+                if !heading_clone.is_empty() {
+                    out.extend(self.tokenize_tex_snippet(
+                        "}}\\ifdim \\wd3997>\\wd3996 \\ifdim \\wd3996>48pt \\vtop{\\copy3996\\vskip 4pt\\vbox{\\hsize=\\wd3996\\parindent=0pt\\parskip=0pt\\leftskip=0pt\\rightskip=0pt\\tolerance=9999\\emergencystretch=3em\\noindent\\centering\\footnotesize (",
+                        span,
+                    ));
+                    out.extend(Self::str_to_other_tokens(&letter, span));
+                    out.extend(Self::str_to_tokens(") ", span));
+                    out.extend(heading_clone);
+                    out.extend(self.tokenize_tex_snippet(
+                        "\\par}}\\else \\vtop{\\hbox to \\wd3997{\\hss\\copy3996\\hss}\\vskip 4pt\\copy3997}\\fi \\else \\vtop{\\copy3996\\vskip 4pt\\hbox to \\wd3996{\\hss\\copy3997\\hss}}\\fi}",
+                        span,
+                    ));
+                } else {
+                    out.extend(self.tokenize_tex_snippet(
+                        ")}}\\ifdim \\wd3997>\\wd3996 \\vtop{\\hbox to \\wd3997{\\hss\\copy3996\\hss}\\vskip 4pt\\copy3997}\\else \\vtop{\\copy3996\\vskip 4pt\\hbox to \\wd3996{\\hss\\copy3997\\hss}}\\fi}",
+                        span,
+                    ));
+                }
                 self.in_hmode_hint = true;
                 self.push_tokens(out);
             }

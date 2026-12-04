@@ -550,13 +550,24 @@ pub(in crate::engine) fn shift_element_y(el: &mut LayoutElement, dy: Scaled) {
 
 pub(in crate::engine) fn pack_vitems_into_hbox(vitems: Vec<VItem>, width: Scaled, span: SourceSpan) -> LayoutBox {
     let total_h = vlist_natural_height(&vitems);
+    let last_d = vitems
+        .iter()
+        .rev()
+        .find_map(|it| match it {
+            VItem::Line(l) => Some(l.depth),
+            VItem::Rule { .. } => Some(Scaled::ZERO),
+            _ => None,
+        })
+        .unwrap_or(Scaled::ZERO)
+        .min(total_h);
+    let box_h = total_h - last_d;
     let mut elements = Vec::new();
-    // Place top of subfigure at `-total_h` so its bottom rests cleanly on the outer line baseline `0`!
-    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -total_h, total_h, false);
+    // Align the subfigure/minipage bottom baseline (`[b]` / `\vbox`) on outer baseline `0`.
+    render_vitems_at(&mut elements, vitems, Scaled::ZERO, -box_h, total_h, false);
     LayoutBox {
         width,
-        height: total_h,
-        depth: Scaled::ZERO,
+        height: box_h,
+        depth: last_d,
         elements,
         span,
     }

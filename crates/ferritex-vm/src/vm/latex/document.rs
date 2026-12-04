@@ -109,6 +109,17 @@ impl<'a> TexVm<'a> {
                 let v = self.eqtb.count(CountReg::MATH_PACKAGES) | math_bits;
                 self.eqtb.set_count(CountReg::MATH_PACKAGES, v, true);
             }
+            if pkg_lower == "geometry" && !self.in_document {
+                self.save_preamble_geometry_snapshot(span);
+            }
+            if pkg_lower == "placeins" && !self.in_document {
+                if let Some(ref opt_toks) = opts {
+                    let opt_s = self.tokens_to_plain_text(opt_toks);
+                    if opt_s.split(',').any(|o| o.trim() == "section") {
+                        self.define_simple_macro("__ftx_placeins_section", 0, "1", span);
+                    }
+                }
+            }
             if matches!(pkg_lower.as_str(), "hyperref" | "cleveref" | "url") {
                 self.hyperref_cfg.enabled = true;
                 if let Some(ref opt_toks) = opts {
@@ -178,13 +189,352 @@ impl<'a> TexVm<'a> {
         })
     }
 
-    /// `dispatch_primitive` for `PrimId::GeometryCmd`.
+    /// `dispatch_primitive` for `PrimId::GeometryCmd` (`\geometry`, `\newgeometry`, `\restoregeometry`).
     pub(in crate::vm) fn prim_geometry_cmd(&mut self) -> Option<StomachCommand> {
+        let cname = self
+            .scan_status
+            .cur_cs
+            .map(|id| {
+                let raw = self.interner.resolve(id);
+                if matches!(raw, "geometry" | "newgeometry" | "restoregeometry") {
+                    raw.to_string()
+                } else {
+                    self.bound_prim_name(id).to_string()
+                }
+            })
+            .unwrap_or_else(|| String::from("geometry"));
+        let span = SourceSpan::default();
+        let in_doc = self.in_document
+            || self
+                .interner
+                .lookup("__ftx_in_doc_marker")
+                .is_some_and(|id| !matches!(self.eqtb.cs(id), CsBinding::Undefined));
+        if cname == "restoregeometry" {
+            if self.env_stack.last().is_some_and(|e| e == "__ftx_restgeom_cleared") {
+                self.env_stack.pop();
+                self.restore_preamble_geometry_snapshot();
+                return None;
+            }
+            if in_doc {
+                self.in_hmode_hint = false;
+                self.env_stack.push(String::from("__ftx_restgeom_cleared"));
+                self.push_tex_snippet("\\restoregeometry", span);
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::NewPage {
+                    clear_page: true,
+                    safe_offset,
+                    line,
+                });
+            }
+            self.restore_preamble_geometry_snapshot();
+            return None;
+        }
+        if cname == "newgeometry" {
+            if self.env_stack.last().is_some_and(|e| e == "__ftx_newgeom_cleared") {
+                self.env_stack.pop();
+                let raw = self.read_macro_arg();
+                let expanded = self.expand_token_vec(raw);
+                let cfg = self.tokens_to_serialized_tex(&expanded);
+                if in_doc {
+                    self.apply_in_doc_newgeometry(&cfg);
+                } else {
+                    self.apply_geometry_options(&cfg, true, span);
+                }
+                return None;
+            }
+            let raw = self.read_macro_arg();
+            if in_doc {
+                self.in_hmode_hint = false;
+                self.env_stack.push(String::from("__ftx_newgeom_cleared"));
+                let mut replay = self.tokenize_tex_snippet("\\newgeometry{", span);
+                replay.extend(raw);
+                replay.push(Token::new(
+                    TokenKind::Char {
+                        ch: '}',
+                        cat: CatCode::EndGroup,
+                    },
+                    span,
+                ));
+                self.push_tokens(replay);
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::NewPage {
+                    clear_page: true,
+                    safe_offset,
+                    line,
+                });
+            }
+            let expanded = self.expand_token_vec(raw);
+            let cfg = self.tokens_to_serialized_tex(&expanded);
+            self.apply_geometry_options(&cfg, true, span);
+            return None;
+        }
         let raw = self.read_macro_arg();
         let expanded = self.expand_token_vec(raw);
         let cfg = self.tokens_to_serialized_tex(&expanded);
-        self.apply_geometry_options(&cfg, false, SourceSpan::default());
+        self.apply_geometry_options(&cfg, false, span);
+        if !in_doc {
+            self.save_preamble_geometry_snapshot(span);
+        }
         None
+    }
+
+    fn save_preamble_geometry_snapshot(&mut self, span: SourceSpan) {
+        let rg_id = self.interner.intern("restoregeometry");
+        self.eqtb.set_cs(
+            rg_id,
+            CsBinding::Primitive(PrimId::GeometryCmd as u16),
+            true,
+        );
+        let vals = [
+            self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH).sp(),
+            self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT).sp(),
+            self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH).sp(),
+            self.eqtb.dimen(DimenReg::HSIZE).sp(),
+            self.eqtb.dimen(DimenReg::COLUMNWIDTH).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_LINEWIDTH).sp(),
+            self.eqtb.dimen(DimenReg::VSIZE).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_ODDSIDEMARGIN).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_EVENSIDEMARGIN).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_TOPMARGIN).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_HEADHEIGHT).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_HEADSEP).sp(),
+            self.eqtb.dimen(DimenReg::LATEX_FOOTSKIP).sp(),
+            self.eqtb.dimen(DimenReg::COLUMN_SEP).sp(),
+            self.eqtb.dimen(DimenReg::HOFFSET).sp(),
+            self.eqtb.dimen(DimenReg::VOFFSET).sp(),
+            self.eqtb.count(LAYOUT_CLASS_REG),
+        ];
+        let mut encoded = String::new();
+        for (i, v) in vals.iter().enumerate() {
+            if i > 0 {
+                encoded.push(',');
+            }
+            encoded.push_str(&v.to_string());
+        }
+        self.define_simple_macro("__ftx_preamble_geom", 0, &encoded, span);
+    }
+
+    fn restore_preamble_geometry_snapshot(&mut self) {
+        let Some(id) = self.interner.lookup("__ftx_preamble_geom") else {
+            return;
+        };
+        let CsBinding::Macro(mid) = self.eqtb.cs(id) else {
+            return;
+        };
+        let body = self.macros.get(mid).body.clone();
+        let raw = self.tokens_to_plain_text(&body);
+        let nums: Vec<i32> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<i32>().ok())
+            .collect();
+        if nums.len() < 17 {
+            return;
+        }
+        let sp = Scaled::from_sp;
+        self.eqtb.set_dimen(DimenReg::PDF_PAGE_WIDTH, sp(nums[0]), true);
+        self.eqtb.set_dimen(DimenReg::PDF_PAGE_HEIGHT, sp(nums[1]), true);
+        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, sp(nums[2]), true);
+        self.eqtb.set_dimen(DimenReg::HSIZE, sp(nums[3]), true);
+        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sp(nums[4]), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sp(nums[5]), true);
+        self.eqtb
+            .set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(sp(nums[2])), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, sp(nums[2]), true);
+        self.eqtb.set_dimen(DimenReg::VSIZE, sp(nums[6]), true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, sp(nums[7]), true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, sp(nums[8]), true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_TOPMARGIN, sp(nums[9]), true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_HEADHEIGHT, sp(nums[10]), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_HEADSEP, sp(nums[11]), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FOOTSKIP, sp(nums[12]), true);
+        self.eqtb.set_dimen(DimenReg::COLUMN_SEP, sp(nums[13]), true);
+        self.eqtb.set_dimen(DimenReg::HOFFSET, sp(nums[14]), true);
+        self.eqtb.set_dimen(DimenReg::VOFFSET, sp(nums[15]), true);
+        self.eqtb.set_count(LAYOUT_CLASS_REG, nums[16], true);
+    }
+
+    /// Pure-`Eqtb` `\newgeometry{...}` execution inside the document body (never allocates in
+    /// `MacroArena`, keeping multi-core Pass-2 shard `MacroId`s 100% deterministic).
+    fn apply_in_doc_newgeometry(&mut self, opts_str: &str) {
+        let mut lmargin: Option<Scaled> = None;
+        let mut rmargin: Option<Scaled> = None;
+        let mut tmargin: Option<Scaled> = None;
+        let mut bmargin: Option<Scaled> = None;
+        let mut hbody: Option<Scaled> = None;
+        let mut vbody: Option<Scaled> = None;
+        let mut hscale: Option<String> = None;
+        let mut vscale: Option<String> = None;
+        let mut includehead = false;
+        let mut includefoot = false;
+        let class_flags = self.eqtb.count(LAYOUT_CLASS_REG);
+        let mut twoside = (class_flags & LAYOUT_FLAG_TWOSIDE) != 0;
+
+        let parse_d = |vm: &Self, s: &str| -> Option<Scaled> {
+            let clean = s.trim().trim_matches(|c| c == '{' || c == '}').trim();
+            if clean.is_empty() || clean == "*" {
+                None
+            } else {
+                Some(vm.parse_dimen_from_str(clean))
+            }
+        };
+
+        for raw_item in opts_str.split(',') {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some((k_raw, v_raw)) = item.split_once('=') {
+                let k = k_raw.trim().to_ascii_lowercase();
+                let v = v_raw.trim().trim_matches(|c| c == '{' || c == '}').trim();
+                match k.as_str() {
+                    "margin" => {
+                        if let Some(m) = parse_d(self, v) {
+                            lmargin = Some(m);
+                            rmargin = Some(m);
+                            tmargin = Some(m);
+                            bmargin = Some(m);
+                        }
+                    }
+                    "hmargin" => {
+                        if let Some(m) = parse_d(self, v) {
+                            lmargin = Some(m);
+                            rmargin = Some(m);
+                        }
+                    }
+                    "vmargin" => {
+                        if let Some(m) = parse_d(self, v) {
+                            tmargin = Some(m);
+                            bmargin = Some(m);
+                        }
+                    }
+                    "left" | "lmargin" | "inner" => lmargin = parse_d(self, v),
+                    "right" | "rmargin" | "outer" => rmargin = parse_d(self, v),
+                    "top" | "tmargin" => tmargin = parse_d(self, v),
+                    "bottom" | "bmargin" => bmargin = parse_d(self, v),
+                    "textwidth" | "width" | "totalwidth" => hbody = parse_d(self, v),
+                    "textheight" | "height" | "totalheight" => vbody = parse_d(self, v),
+                    "scale" => {
+                        hscale = Some(v.to_string());
+                        vscale = Some(v.to_string());
+                    }
+                    "hscale" => hscale = Some(v.to_string()),
+                    "vscale" => vscale = Some(v.to_string()),
+                    _ => {}
+                }
+            } else {
+                match item.to_ascii_lowercase().as_str() {
+                    "includehead" => includehead = true,
+                    "includefoot" => includefoot = true,
+                    "includeheadfoot" => {
+                        includehead = true;
+                        includefoot = true;
+                    }
+                    "twoside" => twoside = true,
+                    "oneside" => twoside = false,
+                    _ => {}
+                }
+            }
+        }
+
+        let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+        let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+        let hh = self.eqtb.dimen(DimenReg::LATEX_HEADHEIGHT);
+        let hs = self.eqtb.dimen(DimenReg::LATEX_HEADSEP);
+        let fs = self.eqtb.dimen(DimenReg::LATEX_FOOTSKIP);
+        let def_w = self.scale_dimen_by_decimal(pw, hscale.as_deref().unwrap_or("0.7"));
+        let def_h = self.scale_dimen_by_decimal(ph, vscale.as_deref().unwrap_or("0.7"));
+        let eff_hb = hbody.or_else(|| hscale.as_deref().map(|s| self.scale_dimen_by_decimal(pw, s)));
+        let eff_vb = vbody.or_else(|| vscale.as_deref().map(|s| self.scale_dimen_by_decimal(ph, s)));
+
+        let resolve_axis = |layout: Scaled,
+                            def_b: Scaled,
+                            l_opt: Option<Scaled>,
+                            b_opt: Option<Scaled>,
+                            r_opt: Option<Scaled>,
+                            ratio: (i64, i64)|
+         -> (Scaled, Scaled, Scaled) {
+            let split_rem = |body: Scaled| -> (Scaled, Scaled) {
+                let rem = layout.sp() as i64 - body.sp() as i64;
+                let first = (rem / (ratio.0 + ratio.1)) * ratio.0;
+                (
+                    Scaled::from_sp(first as i32),
+                    Scaled::from_sp((rem - first) as i32),
+                )
+            };
+            match (l_opt, b_opt, r_opt) {
+                (None, None, None) => {
+                    let (a, b) = split_rem(def_b);
+                    (def_b, a, b)
+                }
+                (Some(l), None, Some(r)) | (Some(l), Some(_), Some(r)) => (layout - l - r, l, r),
+                (Some(l), Some(w), None) => (w, l, layout - l - w),
+                (None, Some(w), Some(r)) => (w, layout - w - r, r),
+                (None, Some(w), None) => {
+                    let (l, r) = split_rem(w);
+                    (w, l, r)
+                }
+                (Some(l), None, None) => {
+                    let r = split_rem(def_b).0;
+                    (layout - l - r, l, r)
+                }
+                (None, None, Some(r)) => {
+                    let l = split_rem(def_b).0;
+                    (layout - l - r, l, r)
+                }
+            }
+        };
+
+        let dm_h = if twoside { (2i64, 3i64) } else { (1i64, 1i64) };
+        let (gm_w, gm_l, gm_r) = resolve_axis(pw, def_w, lmargin, eff_hb, rmargin, dm_h);
+        let (gm_h, gm_t, _) = resolve_axis(ph, def_h, tmargin, eff_vb, bmargin, (2, 3));
+
+        let one_in = Scaled::from_sp(4_736_286);
+        let textwidth = gm_w.max(Scaled::from_pt_int(72));
+        let mut textheight = gm_h;
+        let oddsidemargin = gm_l - one_in;
+        let evensidemargin = if twoside { gm_r - one_in } else { oddsidemargin };
+        let mut topmargin = gm_t - one_in;
+        if includehead {
+            textheight -= hh + hs;
+        } else {
+            topmargin -= hh + hs;
+        }
+        if includefoot {
+            textheight -= fs;
+        }
+        textheight = textheight.max(Scaled::from_pt_int(72));
+
+        let cols = self.eqtb.count(CountReg::COLUMN_COUNT);
+        let cs = self.eqtb.dimen(DimenReg::COLUMN_SEP);
+        let col_w = if cols >= 2 {
+            Scaled::from_sp(((textwidth - cs).sp()).max(1) / 2)
+        } else {
+            textwidth
+        };
+        let pt_72_27 = Scaled::from_pt_f64(72.27);
+        let hoff = (pt_72_27 + oddsidemargin).max(Scaled::from_pt_int(8));
+        let voff = (pt_72_27 + topmargin + hh + hs).max(Scaled::from_pt_int(8));
+
+        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, textwidth, true);
+        self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
+        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, col_w, true);
+        self.eqtb
+            .set_skip(SkipReg::LATEX_HEADWIDTH, GlueSpec::fixed(textwidth), true);
+        self.eqtb.set_dimen(DimenReg::LATEX_FBWIDTH, textwidth, true);
+        self.eqtb.set_dimen(DimenReg::VSIZE, textheight, true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_ODDSIDEMARGIN, oddsidemargin, true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_EVENSIDEMARGIN, evensidemargin, true);
+        self.eqtb
+            .set_dimen(DimenReg::LATEX_TOPMARGIN, topmargin, true);
+        self.eqtb.set_dimen(DimenReg::HOFFSET, hoff, true);
+        self.eqtb.set_dimen(DimenReg::VOFFSET, voff, true);
     }
 
     /// `dispatch_primitive` for `PrimId::ConferenceMeta`.

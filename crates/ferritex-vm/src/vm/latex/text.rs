@@ -1115,20 +1115,107 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn handle_latex_box_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
-        let name = self.bound_prim_name(cs_id);
-        match name {
-            "mbox" | "fbox" | "text" => {
-                let body = self.read_macro_arg();
-                let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
-                seq.extend(body);
-                seq.push(Token::new(
-                    TokenKind::Char {
-                        ch: '}',
-                        cat: CatCode::EndGroup,
-                    },
-                    span,
-                ));
+        let raw_name = self.interner.resolve(cs_id).to_string();
+        let name = if raw_name.starts_with("__ftx_") {
+            raw_name
+        } else {
+            let b = self.bound_prim_name(cs_id);
+            if b.is_empty() { raw_name } else { b.to_string() }
+        };
+        match name.as_str() {
+            "mbox" | "text" => {
                 self.in_hmode_hint = true;
+                if self.peek_is_begin_group() {
+                    let seq = self.tokenize_tex_snippet("\\hbox", span);
+                    self.push_tokens(seq);
+                } else {
+                    let body = self.read_macro_arg();
+                    let mut seq = self.tokenize_tex_snippet("\\hbox{", span);
+                    seq.extend(body);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(seq);
+                }
+                None
+            }
+            "fbox" => {
+                self.in_hmode_hint = true;
+                let reg = 3990 + ((self.eqtb.group_level() as usize) % 6);
+                let arm_name = format!("__ftx_arm_fbox_{reg}");
+                let emit_name = format!("__ftx_emit_fbox_{reg}");
+                let arm_id = self.interner.intern(&arm_name);
+                let emit_id = self.interner.intern(&emit_name);
+                if self.peek_is_begin_group() {
+                    self.open_group();
+                    self.eqtb.set_cs(
+                        arm_id,
+                        CsBinding::Primitive(PrimId::LatexBoxCmd as u16),
+                        false,
+                    );
+                    self.eqtb.set_cs(
+                        emit_id,
+                        CsBinding::Primitive(PrimId::LatexBoxCmd as u16),
+                        false,
+                    );
+                    let mut seq = self.tokenize_tex_snippet("\\afterassignment", span);
+                    seq.push(Token::new(TokenKind::ControlSeq(arm_id), span));
+                    seq.extend(self.tokenize_tex_snippet(&format!("\\setbox{reg}=\\hbox"), span));
+                    self.push_tokens(seq);
+                } else {
+                    let body = self.read_macro_arg();
+                    self.open_group();
+                    self.eqtb.set_cs(
+                        emit_id,
+                        CsBinding::Primitive(PrimId::LatexBoxCmd as u16),
+                        false,
+                    );
+                    let mut seq = self.tokenize_tex_snippet(&format!("\\setbox{reg}=\\hbox{{"), span);
+                    seq.extend(body);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    seq.push(Token::new(TokenKind::ControlSeq(emit_id), span));
+                    self.push_tokens(seq);
+                }
+                None
+            }
+            s if s.starts_with("__ftx_arm_fbox_") => {
+                let reg_s = s.trim_start_matches("__ftx_arm_fbox_");
+                let emit_id = self.interner.intern(&format!("__ftx_emit_fbox_{reg_s}"));
+                self.eqtb
+                    .push_aftergroup(Token::new(TokenKind::ControlSeq(emit_id), span));
+                None
+            }
+            s if s.starts_with("__ftx_emit_fbox_") => {
+                let reg = s
+                    .trim_start_matches("__ftx_emit_fbox_")
+                    .parse::<usize>()
+                    .unwrap_or(3990);
+                let (w, h, d) = self
+                    .eqtb
+                    .box_reg(reg)
+                    .map(|b| (b.width.sp(), b.height.sp(), b.depth.sp()))
+                    .unwrap_or((0, 0, 0));
+                let sep = self.eqtb.dimen(DimenReg::LATEX_FBOXSEP).sp().max(0);
+                let rule = self.eqtb.dimen(DimenReg::LATEX_FBOXRULE).sp().max(0);
+                let inner_w = w + 2 * sep;
+                let cap_h = h + sep + rule;
+                let cap_d = d + sep + rule;
+                let tot_v = cap_h + cap_d;
+                let snip = format!(
+                    "\\lower {cap_d}sp\\hbox{{\\vrule width {rule}sp height {tot_v}sp depth 0sp\\vbox{{\\hrule height {rule}sp width {inner_w}sp\\kern {sep}sp\\hbox{{\\kern {sep}sp\\box{reg}\\kern {sep}sp}}\\kern {sep}sp\\hrule height {rule}sp width {inner_w}sp}}\\vrule width {rule}sp height {tot_v}sp depth 0sp}}}}"
+                );
+                self.in_hmode_hint = true;
+                let seq = self.tokenize_tex_snippet(&snip, span);
                 self.push_tokens(seq);
                 None
             }
@@ -1174,27 +1261,75 @@ impl<'a> TexVm<'a> {
                 None
             }
             "parbox" => {
-                let _pos = self.try_read_bracket_tokens();
+                let pos_s = self
+                    .try_read_bracket_tokens()
+                    .map(|t| self.tokens_to_plain_text(&t))
+                    .unwrap_or_default();
                 let _ht = self.try_read_bracket_tokens();
                 let _inner = self.try_read_bracket_tokens();
                 let w_toks = self.read_macro_arg();
                 let w_str = self.tokens_to_serialized_tex(&w_toks);
                 let w = self.parse_dimen_from_str(&w_str);
                 let body = self.read_macro_arg();
-                self.open_group();
-                if w.sp() > 0 {
-                    self.eqtb.set_dimen(DimenReg::HSIZE, w, false);
-                    self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, w, false);
-                    self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, w, false);
+                let eff_w = if w.sp() > 0 {
+                    w.sp()
+                } else {
+                    self.eqtb.dimen(DimenReg::HSIZE).sp().max(65_536)
+                };
+                self.in_hmode_hint = true;
+                let restore = format!(
+                    "\\hsize={eff_w}sp\\columnwidth={eff_w}sp\\linewidth={eff_w}sp\\parindent=0pt\\parskip=0pt\\leftskip=0pt\\rightskip=0pt\\tolerance=9999\\emergencystretch=3em\\noindent "
+                );
+                if pos_s.contains('t') {
+                    let mut seq = self.tokenize_tex_snippet(&format!("{{\\vtop{{{restore}"), span);
+                    seq.extend(body);
+                    seq.extend(self.tokenize_tex_snippet("\\par}}}}", span));
+                    self.push_tokens(seq);
+                } else if pos_s.contains('b') {
+                    let mut seq = self.tokenize_tex_snippet(&format!("{{\\vbox{{{restore}"), span);
+                    seq.extend(body);
+                    seq.extend(self.tokenize_tex_snippet("\\par}}}}", span));
+                    self.push_tokens(seq);
+                } else {
+                    let reg = 3980 + ((self.eqtb.group_level() as usize) % 6);
+                    let emit_name = format!("__ftx_emit_pbox_{reg}");
+                    let emit_id = self.interner.intern(&emit_name);
+                    self.open_group();
+                    self.eqtb.set_cs(
+                        emit_id,
+                        CsBinding::Primitive(PrimId::LatexBoxCmd as u16),
+                        false,
+                    );
+                    let mut seq = self.tokenize_tex_snippet(
+                        &format!("\\setbox{reg}=\\vbox{{{restore}"),
+                        span,
+                    );
+                    seq.extend(body);
+                    seq.extend(self.tokenize_tex_snippet("\\par}", span));
+                    seq.push(Token::new(TokenKind::ControlSeq(emit_id), span));
+                    self.push_tokens(seq);
                 }
-                let mut seq = body;
-                seq.push(Token::new(
-                    TokenKind::Char {
-                        ch: '}',
-                        cat: CatCode::EndGroup,
-                    },
-                    span,
-                ));
+                None
+            }
+            s if s.starts_with("__ftx_emit_pbox_") => {
+                let reg = s
+                    .trim_start_matches("__ftx_emit_pbox_")
+                    .parse::<usize>()
+                    .unwrap_or(3980);
+                let (h, d) = self
+                    .eqtb
+                    .box_reg(reg)
+                    .map(|b| (b.height.sp(), b.depth.sp()))
+                    .unwrap_or((0, 0));
+                let axis = Scaled::from_pt_f64(2.5).sp();
+                let down = (h - d) / 2 - axis;
+                let snip = if down >= 0 {
+                    format!("\\lower {down}sp\\box{reg}}}")
+                } else {
+                    format!("\\raise {}sp\\box{reg}}}", -down)
+                };
+                self.in_hmode_hint = true;
+                let seq = self.tokenize_tex_snippet(&snip, span);
                 self.push_tokens(seq);
                 None
             }

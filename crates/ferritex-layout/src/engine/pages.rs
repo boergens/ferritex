@@ -54,8 +54,11 @@ impl StomachBuilder {
             _ => (0.70, 0.72),
         };
         let (floatsep, textfloatsep, intextsep) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let bang = spec_str.contains('!');
         let placement = if spec_str.contains('H') || spec_str.contains('h') {
             FloatPlacement::Here
+        } else if spec_str.contains('t') {
+            FloatPlacement::Top
         } else if spec_str.contains('b') {
             FloatPlacement::Bottom
         } else if spec_str.contains('p') {
@@ -65,13 +68,54 @@ impl StomachBuilder {
         };
 
         if spanning && is_twocol {
-            if self.carryover.active_column == 0
+            let cur_span_floats = self
+                .carryover
+                .top_spanning_vitems
+                .iter()
+                .filter(|it| matches!(it, VItem::Penalty(0)))
+                .count();
+            let sep_before = if cur_span_floats > 0 {
+                floatsep.width - textfloatsep.width
+            } else {
+                Scaled::ZERO
+            };
+            let max_dbl_top = if bang {
+                usize::MAX
+            } else if cls_kind == 1 {
+                4
+            } else {
+                2
+            };
+            let max_span_h = if bang {
+                Scaled::from_sp(((vsize.sp() as f64) * 0.88) as i32)
+            } else {
+                Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32)
+            };
+            if placement != FloatPlacement::Page
+                && cur_span_floats < max_dbl_top
+                && self.carryover.active_column == 0
                 && !self.carryover.has_boxes_on_page
                 && self.hlist.is_empty()
                 && self.carryover.pending_spanning_floats.is_empty()
-                && self.carryover.top_spanning_height + float_h
-                    <= Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32)
+                && self.carryover.top_spanning_height + sep_before + float_h <= max_span_h
             {
+                if cur_span_floats > 0
+                    && matches!(
+                        self.carryover.top_spanning_vitems.last(),
+                        Some(VItem::Glue { .. })
+                    )
+                {
+                    if let Some(VItem::Glue { spec, .. }) = self.carryover.top_spanning_vitems.pop()
+                    {
+                        self.carryover.top_spanning_height -= spec.width;
+                    }
+                    self.carryover.top_spanning_vitems.push(VItem::Glue {
+                        spec: floatsep,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                    self.carryover.top_spanning_height += floatsep.width;
+                }
                 vitems.push(VItem::Glue {
                     spec: textfloatsep,
                     discardable: false,
@@ -82,7 +126,12 @@ impl StomachBuilder {
                 self.carryover.top_spanning_vitems.extend(vitems);
             } else {
                 self.carryover.pending_spanning_floats.push(DeferredFloat {
-                    placement: FloatPlacement::Top,
+                    placement: if placement == FloatPlacement::Page {
+                        FloatPlacement::Page
+                    } else {
+                        FloatPlacement::Top
+                    },
+                    bang,
                     spanning: true,
                     vitems,
                     natural_height: float_h,
@@ -93,6 +142,15 @@ impl StomachBuilder {
 
         let avail = self.available_col_vsize(eqtb);
         match placement {
+            FloatPlacement::Page => {
+                self.carryover.pending_top_floats.push(DeferredFloat {
+                    placement: FloatPlacement::Page,
+                    bang,
+                    spanning: false,
+                    vitems,
+                    natural_height: float_h,
+                });
+            }
             FloatPlacement::Here => {
                 let sep_h = if self.carryover.has_boxes_on_page {
                     intextsep.width + intextsep.width
@@ -100,7 +158,7 @@ impl StomachBuilder {
                     intextsep.width
                 };
                 if self.carryover.natural_height + float_h + sep_h - self.carryover.total_shrink - intextsep.shrink <= avail
-                    || !self.carryover.has_boxes_on_page
+                    || (!self.carryover.has_boxes_on_page && float_h <= avail)
                 {
                     if self.carryover.has_boxes_on_page {
                         self.carryover.pending_vitems.push(VItem::Glue {
@@ -119,6 +177,7 @@ impl StomachBuilder {
                 } else {
                     self.carryover.pending_top_floats.push(DeferredFloat {
                         placement: FloatPlacement::Top,
+                        bang,
                         spanning: false,
                         vitems,
                         natural_height: float_h,
@@ -126,11 +185,22 @@ impl StomachBuilder {
                 }
             }
             FloatPlacement::Top => {
-                // LaTeX \@tryfcolumn / \@addtocurcol: in BOTH one-column and two-column mode, a
-                // `[t]` float splices into the top area of the current column when no earlier
-                // `[t]` float is waiting, `\topfraction` is respected, and the column still fits.
-                let max_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
-                let has_prev_top = self.carryover.col_top_float_items_len > 0;
+                // LaTeX \@tryfcolumn / \@addtocurcol: in BOTH one-column and two-column mode, up to
+                // `topnumber = 2` `[t]` floats (or unlimited when `!` is given, per `\@flsetnum`)
+                // splice into the top area of the current column when no earlier `[t]` float is
+                // waiting, `\topfraction` is respected, and the column fits.
+                let max_top_h = if bang {
+                    Scaled::from_sp(((avail.sp() as f64) * 0.88) as i32)
+                } else {
+                    Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32)
+                };
+                let max_top_count = if bang { usize::MAX } else { 2 };
+                let cur_top_count = self.carryover.pending_vitems
+                    [..self.carryover.col_top_float_items_len.min(self.carryover.pending_vitems.len())]
+                    .iter()
+                    .filter(|it| matches!(it, VItem::Penalty(0)))
+                    .count();
+                let has_prev_top = cur_top_count > 0;
                 let extra_sep = if has_prev_top { floatsep } else { textfloatsep };
                 let new_top_h = if has_prev_top {
                     self.carryover.col_top_float_height + floatsep.width + float_h
@@ -138,14 +208,20 @@ impl StomachBuilder {
                     float_h
                 };
                 let fits_top_frac = new_top_h <= max_top_h
-                    || (!self.carryover.has_boxes_on_page && !has_prev_top && float_h <= avail);
+                    || (!self.carryover.has_boxes_on_page
+                        && !has_prev_top
+                        && float_h <= Scaled::from_sp(((avail.sp() as f64) * 0.85) as i32));
                 let fits_col = self.carryover.natural_height + float_h + extra_sep.width
                     - self.carryover.total_shrink
                     - extra_sep.shrink
                     <= avail
-                    || (!self.carryover.has_boxes_on_page && !has_prev_top);
+                    || (!self.carryover.has_boxes_on_page && !has_prev_top && float_h <= avail);
 
-                if self.carryover.pending_top_floats.is_empty() && fits_top_frac && fits_col {
+                if self.carryover.pending_top_floats.is_empty()
+                    && cur_top_count < max_top_count
+                    && fits_top_frac
+                    && fits_col
+                {
                     if has_prev_top {
                         let ins_pos = self
                             .carryover
@@ -194,34 +270,39 @@ impl StomachBuilder {
                 } else {
                     self.carryover.pending_top_floats.push(DeferredFloat {
                         placement: FloatPlacement::Top,
+                        bang,
                         spanning: false,
                         vitems,
                         natural_height: float_h,
                     });
                 }
             }
-            FloatPlacement::Bottom | FloatPlacement::Page => {
-                // LaTeX \@addtocurcol: a `[b]` float attaches to the current column only if
-                // no earlier `[b]` float is deferred, `\bottomfraction` is respected, and the
-                // already-contributed column height still has room for it; otherwise it defers
-                // to a subsequent column instead of retroactively splitting earlier paragraphs.
-                let bot_frac = match cls_kind {
-                    1 => 0.40,
-                    2 => 0.90,
-                    3 => 0.97,
-                    _ => 0.30,
+            FloatPlacement::Bottom => {
+                // LaTeX \@addtocurcol: up to `bottomnumber = 2` `[b]` floats attach to the current
+                // column if no earlier `[b]` float is deferred, `\bottomfraction` is respected, and
+                // the already-contributed column height still has room for it.
+                let bot_frac = if bang {
+                    0.85
+                } else {
+                    match cls_kind {
+                        1 => 0.40,
+                        2 => 0.90,
+                        3 => 0.97,
+                        _ => 0.30,
+                    }
                 };
                 let full_col_avail = (vsize
                     - self.carryover.top_spanning_height
                     - self.carryover.footnote_height)
                     .max(Scaled::from_pt_int(72));
                 let max_bot_h = Scaled::from_sp(((full_col_avail.sp() as f64) * bot_frac) as i32);
+                let cur_bot_count = self.carryover.pending_bottom_floats.len();
                 let cur_bot_h: Scaled = self
                     .carryover
                     .pending_bottom_floats
                     .iter()
                     .fold(Scaled::ZERO, |a, f| a + f.natural_height);
-                let extra_sep = if self.carryover.pending_bottom_floats.is_empty() {
+                let extra_sep = if cur_bot_count == 0 {
                     textfloatsep
                 } else {
                     floatsep
@@ -232,9 +313,14 @@ impl StomachBuilder {
                     - self.carryover.total_shrink
                     - extra_sep.shrink
                     <= avail;
-                if self.carryover.deferred_bottom_floats.is_empty() && fits_bot_frac && fits_col {
+                if self.carryover.deferred_bottom_floats.is_empty()
+                    && (bang || cur_bot_count < 2)
+                    && fits_bot_frac
+                    && fits_col
+                {
                     self.carryover.pending_bottom_floats.push(DeferredFloat {
                         placement,
+                        bang,
                         spanning: false,
                         vitems,
                         natural_height: float_h,
@@ -242,6 +328,7 @@ impl StomachBuilder {
                 } else {
                     self.carryover.deferred_bottom_floats.push(DeferredFloat {
                         placement,
+                        bang,
                         spanning: false,
                         vitems,
                         natural_height: float_h,
@@ -266,37 +353,79 @@ impl StomachBuilder {
 
         if self.carryover.active_column == 0 && !self.carryover.pending_spanning_floats.is_empty() {
             let vsize = eqtb.dimen(DimenReg::VSIZE);
-            let max_span_h = Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32);
-            while let Some(front) = self.carryover.pending_spanning_floats.first() {
-                if self.carryover.top_spanning_height + front.natural_height <= max_span_h
-                    || self.carryover.top_spanning_height.sp() == 0
+            let base_dbl_max = if cls_kind == 1 { 4usize } else { 2usize };
+            let norm_span_h = Scaled::from_sp(((vsize.sp() as f64) * dbl_top_frac) as i32);
+            let bang_span_h = Scaled::from_sp(((vsize.sp() as f64) * 0.88) as i32);
+            let mut count = 0usize;
+            let mut batch = Vec::new();
+            let mut batch_h = Scaled::ZERO;
+            loop {
+                let Some(front) = self.carryover.pending_spanning_floats.first() else {
+                    break;
+                };
+                if front.placement == FloatPlacement::Page {
+                    break;
+                }
+                if !front.bang && count >= base_dbl_max {
+                    break;
+                }
+                let eff_max_h = if front.bang { bang_span_h } else { norm_span_h };
+                let sep = if count > 0 { floatsep.width } else { Scaled::ZERO };
+                if self.carryover.top_spanning_height + batch_h + sep + front.natural_height <= eff_max_h
+                    || (self.carryover.top_spanning_height.sp() == 0
+                        && count == 0
+                        && front.natural_height <= Scaled::from_sp(((vsize.sp() as f64) * 0.85) as i32))
                 {
-                    let mut fl = self.carryover.pending_spanning_floats.remove(0);
-                    fl.vitems.push(VItem::Glue {
-                        spec: textfloatsep,
-                        discardable: false,
-                        span: SourceSpan::default(),
-                    });
-                    self.carryover.top_spanning_height += vlist_natural_height(&fl.vitems);
-                    self.carryover.top_spanning_vitems.extend(fl.vitems);
-                    if self.carryover.top_spanning_height >= max_span_h {
-                        break;
+                    let fl = self.carryover.pending_spanning_floats.remove(0);
+                    if count > 0 {
+                        batch.push(VItem::Glue {
+                            spec: floatsep,
+                            discardable: false,
+                            span: SourceSpan::default(),
+                        });
+                        batch_h += floatsep.width;
                     }
+                    batch_h += fl.natural_height;
+                    batch.extend(fl.vitems);
+                    count += 1;
                 } else {
                     break;
                 }
+            }
+            if !batch.is_empty() {
+                batch.push(VItem::Glue {
+                    spec: textfloatsep,
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
+                self.carryover.top_spanning_height += vlist_natural_height(&batch);
+                self.carryover.top_spanning_vitems.extend(batch);
             }
         }
 
         if self.carryover.col_top_float_items_len == 0 && !self.carryover.pending_top_floats.is_empty() {
             let avail = self.available_col_vsize(eqtb);
-            let max_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
+            let norm_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
+            let bang_top_h = Scaled::from_sp(((avail.sp() as f64) * 0.88) as i32);
+            let max_single_top_h = Scaled::from_sp(((avail.sp() as f64) * 0.85) as i32);
             let mut prefix = Vec::new();
             let mut used = Scaled::ZERO;
             let mut count = 0usize;
-            while let Some(front) = self.carryover.pending_top_floats.first() {
+            loop {
+                let Some(front) = self.carryover.pending_top_floats.first() else {
+                    break;
+                };
+                if front.placement == FloatPlacement::Page {
+                    break;
+                }
+                if !front.bang && count >= 2 {
+                    break;
+                }
+                let eff_max_h = if front.bang { bang_top_h } else { norm_top_h };
                 let sep_before = if count > 0 { floatsep.width } else { Scaled::ZERO };
-                if used + sep_before + front.natural_height <= max_top_h || count == 0 {
+                if used + sep_before + front.natural_height <= eff_max_h
+                    || (count == 0 && front.natural_height <= max_single_top_h)
+                {
                     let fl = self.carryover.pending_top_floats.remove(0);
                     if count > 0 {
                         prefix.push(VItem::Glue {
@@ -309,7 +438,7 @@ impl StomachBuilder {
                     used += fl.natural_height;
                     prefix.extend(fl.vitems);
                     count += 1;
-                    if used >= max_top_h {
+                    if used >= eff_max_h {
                         break;
                     }
                 } else {
@@ -360,14 +489,25 @@ impl StomachBuilder {
                 .pending_bottom_floats
                 .iter()
                 .fold(Scaled::ZERO, |a, f| a + f.natural_height);
-            while let Some(front) = self.carryover.deferred_bottom_floats.first() {
+            loop {
+                let Some(front) = self.carryover.deferred_bottom_floats.first() else {
+                    break;
+                };
+                if !front.bang && self.carryover.pending_bottom_floats.len() >= 2 {
+                    break;
+                }
                 let extra_sep = if self.carryover.pending_bottom_floats.is_empty() {
                     textfloatsep
                 } else {
                     floatsep
                 };
                 let avail_now = self.available_col_vsize(eqtb);
-                let fits_frac = cur_bot_h + front.natural_height <= max_bot_h || cur_bot_h.sp() == 0;
+                let eff_bot_h = if front.bang {
+                    Scaled::from_sp(((full_col_avail.sp() as f64) * 0.85) as i32)
+                } else {
+                    max_bot_h
+                };
+                let fits_frac = cur_bot_h + front.natural_height <= eff_bot_h || cur_bot_h.sp() == 0;
                 let fits_col = self.carryover.natural_height + front.natural_height + extra_sep.width
                     - self.carryover.total_shrink
                     - extra_sep.shrink
@@ -518,12 +658,300 @@ impl StomachBuilder {
             self.ship_assembled_page(col1, Some(col_items), eqtb, fonts);
             self.carryover.active_column = 0;
             self.recompute_carryover_totals();
+            self.ship_ready_float_pages(eqtb, fonts);
             self.inject_top_floats_at_column_start(eqtb);
         } else {
             self.ship_assembled_page(col_items, None, eqtb, fonts);
             self.recompute_carryover_totals();
+            self.ship_ready_float_pages(eqtb, fonts);
             self.inject_top_floats_at_column_start(eqtb);
         }
+    }
+
+    pub(in crate::engine) fn has_pending_floats(&self) -> bool {
+        !self.carryover.pending_spanning_floats.is_empty()
+            || !self.carryover.pending_top_floats.is_empty()
+            || !self.carryover.deferred_bottom_floats.is_empty()
+    }
+
+    /// Pack up to `max_floats` (`totalnumber = 3`) floats onto a dedicated float-page column,
+    /// centered vertically with LaTeX's `\@fptop` (`0pt plus 1fil`), `\@fpsep` (`fpsep plus 2fil`),
+    /// and `\@fpbot` (`0pt plus 1fil`).
+    fn pack_float_page_column(
+        queue: &mut Vec<DeferredFloat>,
+        vsize: Scaled,
+        fpsep_w: Scaled,
+        max_floats: usize,
+    ) -> Vec<VItem> {
+        let mut out = Vec::new();
+        if queue.is_empty() {
+            return out;
+        }
+        out.push(VItem::Glue {
+            spec: GlueSpec::hfil(),
+            discardable: false,
+            span: SourceSpan::default(),
+        });
+        let fpsep_spec = GlueSpec {
+            width: fpsep_w,
+            stretch: Scaled::from_pt_int(2),
+            stretch_order: GlueOrder::Fil,
+            shrink: Scaled::ZERO,
+            shrink_order: GlueOrder::Normal,
+        };
+        let mut used = Scaled::ZERO;
+        let mut count = 0usize;
+        while count < max_floats {
+            let Some(front) = queue.first() else {
+                break;
+            };
+            let sep = if count > 0 { fpsep_w } else { Scaled::ZERO };
+            if count == 0 || used + sep + front.natural_height <= vsize {
+                let mut fl = queue.remove(0);
+                while matches!(fl.vitems.last(), Some(VItem::Penalty(_))) {
+                    fl.vitems.pop();
+                }
+                if count > 0 {
+                    out.push(VItem::Glue {
+                        spec: fpsep_spec,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                    used += fpsep_w;
+                }
+                used += fl.natural_height;
+                out.extend(fl.vitems);
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        out.push(VItem::Glue {
+            spec: GlueSpec::hfil(),
+            discardable: false,
+            span: SourceSpan::default(),
+        });
+        out
+    }
+
+    /// At a page boundary (`active_column == 0`), ship dedicated float page(s) (`\@tryfcolumn`)
+    /// whenever the head of the float queue is `[p]` or exceeds `85%` of `\textheight` (too tall
+    /// to share a text page), while keeping carry-over text lines intact for the next text page.
+    pub(in crate::engine) fn ship_ready_float_pages(
+        &mut self,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+    ) {
+        if self.carryover.active_column != 0 || !self.carryover.top_spanning_vitems.is_empty() {
+            return;
+        }
+        let vsize = eqtb.dimen(DimenReg::VSIZE);
+        let tall_thresh = Scaled::from_sp(((vsize.sp() as f64) * 0.85) as i32);
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (floatsep, _, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let fpsep_w = if cls_kind == 1 {
+            Scaled::from_pt_f64(9.0)
+        } else {
+            floatsep.width
+        };
+        let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+
+        let mut guard = 0usize;
+        while guard < 64 {
+            guard += 1;
+            let ship_span_fp = self
+                .carryover
+                .pending_spanning_floats
+                .first()
+                .is_some_and(|f| f.placement == FloatPlacement::Page || f.natural_height > tall_thresh);
+            if ship_span_fp {
+                let saved_fn = core::mem::take(&mut self.carryover.pending_footnotes);
+                let saved_fn_h = self.carryover.footnote_height;
+                self.carryover.footnote_height = Scaled::ZERO;
+                let fp_items = Self::pack_float_page_column(
+                    &mut self.carryover.pending_spanning_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+                self.carryover.pending_footnotes = saved_fn;
+                self.carryover.footnote_height = saved_fn_h;
+                continue;
+            }
+            let ship_col_fp = self
+                .carryover
+                .pending_top_floats
+                .first()
+                .is_some_and(|f| f.placement == FloatPlacement::Page || f.natural_height > tall_thresh);
+            if ship_col_fp && !is_twocol {
+                let saved_fn = core::mem::take(&mut self.carryover.pending_footnotes);
+                let saved_fn_h = self.carryover.footnote_height;
+                self.carryover.footnote_height = Scaled::ZERO;
+                let fp_items = Self::pack_float_page_column(
+                    &mut self.carryover.pending_top_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+                self.carryover.pending_footnotes = saved_fn;
+                self.carryover.footnote_height = saved_fn_h;
+                continue;
+            }
+            if ship_col_fp && is_twocol {
+                let saved_fn = core::mem::take(&mut self.carryover.pending_footnotes);
+                let saved_fn_h = self.carryover.footnote_height;
+                self.carryover.footnote_height = Scaled::ZERO;
+                let c1 = Self::pack_float_page_column(
+                    &mut self.carryover.pending_top_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                let c2 = if !self.carryover.pending_top_floats.is_empty() {
+                    Self::pack_float_page_column(
+                        &mut self.carryover.pending_top_floats,
+                        vsize,
+                        fpsep_w,
+                        3,
+                    )
+                } else {
+                    Vec::new()
+                };
+                self.ship_assembled_page(c1, Some(c2), eqtb, fonts);
+                self.carryover.pending_footnotes = saved_fn;
+                self.carryover.footnote_height = saved_fn_h;
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Flush the current partial text page (if `ship_current_text_first` and non-empty) and pack
+    /// all waiting spanning / top / deferred-bottom floats onto dedicated float pages (`\clearpage`,
+    /// `\FloatBarrier`, `\end{document}`), up to 3 floats per float page/column, vertically centered.
+    pub(in crate::engine) fn flush_all_pending_floats(
+        &mut self,
+        ship_current_text_first: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+    ) {
+        let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let fpsep_w = if cls_kind == 1 {
+            Scaled::from_pt_f64(9.0)
+        } else {
+            floatsep.width
+        };
+
+        if ship_current_text_first {
+            let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
+            let mut rem = core::mem::take(&mut self.carryover.pending_vitems);
+            let has_visible = rem
+                .iter()
+                .any(|v| matches!(v, VItem::Line(_) | VItem::Rule { .. }))
+                || !self.carryover.col1_vitems.is_empty()
+                || !self.carryover.top_spanning_vitems.is_empty()
+                || !self.carryover.pending_footnotes.is_empty()
+                || !self.carryover.col1_footnotes.is_empty()
+                || !bfloats.is_empty();
+
+            self.carryover.col_top_float_height = Scaled::ZERO;
+            self.carryover.col_top_float_items_len = 0;
+
+            if has_visible {
+                rem.push(VItem::Glue {
+                    spec: GlueSpec::hfil(),
+                    discardable: false,
+                    span: SourceSpan::default(),
+                });
+                if !bfloats.is_empty() {
+                    rem.push(VItem::Glue {
+                        spec: textfloatsep,
+                        discardable: false,
+                        span: SourceSpan::default(),
+                    });
+                    for (idx, bf) in bfloats.into_iter().enumerate() {
+                        if idx > 0 {
+                            rem.push(VItem::Glue {
+                                spec: floatsep,
+                                discardable: false,
+                                span: SourceSpan::default(),
+                            });
+                        }
+                        rem.extend(bf.vitems);
+                    }
+                }
+                if is_twocol {
+                    if self.carryover.active_column == 1 {
+                        let col1 = core::mem::take(&mut self.carryover.col1_vitems);
+                        self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
+                    } else {
+                        self.carryover.col1_footnotes =
+                            core::mem::take(&mut self.carryover.pending_footnotes);
+                        self.carryover.col1_footnote_height = self.carryover.footnote_height;
+                        self.carryover.footnote_height = Scaled::ZERO;
+                        self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
+                    }
+                    self.carryover.active_column = 0;
+                } else {
+                    self.ship_assembled_page(rem, None, eqtb, fonts);
+                }
+            }
+            self.recompute_carryover_totals();
+        }
+
+        // Move any deferred `[b]` floats into the float-page queue in order.
+        let def_bot = core::mem::take(&mut self.carryover.deferred_bottom_floats);
+        self.carryover.pending_top_floats.extend(def_bot);
+
+        let vsize = eqtb.dimen(DimenReg::VSIZE);
+        let mut guard = 0usize;
+        while (!self.carryover.pending_spanning_floats.is_empty()
+            || !self.carryover.pending_top_floats.is_empty())
+            && guard < 256
+        {
+            guard += 1;
+            if !self.carryover.pending_spanning_floats.is_empty() {
+                let fp_items = Self::pack_float_page_column(
+                    &mut self.carryover.pending_spanning_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+            } else if is_twocol {
+                let c1 = Self::pack_float_page_column(
+                    &mut self.carryover.pending_top_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                let c2 = if !self.carryover.pending_top_floats.is_empty() {
+                    Self::pack_float_page_column(
+                        &mut self.carryover.pending_top_floats,
+                        vsize,
+                        fpsep_w,
+                        3,
+                    )
+                } else {
+                    Vec::new()
+                };
+                self.ship_assembled_page(c1, Some(c2), eqtb, fonts);
+            } else {
+                let c1 = Self::pack_float_page_column(
+                    &mut self.carryover.pending_top_floats,
+                    vsize,
+                    fpsep_w,
+                    3,
+                );
+                self.ship_assembled_page(c1, None, eqtb, fonts);
+            }
+        }
+        self.carryover.active_column = 0;
+        self.recompute_carryover_totals();
     }
 
     pub(in crate::engine) fn finish_document(
@@ -578,150 +1006,7 @@ impl StomachBuilder {
             eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
             self.try_ship_pages(eqtb, fonts, false);
         }
-        let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
-        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
-
-        // Flush any remaining deferred spanning, `[t]`, or deferred `[b]` floats into final columns/pages (bounded guard).
-        // Keep active `[b]` bottom floats attached to the bottom of the final column below `\vfil`.
-        let mut float_flush_guard = 0usize;
-        while (!self.carryover.pending_spanning_floats.is_empty()
-            || !self.carryover.pending_top_floats.is_empty()
-            || !self.carryover.deferred_bottom_floats.is_empty())
-            && float_flush_guard < 16
-        {
-            float_flush_guard += 1;
-            if !self.carryover.pending_spanning_floats.is_empty() {
-                if self.carryover.active_column != 0
-                    || self.carryover.has_boxes_on_page
-                    || !self.carryover.col1_vitems.is_empty()
-                {
-                    if !self.carryover.pending_bottom_floats.is_empty() {
-                        let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
-                        self.carryover.pending_vitems.push(VItem::Glue {
-                            spec: GlueSpec::hfil(),
-                            discardable: false,
-                            span: SourceSpan::default(),
-                        });
-                        for (idx, bf) in bfloats.into_iter().enumerate() {
-                            if idx > 0 {
-                                self.carryover.pending_vitems.push(VItem::Glue {
-                                    spec: floatsep,
-                                    discardable: false,
-                                    span: SourceSpan::default(),
-                                });
-                            }
-                            self.carryover.pending_vitems.extend(bf.vitems);
-                        }
-                    }
-                    self.force_ship_current_page(eqtb, fonts);
-                }
-                self.inject_top_floats_at_column_start(eqtb);
-                if !self.carryover.pending_spanning_floats.is_empty()
-                    && !self.carryover.top_spanning_vitems.is_empty()
-                {
-                    self.force_ship_current_page(eqtb, fonts);
-                    self.inject_top_floats_at_column_start(eqtb);
-                }
-            }
-            if !self.carryover.deferred_bottom_floats.is_empty() {
-                // Advance to a fresh column/page so deferred `[b]` floats land in the next column.
-                let cur_col = core::mem::take(&mut self.carryover.pending_vitems);
-                if !cur_col.is_empty() || !self.carryover.pending_bottom_floats.is_empty() {
-                    let mut col_with_fil = cur_col;
-                    col_with_fil.push(VItem::Glue {
-                        spec: GlueSpec::hfil(),
-                        discardable: false,
-                        span: SourceSpan::default(),
-                    });
-                    self.complete_column_or_page(col_with_fil, is_twocol, eqtb, fonts);
-                }
-                for dbf in core::mem::take(&mut self.carryover.deferred_bottom_floats) {
-                    self.carryover.pending_bottom_floats.push(dbf);
-                }
-            }
-            if !self.carryover.pending_top_floats.is_empty()
-                && !self.carryover.pending_vitems.is_empty()
-            {
-                self.carryover.pending_vitems.push(VItem::Penalty(0));
-            }
-            for tf in core::mem::take(&mut self.carryover.pending_top_floats) {
-                self.carryover.pending_vitems.extend(tf.vitems);
-                self.carryover.pending_vitems.push(VItem::Glue {
-                    spec: floatsep,
-                    discardable: true,
-                    span: SourceSpan::default(),
-                });
-            }
-            self.recompute_carryover_totals();
-            self.try_ship_pages(eqtb, fonts, false);
-        }
-
-        let bfloats = core::mem::take(&mut self.carryover.pending_bottom_floats);
-        let has_remaining = self.carryover.has_boxes_on_page
-            || !self.carryover.pending_vitems.is_empty()
-            || !self.carryover.col1_vitems.is_empty()
-            || !self.carryover.top_spanning_vitems.is_empty()
-            || !self.carryover.pending_footnotes.is_empty()
-            || !self.carryover.col1_footnotes.is_empty()
-            || !bfloats.is_empty();
-
-        if has_remaining {
-            let mut rem = core::mem::take(&mut self.carryover.pending_vitems);
-            let has_visible = rem
-                .iter()
-                .any(|v| matches!(v, VItem::Line(_) | VItem::Rule { .. }))
-                || !self.carryover.col1_vitems.is_empty()
-                || !self.carryover.top_spanning_vitems.is_empty()
-                || !self.carryover.pending_footnotes.is_empty()
-                || !self.carryover.col1_footnotes.is_empty()
-                || !bfloats.is_empty();
-
-            if has_visible {
-                // \end{document} is \clearpage, whose \newpage ends the column with \vfil; any `[b]`
-                // bottom floats sit below \vfil at the bottom of the column.
-                rem.push(VItem::Glue {
-                    spec: GlueSpec::hfil(),
-                    discardable: false,
-                    span: SourceSpan::default(),
-                });
-                if !bfloats.is_empty() {
-                    rem.push(VItem::Glue {
-                        spec: textfloatsep,
-                        discardable: false,
-                        span: SourceSpan::default(),
-                    });
-                    for (idx, bf) in bfloats.into_iter().enumerate() {
-                        if idx > 0 {
-                            rem.push(VItem::Glue {
-                                spec: floatsep,
-                                discardable: false,
-                                span: SourceSpan::default(),
-                            });
-                        }
-                        rem.extend(bf.vitems);
-                    }
-                }
-                self.carryover.col_top_float_height = Scaled::ZERO;
-                self.carryover.col_top_float_items_len = 0;
-                if is_twocol {
-                    if self.carryover.active_column == 1 {
-                        let col1 = core::mem::take(&mut self.carryover.col1_vitems);
-                        self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
-                    } else {
-                        self.carryover.col1_footnotes =
-                            core::mem::take(&mut self.carryover.pending_footnotes);
-                        self.carryover.col1_footnote_height = self.carryover.footnote_height;
-                        self.carryover.footnote_height = Scaled::ZERO;
-                        self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
-                    }
-                    self.carryover.active_column = 0;
-                } else {
-                    self.ship_assembled_page(rem, None, eqtb, fonts);
-                }
-            }
-            self.recompute_carryover_totals();
-        }
+        self.flush_all_pending_floats(true, eqtb, fonts);
     }
 
     pub(in crate::engine) fn recompute_carryover_totals(&mut self) {
@@ -888,10 +1173,15 @@ impl StomachBuilder {
         let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
         let cls_kind = cls_flags & 0xFF;
         let nonacm = (cls_flags & 512) != 0;
+        let ieee_conf_empty = cls_kind == 1
+            && (eqtb.dimen(DimenReg::LATEX_HEADHEIGHT).sp() == 0
+                || ((cls_flags & (1 << 16)) == 0
+                    && vsize < Scaled::from_pt_f64(685.0)
+                    && full_tw > Scaled::from_pt_f64(500.0)));
         let pg_str = display_num.to_string();
         let (normal_pt, _) = latex_size_pt(eqtb.count(CountReg::CLASS_PT), LatexSize::Normal);
-        if cls_kind == 3 && nonacm {
-            // acmart [nonacm]: no page number.
+        if (cls_kind == 3 && nonacm) || ieee_conf_empty {
+            // acmart [nonacm] and IEEEtran [conference] / ieeeconf (\pagestyle{empty}): no page number.
         } else if cls_kind == 2 && display_num == 1 {
             // revtex4-2 page 1 (\thispagestyle{titlepage}): no page number.
         } else if matches!(cls_kind, 1 | 2) {
@@ -922,15 +1212,50 @@ impl StomachBuilder {
             let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
             // LaTeX's \footskip: 30pt from the bottom of the text block to the footer baseline.
             let footer_y = voffset + vsize + Scaled::from_pt_int(30);
-            elements.push(LayoutElement::GlyphRun {
-                x: footer_x,
-                baseline_y: footer_y,
-                text: pg_str,
-                font: pg_fk,
-                width: pg_box.width,
-                color_rgba: 0x0000_00ff,
-                span: SourceSpan::default(),
-            });
+            let max_elem_y = elements
+                .iter()
+                .filter_map(|el| match el {
+                    LayoutElement::GlyphRun { baseline_y, .. } => Some(*baseline_y),
+                    LayoutElement::Rule { top_y, height, .. }
+                    | LayoutElement::Image { top_y, height, .. }
+                    | LayoutElement::VectorGraphic { top_y, height, .. } => Some(*top_y + *height),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(Scaled::ZERO);
+            if max_elem_y + Scaled::from_pt_f64(10.0) >= footer_y {
+                // Tall oversized float page (matching `floatpag.sty` default `headings` style):
+                // place page number in top header when footer area is occupied so float captions
+                // never collide with the footer page number.
+                let hdr_x = if display_num % 2 != 0 {
+                    hoffset + full_tw - pg_box.width
+                } else {
+                    hoffset
+                };
+                let hdr_y = (voffset - Scaled::from_pt_f64(20.0)).max(Scaled::from_pt_f64(24.0));
+                elements.insert(
+                    0,
+                    LayoutElement::GlyphRun {
+                        x: hdr_x,
+                        baseline_y: hdr_y,
+                        text: pg_str,
+                        font: pg_fk,
+                        width: pg_box.width,
+                        color_rgba: 0x0000_00ff,
+                        span: SourceSpan::default(),
+                    },
+                );
+            } else {
+                elements.push(LayoutElement::GlyphRun {
+                    x: footer_x,
+                    baseline_y: footer_y,
+                    text: pg_str,
+                    font: pg_fk,
+                    width: pg_box.width,
+                    color_rgba: 0x0000_00ff,
+                    span: SourceSpan::default(),
+                });
+            }
         }
 
         let page_number = self.total_shipped_count() + 1;

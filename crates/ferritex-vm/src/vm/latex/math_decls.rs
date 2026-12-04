@@ -181,7 +181,15 @@ impl<'a> TexVm<'a> {
                 let toks = self.tokenize_tex_snippet(snip, span);
                 self.push_tokens(toks);
             }
-            "smartqed" | "FloatBarrier" | "@fb@secFB" => {}
+            "smartqed" => {}
+            "FloatBarrier" | "@fb@secFB" => {
+                self.in_hmode_hint = false;
+                return Some(StomachCommand::EndFloat {
+                    glue: GlueSpec::fixed(Scaled::from_sp(-4242)),
+                    bottom_rule: false,
+                    span,
+                });
+            }
             "shortstack" => {
                 let pos_opt = self
                     .try_read_bracket_tokens()

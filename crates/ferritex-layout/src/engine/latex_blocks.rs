@@ -561,12 +561,30 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
         self.flush_paragraph(eqtb, fonts, hyphen);
+        let std_12pt = eqtb.count(CountReg::STANDARD_CLASS) != 0
+            && (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 0
+            && eqtb.count(CountReg::CLASS_PT) == 12;
+        if marker == "\x00endlist" {
+            self.carryover.left_margin_extra = indent;
+            self.carryover.suppress_next_indent = false;
+            let post_pt = if indent.sp() == 0 && std_12pt { 10.0 } else { 6.0 };
+            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(post_pt)), true, span);
+            self.try_ship_pages(eqtb, fonts, false);
+            return;
+        }
         let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         // Measured from pdflatex: REVTeX (`cls_kind == 2`) and IEEEtran (`cls_kind == 1`) use
-        // `\itemsep = 0pt` in `thebibliography`; standard classes/lists use a compact item gap.
+        // `\itemsep = 0pt` in `thebibliography`; 12pt standard article uses `10pt` `\topsep` and
+        // `8pt` `\itemsep + \parsep`; compact 10pt/11pt lists use `3pt`.
         let vgap_pt = if is_bib_item && matches!(cls_kind, 1 | 2) {
             0.0
+        } else if !is_bib_item && std_12pt {
+            if self.carryover.left_margin_extra.sp() == 0 {
+                10.0
+            } else {
+                8.0
+            }
         } else {
             3.0
         };

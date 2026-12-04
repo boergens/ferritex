@@ -54,6 +54,12 @@ impl<'a> TexVm<'a> {
                     return None;
                 }
                 self.in_document = true;
+                let doc_mark = self.interner.intern("__ftx_in_doc_marker");
+                self.eqtb.set_cs(
+                    doc_mark,
+                    CsBinding::Primitive(PrimId::Relax as u16),
+                    true,
+                );
                 if !self.at_begin_document_hooks.is_empty() {
                     let hooks = core::mem::take(&mut self.at_begin_document_hooks);
                     let mut combined = Vec::new();
@@ -510,6 +516,52 @@ impl<'a> TexVm<'a> {
                 self.push_env_hook("__ftx_env_beg_subequations");
                 return None;
             }
+            "landscape" => {
+                if self.env_stack.last().is_some_and(|e| e == "__ftx_lscape_cleared") {
+                    self.env_stack.pop();
+                    self.open_group();
+                    let pw = self.eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
+                    let ph = self.eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT);
+                    let old_tw = self
+                        .eqtb
+                        .dimen(DimenReg::FULL_TEXTWIDTH)
+                        .max(self.eqtb.dimen(DimenReg::HSIZE));
+                    let old_vs = self.eqtb.dimen(DimenReg::VSIZE);
+                    let old_ho = self.eqtb.dimen(DimenReg::HOFFSET);
+                    let old_vo = self.eqtb.dimen(DimenReg::VOFFSET);
+                    if pw < ph {
+                        self.eqtb.set_dimen(DimenReg::PDF_PAGE_WIDTH, ph, false);
+                        self.eqtb.set_dimen(DimenReg::PDF_PAGE_HEIGHT, pw, false);
+                    }
+                    if old_vs.sp() > 0 && old_tw.sp() > 0 {
+                        let cols = self.eqtb.count(CountReg::COLUMN_COUNT);
+                        let cs = self.eqtb.dimen(DimenReg::COLUMN_SEP);
+                        let col_w = if cols >= 2 {
+                            Scaled::from_sp(((old_vs - cs).sp()).max(1) / 2)
+                        } else {
+                            old_vs
+                        };
+                        self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, old_vs, false);
+                        self.eqtb.set_dimen(DimenReg::HSIZE, col_w, false);
+                        self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, false);
+                        self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, col_w, false);
+                        self.eqtb.set_dimen(DimenReg::VSIZE, old_tw, false);
+                        self.eqtb.set_dimen(DimenReg::HOFFSET, old_vo, false);
+                        self.eqtb.set_dimen(DimenReg::VOFFSET, old_ho, false);
+                    }
+                    self.env_stack.push(env);
+                    return None;
+                }
+                self.in_hmode_hint = false;
+                self.env_stack.push(String::from("__ftx_lscape_cleared"));
+                self.push_tex_snippet("\\begin{landscape}", span);
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::NewPage {
+                    clear_page: true,
+                    safe_offset,
+                    line,
+                });
+            }
             "titlepage"
             | "frontmatter"
             | "framed"
@@ -517,7 +569,6 @@ impl<'a> TexVm<'a> {
             | "tcolorbox"
             | "threeparttable"
             | "tablenotes"
-            | "landscape"
             | "spacing"
             | "IEEEbiography"
             | "IEEEbiographynophoto"
@@ -619,7 +670,7 @@ impl<'a> TexVm<'a> {
                     "framed" | "shaded" | "tcolorbox" | "mdframed" | "codebox" => {
                         "frame/shading dropped"
                     }
-                    "landscape" | "sideways" | "turn" | "rotate" | "turnpage" | "longrotatetable" => {
+                    "sideways" | "turn" | "rotate" | "turnpage" | "longrotatetable" => {
                         "rotation dropped"
                     }
                     "spacing" | "onehalfspace" | "doublespace" => "line spacing not changed",
@@ -749,9 +800,31 @@ impl<'a> TexVm<'a> {
                 });
             }
             "center" => {
+                if self.in_hmode_hint {
+                    self.in_hmode_hint = false;
+                    self.push_tex_snippet("\\begin{center}", span);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::EndParagraph {
+                        span,
+                        safe_offset,
+                        line,
+                    });
+                }
                 self.open_group();
                 self.env_stack.push(env);
-                return Some(StomachCommand::SetCentering(true));
+                self.push_tex_snippet("\\centering ", span);
+                let (safe_offset, line) = self.current_safe_main_cursor();
+                return Some(StomachCommand::VSkip {
+                    glue: GlueSpec::new(
+                        Scaled::from_pt_f64(6.0),
+                        Scaled::from_pt_f64(2.0),
+                        Scaled::from_pt_f64(2.0),
+                    ),
+                    star: false,
+                    span,
+                    safe_offset,
+                    line,
+                });
             }
             "tikzpicture" => {
                 let pic_opts = self
@@ -780,6 +853,20 @@ impl<'a> TexVm<'a> {
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
+                // `latex.ltx` `\@parboxrestore`: reset paragraph indent/skips and enable `\sloppy`
+                let em = self.fonts.em_quad(self.eqtb.font());
+                self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
+                self.eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::LEFT_SKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::RIGHT_SKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::PARFILL_SKIP, GlueSpec::hfil(), false);
+                self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                self.eqtb.set_dimen(
+                    DimenReg::EMERGENCY_STRETCH,
+                    Scaled::from_sp(em.sp().saturating_mul(3)),
+                    false,
+                );
+                self.in_hmode_hint = false;
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginSubfigure { width: sub_w, span });
             }
@@ -792,17 +879,25 @@ impl<'a> TexVm<'a> {
                     let _ = self.try_read_bracket_tokens();
                 }
                 let is_algo = env.starts_with("algorithm");
+                let is_sideways = env.starts_with("sideways");
                 let placement_spec = self
                     .try_read_bracket_tokens()
                     .map(|t| self.tokens_to_plain_text(&t))
                     .unwrap_or_else(|| {
                         if is_algo {
                             String::from("h")
+                        } else if is_sideways {
+                            String::from("p")
                         } else {
                             String::from("t")
                         }
                     });
                 let spanning = env.ends_with('*');
+                if self.env_stack.last().is_some_and(|e| e == "center") {
+                    if let Some(last) = self.env_stack.last_mut() {
+                        *last = String::from("center_had_float");
+                    }
+                }
                 if self.should_try_algo2e_env(&env) {
                     if let Some(cmd) =
                         self.try_parse_algo2e_float_env(&env, &placement_spec, spanning, span)
@@ -816,6 +911,19 @@ impl<'a> TexVm<'a> {
                 }
                 self.in_hmode_hint = false;
                 self.open_group();
+                // `latex.ltx` `\@xfloat` -> `\@parboxrestore\normalfont\normalsize`
+                let em = self.fonts.em_quad(self.eqtb.font());
+                self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
+                self.eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::LEFT_SKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::RIGHT_SKIP, GlueSpec::ZERO, false);
+                self.eqtb.set_skip(SkipReg::PARFILL_SKIP, GlueSpec::hfil(), false);
+                self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                self.eqtb.set_dimen(
+                    DimenReg::EMERGENCY_STRETCH,
+                    Scaled::from_sp(em.sp().saturating_mul(3)),
+                    false,
+                );
                 self.eqtb.set_count(CountReg::ENUM_I, 0, true); // reset subfigure a,b,c counter
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginFloat {
@@ -842,10 +950,46 @@ impl<'a> TexVm<'a> {
             }
             "verbatim" | "verbatim*" | "Verbatim" | "BVerbatim" | "LVerbatim"
             | "lstlisting" | "minted" => {
-                self.in_hmode_hint = false;
-                if matches!(env.as_str(), "Verbatim" | "BVerbatim" | "LVerbatim") {
-                    let _ = self.try_read_raw_lstlisting_brackets();
+                if env == "BVerbatim" {
+                    self.in_hmode_hint = true;
+                    let opt_s = self
+                        .try_read_raw_lstlisting_brackets()
+                        .unwrap_or_default();
+                    let framed = opt_s.contains("frame=single")
+                        || opt_s.contains("frame=box")
+                        || opt_s.contains("frame=lines");
+                    let tag = if framed {
+                        String::from("\x00BVerbatim:frame")
+                    } else {
+                        String::from("\x00BVerbatim")
+                    };
+                    let lines = self.read_raw_verbatim_env(&env);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::CodeBlock {
+                        lines,
+                        caption: Some(tag),
+                        line_numbers: false,
+                        span,
+                        safe_offset,
+                        line,
+                    });
                 }
+                self.in_hmode_hint = false;
+                let fv_tag = if matches!(env.as_str(), "Verbatim" | "LVerbatim") {
+                    let opt_s = self
+                        .try_read_raw_lstlisting_brackets()
+                        .unwrap_or_default();
+                    let framed = opt_s.contains("frame=single")
+                        || opt_s.contains("frame=box")
+                        || opt_s.contains("frame=lines");
+                    Some(if framed {
+                        String::from("\x00Verbatim:frame")
+                    } else {
+                        String::from("\x00Verbatim")
+                    })
+                } else {
+                    None
+                };
                 let (caption, label_opt, line_numbers) = if env == "lstlisting" {
                     let opt_s = self
                         .try_read_raw_lstlisting_brackets()
@@ -887,7 +1031,7 @@ impl<'a> TexVm<'a> {
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::CodeBlock {
                     lines,
-                    caption: formatted_cap,
+                    caption: formatted_cap.or(fv_tag),
                     line_numbers,
                     span,
                     safe_offset,
@@ -986,7 +1130,17 @@ impl<'a> TexVm<'a> {
             }
             return Some(StomachCommand::EndDocument);
         }
-        if let Some(pos) = self.env_stack.iter().rposition(|e| e == &env) {
+        let mut center_only_float = false;
+        if env == "center" {
+            if let Some(pos) = self
+                .env_stack
+                .iter()
+                .rposition(|e| e == "center" || e == "center_had_float")
+            {
+                center_only_float = self.env_stack[pos] == "center_had_float" && !self.in_hmode_hint;
+                self.env_stack.remove(pos);
+            }
+        } else if let Some(pos) = self.env_stack.iter().rposition(|e| e == &env) {
             self.env_stack.remove(pos);
         }
         self.push_env_hook(&format!("__ftx_env_end_{env}"));
@@ -1058,11 +1212,30 @@ impl<'a> TexVm<'a> {
             }
             return None;
         }
+        if env == "landscape" {
+            let eg = self.interner.intern("__ferritex_endgroup");
+            self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
+            self.in_hmode_hint = false;
+            let (safe_offset, line) = self.current_safe_main_cursor();
+            return Some(StomachCommand::NewPage {
+                clear_page: true,
+                safe_offset,
+                line,
+            });
+        }
         if !env.is_empty()
             && !matches!(
                 env.as_str(),
                 "end"
+                    | "center"
+                    | "itemize"
+                    | "enumerate"
+                    | "description"
+                    | "list"
                     | "minipage"
+                    | "subfigure"
+                    | "subtable"
+                    | "landscape"
                     | "thebibliography"
                     | "mcitethebibliography"
                     | "mcbibliography"
@@ -1118,8 +1291,17 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
-            "center" => Some(StomachCommand::SetCentering(false)),
+            "center" => {
+                self.in_hmode_hint = false;
+                let post_pt = if center_only_float { 18.0 } else { 6.0 };
+                self.push_tex_snippet(
+                    &format!("\\vspace{{{post_pt}pt plus 2pt minus 2pt}}"),
+                    span,
+                );
+                Some(StomachCommand::SetCentering(false))
+            }
             "subfigure" | "subtable" | "minipage" | "boxedminipage" | "varwidth" => {
+                self.in_hmode_hint = true;
                 Some(StomachCommand::EndSubfigure { span })
             }
             "figure" | "figure*" | "table" | "table*" | "algorithm" | "algorithm*"
@@ -1176,13 +1358,13 @@ impl<'a> TexVm<'a> {
             | "compactdesc" | "inparaenum" | "inparaitem" | "inparadesc" | "asparaenum"
             | "asparaitem" | "asparadesc" | "itemize*" | "enumerate*"
             | "description*" | "list" => {
-                let (safe_offset, line) = self.current_safe_main_cursor();
-                Some(StomachCommand::VSkip {
-                    glue: GlueSpec::fixed(Scaled::from_pt_f64(6.0)),
-                    star: false,
+                self.in_hmode_hint = false;
+                let outer_depth = self.eqtb.count(CountReg::ITEM_DEPTH).max(0);
+                Some(StomachCommand::ListItem {
+                    marker: String::from("\x00endlist"),
+                    indent: Scaled::from_pt_f64(18.0 * (outer_depth as f64)),
+                    dest: None,
                     span,
-                    safe_offset,
-                    line,
                 })
             }
             _ => None,
@@ -1211,7 +1393,12 @@ impl<'a> TexVm<'a> {
         } else if list_kind == "description" {
             String::new()
         } else {
-            "\u{2022}".into()
+            match depth {
+                1 => "\u{2022}".into(),
+                2 => "\u{2013}".into(),
+                3 => "\u{2217}".into(),
+                _ => "\u{00b7}".into(),
+            }
         };
         self.in_hmode_hint = true;
         Some(StomachCommand::ListItem {

@@ -795,17 +795,22 @@ pub(in crate::engine) fn ts1_symbol_code(ch: char) -> Option<u8> {
 }
 
 pub(in crate::engine) fn isolated_glyph(ch: char, font: FontKey, color_rgba: u32, span: SourceSpan, fonts: &FontSystem) -> HItem {
-    let code = if fonts.slot_tfm_name(font.tfm_id).starts_with("tc") {
-        ts1_symbol_code(ch)
+    let (eff_font, code) = if fonts.slot_tfm_name(font.tfm_id).starts_with("tc") {
+        (font, ts1_symbol_code(ch))
+    } else if let Some(c) = cm_symbol_code(ch, font.style) {
+        (font, Some(c))
+    } else if matches!(ch, '\u{2022}' | '\u{2217}' | '\u{00b7}') {
+        let sym_fk = FontKey::styled(FontStyle::MathSymbol, font.size_sp);
+        (sym_fk, cm_symbol_code(ch, FontStyle::MathSymbol))
     } else {
-        cm_symbol_code(ch, font.style)
+        (font, None)
     };
     if let Some(code) = code {
-        let gm = fonts.glyph(font, code);
+        let gm = fonts.glyph(eff_font, code);
         return HItem::Glyph {
             ch,
             tfm_code: code,
-            font,
+            font: eff_font,
             width: gm.width,
             height: gm.height,
             depth: gm.depth,

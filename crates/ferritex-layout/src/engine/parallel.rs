@@ -575,6 +575,8 @@ fn can_relocate_pages(
         }
         if !(cls_kind == 3 && nonacm) {
             let Some(LayoutElement::GlyphRun {
+                x,
+                width,
                 text,
                 color_rgba,
                 span,
@@ -583,9 +585,21 @@ fn can_relocate_pages(
             else {
                 return false;
             };
+            let exp_x = start_eqtb.dimen(DimenReg::HOFFSET)
+                + Scaled::from_sp(
+                    (start_eqtb
+                        .dimen(DimenReg::FULL_TEXTWIDTH)
+                        .max(start_eqtb.dimen(DimenReg::HSIZE))
+                        .sp()
+                        - width.sp())
+                        / 2,
+                );
             if *color_rgba != 0x0000_00ff
                 || *span != SourceSpan::default()
                 || *text != page.display_number.to_string()
+                || (*x - exp_x).sp().abs() > 4
+                || page.page_width != start_eqtb.dimen(DimenReg::PDF_PAGE_WIDTH)
+                || page.page_height != start_eqtb.dimen(DimenReg::PDF_PAGE_HEIGHT)
             {
                 return false;
             }
