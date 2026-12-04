@@ -348,14 +348,7 @@ impl<'a> TexVm<'a> {
                 self.push_tokens(body);
             }
             "backslashbox" | "diagbox" | "slashbox" => {
-                let _ = self.try_read_bracket_tokens();
-                let a = self.read_macro_arg();
-                let b = self.read_macro_arg();
-                self.approximate(span, "\\diagbox/\\slashbox: diagonal split set as 'a / b'");
-                let mut out = a;
-                out.extend(Self::str_to_other_tokens(" / ", span));
-                out.extend(b);
-                self.push_tokens(out);
+                return self.prim_diag_box(&name, span);
             }
             "rowcolors" => {
                 let _ = self.try_read_bracket_tokens();

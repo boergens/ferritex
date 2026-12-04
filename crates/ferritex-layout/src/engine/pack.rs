@@ -97,7 +97,7 @@ pub(in crate::engine) fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpa
         }
     }
     let target = match spec {
-        BoxSpec::Natural => w,
+        BoxSpec::Natural | BoxSpec::Transform(_) => w,
         BoxSpec::To(t) => t,
         BoxSpec::Spread(s) => w + s,
     };
@@ -223,7 +223,7 @@ pub(in crate::engine) fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool
     }
     let natural = x;
     let height = match spec {
-        BoxSpec::Natural => natural,
+        BoxSpec::Natural | BoxSpec::Transform(_) => natural,
         BoxSpec::To(t) => t,
         BoxSpec::Spread(s) => natural + s,
     };
@@ -253,6 +253,286 @@ pub(in crate::engine) fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool
         },
         is_vbox: true,
         text,
+    }
+}
+
+/// Scale a `LayoutBox` in-place according to `\scalebox` or `\resizebox` (`BoxTransformSpec`),
+/// preserving optical TFM identity and supporting both uniform and non-uniform `(sx, sy)` factors.
+pub(in crate::engine) fn scale_layout_box(
+    lb: &mut LayoutBox,
+    tspec: BoxTransformSpec,
+    fonts: &FontSystem,
+) {
+    let nat_w = lb.width.sp() as f64;
+    let (sx, sy) = match tspec {
+        BoxTransformSpec::Scale { sx_micro, sy_micro } => (
+            (sx_micro as f64) / 1_000_000.0,
+            (sy_micro as f64) / 1_000_000.0,
+        ),
+        BoxTransformSpec::Resize {
+            width,
+            height,
+            totalheight,
+            max_only,
+        } => {
+            let ref_v = (if totalheight {
+                lb.height + lb.depth
+            } else {
+                lb.height
+            })
+            .sp() as f64;
+            match (width, height) {
+                (Some(tw), None) => {
+                    if nat_w > 0.0 {
+                        let mut s = (tw.sp() as f64) / nat_w;
+                        if max_only && s > 1.0 {
+                            s = 1.0;
+                        }
+                        (s, s)
+                    } else {
+                        (1.0, 1.0)
+                    }
+                }
+                (None, Some(th)) => {
+                    if ref_v > 0.0 {
+                        let mut s = (th.sp() as f64) / ref_v;
+                        if max_only && s > 1.0 {
+                            s = 1.0;
+                        }
+                        (s, s)
+                    } else {
+                        (1.0, 1.0)
+                    }
+                }
+                (Some(tw), Some(th)) => {
+                    let mut sx = if nat_w > 0.0 {
+                        (tw.sp() as f64) / nat_w
+                    } else {
+                        1.0
+                    };
+                    let mut sy = if ref_v > 0.0 {
+                        (th.sp() as f64) / ref_v
+                    } else {
+                        1.0
+                    };
+                    if max_only {
+                        sx = sx.min(1.0);
+                        sy = sy.min(1.0);
+                    }
+                    (sx, sy)
+                }
+                (None, None) => (1.0, 1.0),
+            }
+        }
+    };
+
+    let sx_abs = sx.abs().clamp(0.0, 100.0);
+    let sy_abs = sy.abs().clamp(0.0, 100.0);
+    if sx_abs < 1e-6 || sy_abs < 1e-6 {
+        lb.width = Scaled::ZERO;
+        lb.height = Scaled::ZERO;
+        lb.depth = Scaled::ZERO;
+        lb.elements.clear();
+        return;
+    }
+
+    let sc_x = |v: Scaled| -> Scaled {
+        Scaled::from_sp(((v.sp() as f64) * sx_abs).round().clamp(-1.0e9, 1.0e9) as i32)
+    };
+    let sc_y = |v: Scaled| -> Scaled {
+        Scaled::from_sp(((v.sp() as f64) * sy_abs).round().clamp(-1.0e9, 1.0e9) as i32)
+    };
+    let sc_lw = |v: Scaled| -> Scaled {
+        let avg = 0.5 * (sx_abs + sy_abs);
+        Scaled::from_sp(((v.sp() as f64) * avg).round().clamp(1.0, 1.0e9) as i32)
+    };
+
+    if (sx_abs - 1.0).abs() < 1e-6 && (sy_abs - 1.0).abs() < 1e-6 {
+        if let BoxTransformSpec::Resize {
+            width: Some(tw),
+            max_only: false,
+            ..
+        } = tspec
+        {
+            lb.width = tw;
+        }
+        return;
+    }
+
+    lb.width = match tspec {
+        BoxTransformSpec::Resize {
+            width: Some(tw),
+            max_only: false,
+            ..
+        } => tw,
+        _ => sc_x(lb.width),
+    };
+    let scaled_h = sc_y(lb.height);
+    let scaled_d = sc_y(lb.depth);
+    match tspec {
+        BoxTransformSpec::Resize {
+            height: Some(th),
+            totalheight: false,
+            max_only: false,
+            ..
+        } => {
+            lb.height = th;
+            lb.depth = scaled_d;
+        }
+        BoxTransformSpec::Resize {
+            height: Some(th),
+            totalheight: true,
+            max_only: false,
+            ..
+        } => {
+            lb.height = scaled_h;
+            lb.depth = (th - scaled_h).max(Scaled::ZERO);
+        }
+        _ => {
+            lb.height = scaled_h;
+            lb.depth = scaled_d;
+        }
+    }
+
+    for el in &mut lb.elements {
+        match el {
+            LayoutElement::GlyphRun {
+                x,
+                baseline_y,
+                font,
+                width,
+                ..
+            } => {
+                let resolved = fonts.resolve(*font);
+                let new_size = sc_y(font.size_sp).max(Scaled::from_sp(655));
+                let old_hz = 1.0 + (font.expand_permille as f64) / 1000.0;
+                let new_hz = old_hz * (sx_abs / sy_abs);
+                let new_exp = if (new_hz - 1.0).abs() < 1e-4 {
+                    0
+                } else {
+                    ((new_hz - 1.0) * 1000.0).round().clamp(-950.0, 30000.0) as i16
+                };
+                *font = FontKey {
+                    style: resolved.style,
+                    size_sp: new_size,
+                    tfm_id: resolved.tfm_id | 0x8000,
+                    expand_permille: new_exp,
+                };
+                *x = sc_x(*x);
+                *baseline_y = sc_y(*baseline_y);
+                *width = sc_x(*width);
+            }
+            LayoutElement::Rule {
+                x,
+                top_y,
+                width,
+                height,
+                ..
+            } => {
+                *x = sc_x(*x);
+                *top_y = sc_y(*top_y);
+                *width = sc_x(*width);
+                *height = sc_y(*height);
+            }
+            LayoutElement::Image {
+                x,
+                top_y,
+                width,
+                height,
+                ..
+            }
+            | LayoutElement::LinkAnnotation {
+                x,
+                top_y,
+                width,
+                height,
+                ..
+            } => {
+                *x = sc_x(*x);
+                *top_y = sc_y(*top_y);
+                *width = sc_x(*width);
+                *height = sc_y(*height);
+            }
+            LayoutElement::Destination { x, top_y, .. } => {
+                *x = sc_x(*x);
+                *top_y = sc_y(*top_y);
+            }
+            LayoutElement::VectorGraphic {
+                x,
+                top_y,
+                width,
+                height,
+                ops,
+                ..
+            } => {
+                *x = sc_x(*x);
+                *top_y = sc_y(*top_y);
+                *width = sc_x(*width);
+                *height = sc_y(*height);
+                for op in ops {
+                    match op {
+                        VectorOp::Path {
+                            points, line_width, ..
+                        } => {
+                            for p in points {
+                                p.0 = sc_x(p.0);
+                                p.1 = sc_y(p.1);
+                            }
+                            *line_width = sc_lw(*line_width);
+                        }
+                        VectorOp::CubicBezier {
+                            start,
+                            c1,
+                            c2,
+                            end,
+                            line_width,
+                            ..
+                        } => {
+                            start.0 = sc_x(start.0);
+                            start.1 = sc_y(start.1);
+                            c1.0 = sc_x(c1.0);
+                            c1.1 = sc_y(c1.1);
+                            c2.0 = sc_x(c2.0);
+                            c2.1 = sc_y(c2.1);
+                            end.0 = sc_x(end.0);
+                            end.1 = sc_y(end.1);
+                            *line_width = sc_lw(*line_width);
+                        }
+                        VectorOp::Rect {
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                            corner_radius,
+                            line_width,
+                            ..
+                        } => {
+                            *rx = sc_x(*rx);
+                            *ry = sc_y(*ry);
+                            *rw = sc_x(*rw);
+                            *rh = sc_y(*rh);
+                            *corner_radius = sc_lw(*corner_radius);
+                            *line_width = sc_lw(*line_width);
+                        }
+                        VectorOp::Ellipse {
+                            cx,
+                            cy,
+                            rx,
+                            ry,
+                            line_width,
+                            ..
+                        } => {
+                            *cx = sc_x(*cx);
+                            *cy = sc_y(*cy);
+                            *rx = sc_x(*rx);
+                            *ry = sc_y(*ry);
+                            *line_width = sc_lw(*line_width);
+                        }
+                        VectorOp::RawPdfLiteral(_) => {}
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -18,6 +18,145 @@ pub enum TableVAlign {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ColKind {
+    #[default]
+    Auto,
+    Paragraph {
+        width: Scaled,
+        valign: TableVAlign,
+        justify: bool,
+    },
+    StretchX {
+        valign: TableVAlign,
+        justify: bool,
+        weight_permille: u16,
+        proportional_natural: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColSpec {
+    pub align: ColAlign,
+    pub kind: ColKind,
+}
+
+impl Default for ColSpec {
+    fn default() -> Self {
+        Self {
+            align: ColAlign::Left,
+            kind: ColKind::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct ColBoundarySpec {
+    pub suppress_left_pad: bool,
+    pub suppress_right_pad: bool,
+    pub vrules_before: u8,
+    pub vrules_after: u8,
+    pub sep_cell: Option<TableCell>,
+    pub extracolsep_stretch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableTargetWidth {
+    /// `tabularx` / `tabulary` / `tabu to <w>`: stretch `X` (or `L`/`C`/`R`/`J`) columns.
+    TabularX(Scaled),
+    /// `tabular*`: stretch inter-column gaps via `@{\extracolsep{\fill}}` (or evenly across inner gaps).
+    TabularStar(Scaled),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct TableSpec {
+    pub cols: Vec<ColSpec>,
+    /// Length `cols.len() + 1`: `boundaries[0]` is left outer edge, `boundaries[j]` is between
+    /// col `j-1` and col `j`, and `boundaries[N]` is right outer edge.
+    pub boundaries: Vec<ColBoundarySpec>,
+    pub target_width: Option<TableTargetWidth>,
+    pub valign: TableVAlign,
+    /// `\arraystretch` * 1000 (`1000` = `1.0`).
+    pub arraystretch_permille: i32,
+    /// True forPlain TeX `\halign` (0pt outer padding, natural template spacing rather than `\tabcolsep`).
+    pub is_halign: bool,
+}
+
+impl TableSpec {
+    pub fn from_aligns(col_aligns: &[ColAlign], arraystretch_permille: i32) -> Self {
+        let cols: Vec<ColSpec> = col_aligns
+            .iter()
+            .map(|&align| ColSpec {
+                align,
+                kind: ColKind::Auto,
+            })
+            .collect();
+        let n = cols.len().max(1);
+        Self {
+            cols,
+            boundaries: vec![ColBoundarySpec::default(); n + 1],
+            target_width: None,
+            valign: TableVAlign::Center,
+            arraystretch_permille: arraystretch_permille.max(250),
+            is_halign: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MultiRowWidth {
+    #[default]
+    Natural,
+    ColSpec,
+    Fixed(Scaled),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MultiRowSpec {
+    pub nrows: i32,
+    pub vpos: TableVAlign,
+    pub width: MultiRowWidth,
+    pub vmove: Scaled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct TableCellMeta {
+    pub is_multicolumn: bool,
+    pub mc_vrules_left: u8,
+    pub mc_vrules_right: u8,
+    pub mc_suppress_left_pad: bool,
+    pub mc_suppress_right_pad: bool,
+    pub mc_par_spec: Option<(Scaled, TableVAlign, bool)>,
+    pub multirow: Option<MultiRowSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PartialRule {
+    /// 0-based inclusive start column.
+    pub start_col: usize,
+    /// 0-based inclusive end column.
+    pub end_col: usize,
+    pub thickness: Scaled,
+    pub trim_left: Scaled,
+    pub trim_right: Scaled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxTransformSpec {
+    /// `\scalebox{sx}[sy]{...}` in micro-units (`1_000_000` = `1.0`).
+    Scale {
+        sx_micro: i64,
+        sy_micro: i64,
+    },
+    /// `\resizebox[*]{width}{height}{...}` (`None` = `!` proportional).
+    Resize {
+        width: Option<Scaled>,
+        height: Option<Scaled>,
+        totalheight: bool,
+        max_only: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum LongtableSection {
     #[default]
     Body,
@@ -29,6 +168,7 @@ pub enum LongtableSection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NestedTableData {
+    pub spec: TableSpec,
     pub col_aligns: Vec<ColAlign>,
     pub rows: Vec<TableRow>,
     pub valign: TableVAlign,
@@ -54,6 +194,28 @@ pub enum TableCellSegment {
         span: SourceSpan,
     },
     NestedTable(Box<NestedTableData>),
+    CellMeta(Box<TableCellMeta>),
+    DiagBox {
+        backslash: bool,
+        opt_width: Option<Scaled>,
+        left: Box<TableCell>,
+        right: Box<TableCell>,
+    },
+    ScaledCell {
+        spec: BoxTransformSpec,
+        inner: Box<TableCell>,
+    },
+    InlineRule {
+        width: Scaled,
+        height: Scaled,
+        depth: Scaled,
+        color_rgba: u32,
+        span: SourceSpan,
+    },
+    LineBreak {
+        extra_vspace: Scaled,
+    },
+    VSkip(Scaled),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +229,17 @@ pub struct TableCell {
 pub enum TableRow {
     Rule {
         thickness: Scaled,
+    },
+    BooktabsRule {
+        thickness: Scaled,
+        above_sep: Scaled,
+        below_sep: Scaled,
+    },
+    PartialRules {
+        rules: Vec<PartialRule>,
+        above_sep: Scaled,
+        below_sep: Scaled,
+        closed: bool,
     },
     Cells(Vec<TableCell>),
     Caption {
@@ -336,6 +509,7 @@ pub enum StomachCommand {
         span: SourceSpan,
     },
     AlignmentTable {
+        spec: TableSpec,
         col_aligns: Vec<ColAlign>,
         rows: Vec<TableRow>,
         centered: bool,
@@ -537,6 +711,7 @@ pub enum BoxSpec {
     Natural,
     To(Scaled),
     Spread(Scaled),
+    Transform(BoxTransformSpec),
 }
 
 /// What happens to a finished box (tex.web §1075 `box_end`).

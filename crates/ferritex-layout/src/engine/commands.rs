@@ -19,6 +19,7 @@ impl StomachBuilder {
             && self.saved_caption_centering.is_none()
             && self.deferred_abstract_ctx.is_none()
             && self.deferred_abstract_vitems.is_empty()
+            && self.box_stack.is_empty()
     }
 
     pub(in crate::engine) fn new(base_shipped_count: usize) -> Self {
@@ -333,15 +334,39 @@ impl StomachBuilder {
                 }));
             }
             StomachCommand::AlignmentTable {
+                spec,
                 col_aligns,
                 rows,
                 centered,
                 span,
                 ..
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                self.layout_alignment_table(&col_aligns, &rows, centered, eqtb, fonts, span);
-                self.try_ship_pages(eqtb, fonts, false);
+                if self.in_hbox() {
+                    let tbox = self.layout_alignment_table_as_box(
+                        &spec,
+                        &col_aligns,
+                        &rows,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.hlist.push(HItem::Box(tbox));
+                    set_space_factor(eqtb, 1000);
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.layout_alignment_table(
+                        &spec,
+                        &col_aligns,
+                        &rows,
+                        centered,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.try_ship_pages(eqtb, fonts, false);
+                }
             }
             StomachCommand::Footnote {
                 marker,
@@ -1433,9 +1458,8 @@ impl StomachBuilder {
                         && l.comment.is_none()
                         && l.body.segments.iter().all(|s| match s {
                             TableCellSegment::Text { text, .. } => text.trim().is_empty(),
-                            TableCellSegment::Math(_)
-                            | TableCellSegment::Image { .. }
-                            | TableCellSegment::NestedTable(_) => false,
+                            TableCellSegment::CellMeta(_) => true,
+                            _ => false,
                         })
                 };
                 let mut filtered_lines = Vec::with_capacity(lines.len());
@@ -1933,7 +1957,11 @@ impl StomachBuilder {
         Some(match frame.saved_vlist {
             None => {
                 let items = core::mem::replace(&mut self.hlist, frame.saved_hlist);
-                hpack(items, frame.spec, span)
+                let mut b = hpack(items, frame.spec, span);
+                if let BoxSpec::Transform(tspec) = frame.spec {
+                    scale_layout_box(&mut b.layout, tspec, fonts);
+                }
+                b
             }
             Some(saved) => {
                 let vitems = core::mem::take(&mut self.carryover.pending_vitems);
@@ -1992,6 +2020,12 @@ impl StomachBuilder {
         };
         let lb = b.layout;
         if outer_hmode || self.in_hbox() || !self.hlist.is_empty() {
+            if self.hlist.is_empty()
+                && (!self.float_stack.is_empty() || !self.subfig_stack.is_empty())
+            {
+                // `latex.ltx` `\@floatboxreset` / `\@setminipage` sets `\parindent\z@` inside floats and minipages.
+                self.carryover.suppress_next_indent = true;
+            }
             // §1076: in horizontal mode the box goes into the list, shifted down by `down`;
             // the list sees height `h - down` and depth `d + down` (§653).
             let mut elements = Vec::with_capacity(lb.elements.len());

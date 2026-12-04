@@ -134,14 +134,14 @@ enum ExpClass {
 
 /// A box under construction in the VM (its group is open).
 #[derive(Clone, Copy, Debug)]
-struct OpenBox {
+pub(in crate::vm) struct OpenBox {
     /// Group level inside the box; the box ends when the level drops below it.
-    level: u32,
-    kind: BoxKind,
-    context: BoxContext,
+    pub(in crate::vm) level: u32,
+    pub(in crate::vm) kind: BoxKind,
+    pub(in crate::vm) context: BoxContext,
     /// `in_hmode_hint` of the enclosing list.
-    outer_hmode: bool,
-    span: SourceSpan,
+    pub(in crate::vm) outer_hmode: bool,
+    pub(in crate::vm) span: SourceSpan,
 }
 
 /// Dynamic TeX82 + e-TeX + pdfTeX Mouth & Macro Expansion Virtual Machine.
@@ -156,7 +156,10 @@ pub struct TexVm<'a> {
     /// Capacity limits, budgets and input-stack bookkeeping (`limits.rs`).
     guard: RunGuard,
     /// Boxes whose group is open, innermost last (TeX's semantic nest for boxes).
-    box_nest: Vec<OpenBox>,
+    pub(in crate::vm) box_nest: Vec<OpenBox>,
+    pub(in crate::vm) table_cell_depth: u32,
+    pub(in crate::vm) pending_cell_multirow: Option<MultiRowSpec>,
+    pub(in crate::vm) pending_cell_diagbox: Option<(bool, Option<Scaled>, TableCell, TableCell)>,
     /// `EndBox` commands for box groups that just closed (and a character held back behind
     /// a `CharBoundary`), returned before reading on.
     pending_box_ends: Vec<StomachCommand>,
@@ -268,6 +271,9 @@ impl<'a> TexVm<'a> {
             input_stack: Vec::with_capacity(8),
             guard: RunGuard::new(),
             box_nest: Vec::new(),
+            table_cell_depth: 0,
+            pending_cell_multirow: None,
+            pending_cell_diagbox: None,
             pending_box_ends: Vec::new(),
             par_cs,
             frozen_relax_cs,
@@ -365,6 +371,9 @@ impl<'a> TexVm<'a> {
             input_stack: Vec::new(),
             guard: RunGuard::new(),
             box_nest: Vec::new(),
+            table_cell_depth: 0,
+            pending_cell_multirow: None,
+            pending_cell_diagbox: None,
             pending_box_ends: Vec::new(),
             par_cs: CsId(0),
             frozen_relax_cs: CsId(0),
@@ -474,6 +483,9 @@ impl<'a> TexVm<'a> {
             input_stack: Vec::with_capacity(8),
             guard: RunGuard::new(),
             box_nest: Vec::new(),
+            table_cell_depth: 0,
+            pending_cell_multirow: None,
+            pending_cell_diagbox: None,
             pending_box_ends: Vec::new(),
             par_cs,
             frozen_relax_cs,

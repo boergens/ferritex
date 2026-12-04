@@ -10,9 +10,10 @@ use ferritex_core::{
 use ferritex_fonts::FontSystem;
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
-    BoxContext, BoxKind, BoxSpec, ColAlign, ColorPalette, HyperrefConfig, JobDate, ResourceLimits,
-    ScannerState, StomachCommand, TableCell, TableCellSegment, TableRow, TexVm, TheoremEnvSpec,
-    TikzAnchor, Transcript, VmDiagnostic,
+    BoxContext, BoxKind, BoxSpec, BoxTransformSpec, ColAlign, ColKind, ColSpec, ColorPalette,
+    HyperrefConfig, JobDate, MultiRowWidth, PartialRule, ResourceLimits, ScannerState,
+    StomachCommand, TableCell, TableCellMeta, TableCellSegment, TableRow, TableSpec,
+    TableTargetWidth, TableVAlign, TexVm, TheoremEnvSpec, TikzAnchor, Transcript, VmDiagnostic,
 };
 
 use crate::boxes::{
@@ -239,15 +240,6 @@ struct GlueSet {
     stretching: bool,
     order: GlueOrder,
     ratio: f64,
-}
-
-enum MeasuredTableRow {
-    Rule(Scaled),
-    Cells {
-        cells: Vec<(LayoutBox, Option<ColAlign>, usize)>,
-        height: Scaled,
-        depth: Scaled,
-    },
 }
 
 #[cfg(test)]

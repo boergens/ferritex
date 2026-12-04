@@ -821,7 +821,9 @@ impl<'a> PdfFonts<'a> {
             crate::write_pdf_literal_bytes(&mut lit_s, &lit);
             s.push_str("BT /FB ");
             crate::push_f3(s, size);
-            s.push_str(" Tf 1 0 0 1 ");
+            s.push_str(" Tf ");
+            crate::push_f3(s, hz);
+            s.push_str(" 0 0 1 ");
             crate::push_f3(s, x_bp);
             s.push(' ');
             crate::push_f3(s, y_bp);

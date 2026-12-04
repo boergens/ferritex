@@ -38,65 +38,56 @@ impl<'a> TexVm<'a> {
         None
     }
 
-    /// `dispatch_primitive` for `PrimId::ResizeBox`.
-    pub(in crate::vm) fn prim_resize_box(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
-        let is_adjustbox = self.bound_prim_name(cs_id) == "adjustbox";
-        let _ = self.consume_optional_star();
-        if is_adjustbox {
-            let _ = self.try_read_bracket_tokens();
-            let kv_toks = self.read_macro_arg();
-            let kv_s = self.tokens_to_serialized_tex(&kv_toks);
-            let body = self.read_macro_arg();
-            self.approximate(span, "\\adjustbox: content not scaled (width becomes \\hsize)");
-            let mut w_dim = Scaled::ZERO;
-            let mut is_max_w = false;
-            for item in kv_s.split(',') {
-                if let Some((k, v)) = item.split_once('=') {
-                    let kt = k.trim();
-                    if kt == "width" {
-                        w_dim = self.parse_dimen_from_str(v.trim());
-                        is_max_w = false;
-                    } else if kt == "max width" {
-                        w_dim = self.parse_dimen_from_str(v.trim());
-                        is_max_w = true;
-                    }
-                }
-            }
-            self.open_group();
-            if w_dim.sp() > 0 {
-                let cur_hsize = self.eqtb.dimen(DimenReg::HSIZE);
-                let target = if is_max_w && cur_hsize.sp() > 0 {
-                    cur_hsize.min(w_dim)
-                } else {
-                    w_dim
-                };
-                self.eqtb.set_dimen(DimenReg::HSIZE, target, false);
-            }
-            let mut wrapped = body;
-            wrapped.push(Token::new(
-                TokenKind::Char {
-                    ch: '}',
-                    cat: CatCode::EndGroup,
-                },
-                span,
-            ));
-            self.push_tokens(wrapped);
+    pub(in crate::vm) fn eval_dimen_expr(&mut self, raw: &str) -> Scaled {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Scaled::ZERO;
+        }
+        let expr = if s.contains("\\dimexpr") {
+            format!("{s}\\relax ")
+        } else {
+            format!("\\dimexpr {s}\\relax ")
+        };
+        let saved_stack = core::mem::take(&mut self.input_stack);
+        let saved_diags = self.diagnostics.len();
+        let saved_approx = self.approximation_count;
+        self.push_frame(InputFrame::from_snippet(Arc::from(expr.as_bytes()), 1));
+        let val = self.read_stream_dimen();
+        let had_err = self.diagnostics.len() > saved_diags;
+        if had_err {
+            self.diagnostics.truncate(saved_diags);
+            self.approximation_count = saved_approx;
+        }
+        self.input_stack = saved_stack;
+        if !had_err && val != Scaled::ZERO {
+            return val;
+        }
+        self.parse_dimen_from_str(s)
+    }
+
+    pub(in crate::vm) fn begin_transform_hbox(
+        &mut self,
+        tspec: BoxTransformSpec,
+        body: Vec<Token>,
+        span: SourceSpan,
+    ) -> Option<StomachCommand> {
+        if self.guard.stop.is_some() {
             return None;
         }
-        let w_toks = self.read_macro_arg();
-        let w_s = self.tokens_to_serialized_tex(&w_toks);
-        let _h_s = self.read_braced_or_word_text();
-        let body = self.read_macro_arg();
-        self.approximate(span, "\\resizebox: content not scaled (width becomes \\hsize)");
-        let w_dim = if w_s.trim() == "!" {
-            Scaled::ZERO
-        } else {
-            self.parse_dimen_from_str(&w_s)
-        };
         self.open_group();
-        if w_dim.sp() > 0 {
-            self.eqtb.set_dimen(DimenReg::HSIZE, w_dim, false);
+        if self.guard.stop.is_some() {
+            return None;
         }
+        // `\scalebox` and `\resizebox` begin with `\leavevmode` (`graphicx.sty`), entering
+        // horizontal mode so surrounding `\centering` and inline text flow naturally.
+        self.in_hmode_hint = true;
+        self.box_nest.push(OpenBox {
+            level: self.eqtb.group_level(),
+            kind: BoxKind::H,
+            context: BoxContext::Append,
+            outer_hmode: true,
+            span,
+        });
         let mut wrapped = body;
         wrapped.push(Token::new(
             TokenKind::Char {
@@ -106,7 +97,139 @@ impl<'a> TexVm<'a> {
             span,
         ));
         self.push_tokens(wrapped);
-        None
+        Some(StomachCommand::BeginBox {
+            kind: BoxKind::H,
+            spec: BoxSpec::Transform(tspec),
+            span,
+        })
+    }
+
+    /// `dispatch_primitive` for `PrimId::ScaleBox`.
+    pub(in crate::vm) fn prim_scale_box(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let sx_toks = self.read_macro_arg();
+        let sx_exp = self.expand_token_vec(sx_toks);
+        let sx_s = self.tokens_to_plain_text(&sx_exp);
+        let sy_opt = self.try_read_bracket_tokens().map(|t| {
+            let exp = self.expand_token_vec(t);
+            self.tokens_to_plain_text(&exp)
+        });
+        let body = self.read_macro_arg();
+        let sx = sx_s.trim().parse::<f64>().unwrap_or(1.0);
+        let sy = sy_opt
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(sx);
+        let sx_micro = (sx * 1_000_000.0).round() as i64;
+        let sy_micro = (sy * 1_000_000.0).round() as i64;
+        self.begin_transform_hbox(BoxTransformSpec::Scale { sx_micro, sy_micro }, body, span)
+    }
+
+    /// `dispatch_primitive` for `PrimId::ResizeBox`.
+    pub(in crate::vm) fn prim_resize_box(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
+        let is_adjustbox = self.bound_prim_name(cs_id) == "adjustbox";
+        let totalheight = self.consume_optional_star();
+        if is_adjustbox {
+            let _ = self.try_read_bracket_tokens();
+            let kv_toks = self.read_macro_arg();
+            let kv_exp = self.expand_token_vec(kv_toks);
+            let kv_s = self.tokens_to_serialized_tex(&kv_exp);
+            let body = self.read_macro_arg();
+            let mut req_w: Option<Scaled> = None;
+            let mut req_h: Option<Scaled> = None;
+            let mut max_only = false;
+            let mut use_total_h = false;
+            let mut scale_opt: Option<f64> = None;
+            for item in Self::split_graphicx_kv_items(&kv_s) {
+                if let Some((k, v)) = item.split_once('=') {
+                    let kt = k.trim();
+                    let vt = Self::strip_outer_braces(v);
+                    match kt {
+                        "width" => {
+                            if vt != "!" {
+                                req_w = Some(self.eval_dimen_expr(vt));
+                            }
+                            max_only = false;
+                        }
+                        "max width" => {
+                            req_w = Some(self.eval_dimen_expr(vt));
+                            max_only = true;
+                        }
+                        "height" => {
+                            if vt != "!" {
+                                req_h = Some(self.eval_dimen_expr(vt));
+                            }
+                        }
+                        "totalheight" => {
+                            if vt != "!" {
+                                req_h = Some(self.eval_dimen_expr(vt));
+                                use_total_h = true;
+                            }
+                        }
+                        "max totalheight" | "max height" => {
+                            req_h = Some(self.eval_dimen_expr(vt));
+                            use_total_h = kt == "max totalheight";
+                            max_only = true;
+                        }
+                        "scale" => {
+                            scale_opt = vt.parse::<f64>().ok();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(sc) = scale_opt {
+                let m = (sc * 1_000_000.0).round() as i64;
+                return self.begin_transform_hbox(
+                    BoxTransformSpec::Scale {
+                        sx_micro: m,
+                        sy_micro: m,
+                    },
+                    body,
+                    span,
+                );
+            }
+            if req_w.is_some() || req_h.is_some() {
+                return self.begin_transform_hbox(
+                    BoxTransformSpec::Resize {
+                        width: req_w,
+                        height: req_h,
+                        totalheight: use_total_h,
+                        max_only,
+                    },
+                    body,
+                    span,
+                );
+            }
+            self.push_tokens(body);
+            return None;
+        }
+        let w_toks = self.read_macro_arg();
+        let w_exp = self.expand_token_vec(w_toks);
+        let w_s = self.tokens_to_serialized_tex(&w_exp);
+        let h_toks = self.read_macro_arg();
+        let h_exp = self.expand_token_vec(h_toks);
+        let h_s = self.tokens_to_serialized_tex(&h_exp);
+        let body = self.read_macro_arg();
+        let width = if w_s.trim() == "!" {
+            None
+        } else {
+            Some(self.eval_dimen_expr(&w_s))
+        };
+        let height = if h_s.trim() == "!" {
+            None
+        } else {
+            Some(self.eval_dimen_expr(&h_s))
+        };
+        self.begin_transform_hbox(
+            BoxTransformSpec::Resize {
+                width,
+                height,
+                totalheight,
+                max_only: false,
+            },
+            body,
+            span,
+        )
     }
 
     /// `dispatch_primitive` for `PrimId::TikzInline`.

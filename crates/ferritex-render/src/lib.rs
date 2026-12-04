@@ -398,8 +398,8 @@ fn render_page_svg_into(
             } => {
                 let x_bp = x.to_bp_f64();
                 let y_bp = top_y.to_bp_f64();
-                let w = width.to_bp_f64().max(0.25);
-                let h = height.to_bp_f64().max(0.35);
+                let w = width.to_bp_f64().max(0.20);
+                let h = height.to_bp_f64().max(0.20);
                 svg.push_str(r#"<rect x=""#);
                 push_f64_2(svg, x_bp);
                 svg.push_str(r#"" y=""#);

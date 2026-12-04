@@ -1319,6 +1319,12 @@ impl FontSystem {
     /// not cmr10 scaled). The size is kept; the nearest listed size picks the font.
     #[inline]
     pub fn resolve(&self, key: FontKey) -> FontKey {
+        if key.tfm_id & 0x8000 != 0 {
+            return FontKey {
+                tfm_id: key.tfm_id & 0x7fff,
+                ..key
+            };
+        }
         let idx = key.style as usize;
         if key.tfm_id as usize != idx || idx >= 8 {
             return key;
@@ -1596,6 +1602,7 @@ impl FontSystem {
     /// Interword glue (`\fontdimen` 2–4, as assigned if they were).
     #[inline]
     pub fn space_glue(&self, key: FontKey) -> GlueSpec {
+        let key = self.resolve(key);
         let g = self.tfm_for_key(key).space_glue(key.size_sp);
         if self.slots.get(key.tfm_id as usize).is_some_and(|d| d.params.is_empty()) {
             return g;
@@ -1609,12 +1616,14 @@ impl FontSystem {
 
     #[inline]
     pub fn em_quad(&self, key: FontKey) -> Scaled {
+        let key = self.resolve(key);
         self.param_override(key.tfm_id, 6)
             .unwrap_or_else(|| self.tfm_for_key(key).quad(key.size_sp))
     }
 
     #[inline]
     pub fn ex_height(&self, key: FontKey) -> Scaled {
+        let key = self.resolve(key);
         self.param_override(key.tfm_id, 5)
             .unwrap_or_else(|| self.tfm_for_key(key).x_height(key.size_sp))
     }

@@ -1565,9 +1565,9 @@ where
                     push_pdf_rgb(&mut s, cur_color);
                 }
                 let x_bp = x.to_bp_f64();
-                let h_bp = height.to_bp_f64().max(0.25);
+                let h_bp = height.to_bp_f64().max(0.15);
                 let y_bp = page_h_bp - top_y.to_bp_f64() - h_bp;
-                let w_bp = width.to_bp_f64().max(0.25);
+                let w_bp = width.to_bp_f64().max(0.15);
                 push_f3(&mut s, x_bp);
                 s.push(' ');
                 push_f3(&mut s, y_bp);

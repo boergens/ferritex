@@ -592,8 +592,11 @@ impl<'a> TexVm<'a> {
                 }
                 self.in_hmode_hint = false;
                 let (col_aligns, rows) = self.parse_halign_body();
+                let mut spec = TableSpec::from_aligns(&col_aligns, 1000);
+                spec.is_halign = true;
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 Some(StomachCommand::AlignmentTable {
+                    spec,
                     col_aligns,
                     rows,
                     centered: false,
@@ -1068,16 +1071,7 @@ impl<'a> TexVm<'a> {
                 self.push_tokens(body);
                 None
             }
-            PrimId::ScaleBox => {
-                let sx = self.read_braced_or_word_text();
-                let sy = self.try_read_bracket_tokens();
-                let body = self.read_macro_arg();
-                if sx.trim().parse::<f64>().map_or(true, |s| s != 1.0) || sy.is_some() {
-                    self.approximate(span, "\\scalebox: scaling dropped");
-                }
-                self.push_tokens(body);
-                None
-            }
+            PrimId::ScaleBox => self.prim_scale_box(span),
             PrimId::ResizeBox => self.prim_resize_box(cs_id, span),
             PrimId::UseTikzLibrary => {
                 // `\usetikzlibrary{positioning,calc}` / `\pgfplotsset{...}` / `\tikzset{...}`:
@@ -2231,15 +2225,7 @@ impl<'a> TexVm<'a> {
                     self.approximate(span, "\\multicolumn: outside an alignment, set as text");
                     self.push_tokens(body);
                 } else {
-                    // `\multirow[vpos]{nrows}[bigstruts]{width}[vmove]{text}`
-                    let _ = self.try_read_bracket_tokens();
-                    let _nrows = self.read_macro_arg();
-                    let _ = self.try_read_bracket_tokens();
-                    let _width = self.read_macro_arg();
-                    let _ = self.try_read_bracket_tokens();
-                    let body = self.read_macro_arg();
-                    self.approximate(span, "\\multirow: row span ignored");
-                    self.push_tokens(body);
+                    self.prim_multi_row(span);
                 }
                 None
             }

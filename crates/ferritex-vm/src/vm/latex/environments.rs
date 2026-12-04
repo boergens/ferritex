@@ -89,45 +89,8 @@ impl<'a> TexVm<'a> {
             }
             "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"
             | "supertabular" | "mpsupertabular" | "xtabular" | "oldtabular" | "tabu"
-            | "longtabu" => {
-                if matches!(env.as_str(), "tabular*" | "tabularx" | "tabulary") {
-                    let _ = self.read_braced_or_word_text();
-                    self.approximate(span, format!("{env}: target width ignored"));
-                } else if matches!(env.as_str(), "tabu" | "longtabu") {
-                    if self.try_consume_keyword("to") || self.try_consume_keyword("spread") {
-                        let _ = self.read_stream_dimen();
-                        self.approximate(span, format!("{env}: target width ignored"));
-                    }
-                }
-                // [t]/[b] only moves the table relative to the surrounding baseline.
-                let _ = self.try_read_bracket_tokens();
-                let col_toks = self.read_macro_arg();
-                let col_exp = self.expand_zero_arg_macros(&col_toks);
-                let col_spec = self.tokens_to_serialized_tex(&col_exp);
-                let (col_aligns, rows) = self.parse_latex_tabular(&col_spec, &env);
-                let (safe_offset, line) = self.current_safe_main_cursor();
-                return Some(StomachCommand::AlignmentTable {
-                    col_aligns,
-                    rows,
-                    centered: true,
-                    span,
-                    safe_offset,
-                    line,
-                });
-            }
-            "deluxetable" | "deluxetable*" => {
-                let col_spec = self.read_braced_or_word_text();
-                let _ = self.try_read_bracket_tokens();
-                let (col_aligns, rows) = self.parse_deluxetable(&col_spec, &env);
-                let (safe_offset, line) = self.current_safe_main_cursor();
-                return Some(StomachCommand::AlignmentTable {
-                    col_aligns,
-                    rows,
-                    centered: true,
-                    span,
-                    safe_offset,
-                    line,
-                });
+            | "longtabu" | "deluxetable" | "deluxetable*" => {
+                return Some(self.begin_alignment_table_env(&env, span));
             }
             "comment" | "filecontents" | "filecontents*" | "CCSXML" | "pspicture"
             | "pspicture*" | "pgfpicture" | "forest" | "bchart" | "dependency"
