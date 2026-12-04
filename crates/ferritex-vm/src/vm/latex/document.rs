@@ -93,7 +93,7 @@ impl<'a> TexVm<'a> {
                 geom_opt_s,
                 &mut switched_twocol,
                 span,
-            );
+            ) || self.apply_science_package(&pkg_lower, span);
             self.apply_algo_package_options(&pkg_lower, opts.as_deref());
 
             if !handled_geom
@@ -660,7 +660,9 @@ impl<'a> TexVm<'a> {
             "alsoaffiliation" => {
                 let opt = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
-                self.append_affiliation_tokens(opt, raw, span);
+                if !self.capture_science_affiliation("alsoaffiliation", opt.clone(), raw.clone(), span) {
+                    self.append_affiliation_tokens(opt, raw, span);
+                }
             }
             "Author" => {
                 let raw = self.read_macro_arg();
@@ -753,15 +755,18 @@ impl<'a> TexVm<'a> {
                     return self.emit_thanks_in_eval(body, false, span);
                 }
                 let txt = self.tokens_to_plain_text(&body);
-                if self.in_document && !txt.trim().is_empty() {
+                if self.in_document && (!txt.trim().is_empty() || !body.is_empty()) {
                     let n = self.eqtb.count(CountReg::FOOTNOTE_NO) + 1;
                     self.eqtb.set_count(CountReg::FOOTNOTE_NO, n, true);
+                    let fn_sz = Scaled::from_pt_f64(8.0);
+                    let rich = self.eval_tokens_to_inlines(body, fn_sz, false, span);
                     self.in_hmode_hint = true;
                     return Some(StomachCommand::Footnote {
                         marker: n.to_string(),
                         inline_superscript: true,
                         text: txt,
-                        font_size: Scaled::from_pt_f64(8.0),
+                        rich,
+                        font_size: fn_sz,
                         span,
                     });
                 }
@@ -924,6 +929,7 @@ impl<'a> TexVm<'a> {
             self.eqtb.set_count(CountReg::FLUSH_BOTTOM, 1, true);
             self.eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
             self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+            self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, col_w, true);
             return;
         }
         if self.eqtb.count(CountReg::STANDARD_CLASS) != 0 {
@@ -954,8 +960,30 @@ impl<'a> TexVm<'a> {
     }
 
     pub(in crate::vm) fn handle_author_meta_cmd(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
-        let name = self.bound_prim_name(cs_id).to_string();
+        let resolved_name = self.interner.resolve(cs_id).to_string();
+        if resolved_name == "__ftx_super_cite_lnk" {
+            let fk = self.read_braced_or_word_text();
+            let body = self.read_macro_arg();
+            return self.emit_hyperlink_with_tokens(
+                LinkTarget::InternalDest(format!("cite:{}", fk.trim())),
+                body,
+                self.hyperref_cfg.cite_rgba,
+                false,
+                span,
+            );
+        }
+        let name = {
+            let bp = self.bound_prim_name(cs_id);
+            if bp.is_empty() || bp != resolved_name {
+                resolved_name
+            } else {
+                bp.to_string()
+            }
+        };
         let opt_toks = self.try_read_bracket_tokens();
+        if let Some(res) = self.handle_science_author_meta(&name, &opt_toks, span) {
+            return res;
+        }
         let opt_s = opt_toks.as_ref().map(|t| self.tokens_to_plain_text(t));
         match name.as_str() {
             "ead" => {
@@ -1095,7 +1123,9 @@ impl<'a> TexVm<'a> {
             }
             "keywords" => {
                 let raw = self.read_macro_arg();
-                let _ = self.handle_conf_keywords_cmd(raw, span);
+                if !self.handle_conf_keywords_cmd(raw.clone(), span) {
+                    let _ = self.capture_science_affiliation("keywords", opt, raw, span);
+                }
             }
             "thanks" => {
                 let body = self.read_macro_arg();
@@ -1111,20 +1141,25 @@ impl<'a> TexVm<'a> {
                     return None;
                 }
                 let txt = self.tokens_to_plain_text(&body);
-                if self.in_document && !txt.trim().is_empty() {
+                if self.in_document && (!txt.trim().is_empty() || !body.is_empty()) {
+                    let fn_sz = Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0));
+                    let rich = self.eval_tokens_to_inlines(body, fn_sz, false, span);
                     self.in_hmode_hint = true;
                     return Some(StomachCommand::Footnote {
                         marker: String::from("*"),
                         inline_superscript: true,
                         text: txt.trim().to_string(),
-                        font_size: Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0)),
+                        rich,
+                        font_size: fn_sz,
                         span,
                     });
                 }
             }
             "affiliation" | "institute" => {
                 let raw = self.read_macro_arg();
-                self.append_affiliation_tokens(opt, raw, span);
+                if !self.capture_science_affiliation(&cname, opt.clone(), raw.clone(), span) {
+                    self.append_affiliation_tokens(opt, raw, span);
+                }
             }
             "collaboration" => {
                 let raw = self.read_macro_arg();
@@ -1132,7 +1167,8 @@ impl<'a> TexVm<'a> {
             }
             "altaffiliation" => {
                 let raw = self.read_macro_arg();
-                if self.is_revtex_class()
+                if !self.capture_science_affiliation("altaffiliation", opt.clone(), raw.clone(), span)
+                    && self.is_revtex_class()
                     && !self.in_local_pkg_or_cls()
                     && !self.revtex_maketitle_done()
                 {
@@ -1141,7 +1177,10 @@ impl<'a> TexVm<'a> {
             }
             "email" | "homepage" => {
                 let raw_url = self.read_verbatim_url_arg(false);
-                if cname == "email" && self.handle_conf_email(&raw_url, span) {
+                if cname == "email"
+                    && (self.handle_conf_email(&raw_url, span)
+                        || self.capture_science_email(&raw_url, span))
+                {
                     return None;
                 }
                 if self.is_revtex_class()

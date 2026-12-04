@@ -47,6 +47,10 @@ impl<'a> TexVm<'a> {
             });
         }
 
+        if let Some(res) = self.try_begin_science_env(&env, span) {
+            return res;
+        }
+
         match env.as_str() {
             "document" => {
                 if self.in_document {
@@ -60,12 +64,14 @@ impl<'a> TexVm<'a> {
                     CsBinding::Primitive(PrimId::Relax as u16),
                     true,
                 );
-                if !self.at_begin_document_hooks.is_empty() {
+                let sci_doc_toks = self.on_begin_science_document(span);
+                if !self.at_begin_document_hooks.is_empty() || !sci_doc_toks.is_empty() {
                     let hooks = core::mem::take(&mut self.at_begin_document_hooks);
                     let mut combined = Vec::new();
                     for h in hooks {
                         combined.extend(h);
                     }
+                    combined.extend(sci_doc_toks);
                     self.push_tokens(combined);
                 }
                 let (safe_offset, line) = self.current_safe_main_cursor();
@@ -817,6 +823,7 @@ impl<'a> TexVm<'a> {
                     });
                 }
                 self.open_group();
+                self.set_local_centering_flag(true);
                 self.env_stack.push(env);
                 self.push_tex_snippet("\\centering ", span);
                 let (safe_offset, line) = self.current_safe_main_cursor();
@@ -1137,6 +1144,9 @@ impl<'a> TexVm<'a> {
                 }
                 return None;
             }
+            if self.on_end_science_document(span) {
+                return None;
+            }
             return Some(StomachCommand::EndDocument);
         }
         let mut center_only_float = false;
@@ -1153,6 +1163,9 @@ impl<'a> TexVm<'a> {
             self.env_stack.remove(pos);
         }
         self.push_env_hook(&format!("__ftx_env_end_{env}"));
+        if let Some(res) = self.try_end_science_env(&env, span) {
+            return res;
+        }
         if env == "abstract" {
             if let Some(conf_res) = self.try_end_conf_style_abstract(span) {
                 return conf_res;
@@ -1612,6 +1625,10 @@ impl<'a> TexVm<'a> {
             "justify" => {
                 self.eqtb.set_skip(SkipReg::LEFT_SKIP, GlueSpec::ZERO, false);
                 self.eqtb.set_skip(SkipReg::RIGHT_SKIP, GlueSpec::ZERO, false);
+                if self.local_centering_active() {
+                    self.set_local_centering_flag(false);
+                    return Some(StomachCommand::SetCentering(false));
+                }
             }
             "reversemarginpar" | "normalmarginpar" => {}
             "marginnote" => {

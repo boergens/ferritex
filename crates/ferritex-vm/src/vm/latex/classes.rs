@@ -1004,7 +1004,63 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
             parskip: 0.0,
         }),
     },
-    // --- MNRAS (`mnras`) ---
+    // --- MNRAS (`mnras`, `mn2e`) ---
+    ClassProfile {
+        names: &["mn2e"],
+        required_opt: Some("onecolumn"),
+        required_pt: None,
+        cls_kind: 10,
+        standard: false,
+        default_pt: 9,
+        default_paper: PaperKind::A4,
+        col_mode: ColMode::FixedOneCol,
+        default_twoside: true,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.0,
+            textheight: 682.0,
+            columnsep: 24.0,
+            margin_h: MarginH::Fixed { osm: -24.0, esm: -24.0 },
+            topmargin: 0.0,
+            headheight: 14.0,
+            headsep: 15.0,
+            footskip: 22.0,
+            parindent: 18.0,
+            baselineskip: BlsSpec::Fixed(12.0),
+            topskip: 9.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["mn2e"],
+        required_opt: None,
+        required_pt: None,
+        cls_kind: 10,
+        standard: false,
+        default_pt: 9,
+        default_paper: PaperKind::A4,
+        col_mode: ColMode::TwoColDefault,
+        default_twoside: true,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.0,
+            textheight: 682.0,
+            columnsep: 24.0,
+            margin_h: MarginH::Fixed { osm: -30.0, esm: -30.0 },
+            topmargin: 0.0,
+            headheight: 14.0,
+            headsep: 15.0,
+            footskip: 22.0,
+            parindent: 18.0,
+            baselineskip: BlsSpec::Fixed(11.0),
+            topskip: 9.0,
+            parskip: 0.0,
+        }),
+    },
     ClassProfile {
         names: &["mnras"],
         required_opt: Some("onecolumn"),
@@ -1061,11 +1117,39 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
             parskip: 0.0,
         }),
     },
-    // --- IOP (`iopart`) ---
+    // --- IOP (`iopart`: note `[11pt]` maps to `iopart12.clo` in `iopart.cls`!) ---
     ClassProfile {
         names: &["iopart"],
         required_opt: None,
         required_pt: Some(12),
+        cls_kind: 12,
+        standard: false,
+        default_pt: 12,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::FixedOneCol,
+        default_twoside: false,
+        flush_bottom: Some(false),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 446.39996,
+            textheight: 672.0,
+            columnsep: 10.0,
+            margin_h: MarginH::Fixed { osm: 0.0, esm: 0.0 },
+            topmargin: -12.0,
+            headheight: 14.0,
+            headsep: 14.0,
+            footskip: 24.0,
+            parindent: 23.49976,
+            baselineskip: BlsSpec::Fixed(16.0),
+            topskip: 12.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["iopart"],
+        required_opt: None,
+        required_pt: Some(11),
         cls_kind: 12,
         standard: false,
         default_pt: 12,
@@ -1231,10 +1315,132 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
             parskip: 0.0,
         }),
     },
+    // --- ACS (`achemso`) ---
+    ClassProfile {
+        names: &["achemso"],
+        required_opt: Some("layout=twocolumn"),
+        required_pt: None,
+        cls_kind: 26,
+        standard: false,
+        default_pt: 12,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::FixedTwoCol,
+        default_twoside: false,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.46736,
+            textheight: 711.03438,
+            columnsep: 23.04674,
+            margin_h: MarginH::Fixed { osm: -17.35617, esm: -17.35617 },
+            topmargin: -73.13501,
+            headheight: 12.0,
+            headsep: 25.0,
+            footskip: 30.0,
+            parindent: 9.3894,
+            baselineskip: BlsSpec::Fixed(14.5),
+            topskip: 12.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["achemso"],
+        required_opt: Some("layout=two-column"),
+        required_pt: None,
+        cls_kind: 26,
+        standard: false,
+        default_pt: 12,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::FixedTwoCol,
+        default_twoside: false,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.46736,
+            textheight: 711.03438,
+            columnsep: 23.04674,
+            margin_h: MarginH::Fixed { osm: -17.35617, esm: -17.35617 },
+            topmargin: -73.13501,
+            headheight: 12.0,
+            headsep: 25.0,
+            footskip: 30.0,
+            parindent: 9.3894,
+            baselineskip: BlsSpec::Fixed(14.5),
+            topskip: 12.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["achemso"],
+        required_opt: Some("twocolumn"),
+        required_pt: None,
+        cls_kind: 26,
+        standard: false,
+        default_pt: 12,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::FixedTwoCol,
+        default_twoside: false,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.46736,
+            textheight: 711.03438,
+            columnsep: 23.04674,
+            margin_h: MarginH::Fixed { osm: -17.35617, esm: -17.35617 },
+            topmargin: -73.13501,
+            headheight: 12.0,
+            headsep: 25.0,
+            footskip: 30.0,
+            parindent: 9.3894,
+            baselineskip: BlsSpec::Fixed(14.5),
+            topskip: 12.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["achemso"],
+        required_opt: None,
+        required_pt: None,
+        cls_kind: 26,
+        standard: false,
+        default_pt: 12,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::OneColDefault,
+        default_twoside: false,
+        flush_bottom: Some(false),
+        times_font: false,
+        extra_flags: 0,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 469.75539,
+            textheight: 650.43037,
+            columnsep: 10.0,
+            margin_h: MarginH::Fixed { osm: -0.00018, esm: -0.00018 },
+            topmargin: -37.00018,
+            headheight: 12.0,
+            headsep: 25.0,
+            footskip: 30.0,
+            parindent: 17.62482,
+            baselineskip: BlsSpec::Fixed(14.5),
+            topskip: 12.0,
+            parskip: 0.0,
+        }),
+    },
 ];
 
 pub fn lookup_class_profile(cls_lower: &str, opts: &[&str], explicit_pt: Option<u8>) -> &'static ClassProfile {
-    let has_opt = |needle: &str| opts.iter().any(|o| o.eq_ignore_ascii_case(needle));
+    let has_opt = |needle: &str| {
+        opts.iter().any(|o| {
+            o.eq_ignore_ascii_case(needle)
+                || (needle.contains('=')
+                    && o.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .eq_ignore_ascii_case(needle))
+        })
+    };
     for prof in CLASS_PROFILES {
         let name_match = prof.names.contains(&cls_lower)
             || (prof.cls_kind == 13
@@ -1280,6 +1486,8 @@ pub fn is_supported_class_name(cls_lower: &str) -> bool {
             | "svjour3"
             | "aa"
             | "mnras"
+            | "mn2e"
+            | "achemso"
             | "scrartcl"
             | "iopart"
             | "eptcs"
@@ -1643,8 +1851,13 @@ impl<'a> TexVm<'a> {
         };
 
         let prof = lookup_class_profile(&cls_lower, &opts, explicit_pt);
-        let eff_pt = explicit_pt.unwrap_or(prof.default_pt);
+        let eff_pt = if cls_lower == "iopart" && explicit_pt == Some(11) {
+            12
+        } else {
+            explicit_pt.unwrap_or(prof.default_pt)
+        };
         self.base_font_pt = f64::from(eff_pt);
+        self.eqtb.set_count(CountReg::LATEX_SECNUMDEPTH, 3, true);
         let ptsize_digit = match eff_pt {
             12 => "2",
             11 => "1",
@@ -1831,6 +2044,7 @@ impl<'a> TexVm<'a> {
 
         self.record_class_normal_metrics(norm_fsize, norm_bls, span);
         self.apply_nfss_size_and_bls(norm_fsize, norm_bls, true);
+        self.init_science_journal_class(&cls_lower, &opts, twocol, span);
 
         if twocol {
             Some(StomachCommand::SetColumns {

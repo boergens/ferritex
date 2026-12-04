@@ -1837,12 +1837,15 @@ impl<'a> TexVm<'a> {
             }
             "@footnotetext" | "blfootnote" | "unmarkedfntext" => {
                 let _ = self.try_read_bracket_tokens();
-                let text = self.read_braced_or_word_text();
+                let body = self.read_macro_arg();
+                let text = self.tokens_to_plain_text(&body);
                 let fn_size = Scaled::from_pt_f64((self.base_font_pt - 2.0).max(7.0));
+                let rich = self.eval_tokens_to_inlines(body, fn_size, false, span);
                 return Some(StomachCommand::Footnote {
                     marker: String::new(),
                     inline_superscript: false,
                     text,
+                    rich,
                     font_size: fn_size,
                     span,
                 });

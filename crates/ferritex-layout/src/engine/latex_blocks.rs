@@ -27,6 +27,31 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
             self.flush_paragraph(eqtb, fonts, hyphen);
+            if number.is_none() && title.trim().is_empty() {
+                // Empty `\section*{}` (e.g. RSC template `\section*{}\vspace{-1cm}`):
+                // emit an empty heading box (placed at `\topskip`, setting `has_boxes_on_page` so a
+                // following negative `\vspace{-1cm}` is honored) plus post-heading glue.
+                self.append_line_to_vlist(
+                    BrokenLine {
+                        width: Scaled::ZERO,
+                        height: Scaled::ZERO,
+                        depth: Scaled::ZERO,
+                        left_offset: Scaled::ZERO,
+                        elements: Vec::new(),
+                        vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
+                        span,
+                    },
+                    eqtb,
+                );
+                self.push_vertical_glue(
+                    GlueSpec::fixed(Scaled::from_pt_f64(6.0)),
+                    false,
+                    span,
+                );
+                self.carryover.suppress_next_indent = true;
+                return;
+            }
             let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
             let in_appendix = eqtb.count(CountReg::APPENDIX_MODE) > 0;
             // IEEEtran (`cls_kind == 1`) and revtex4-2 (`cls_kind == 2`):
@@ -348,6 +373,156 @@ impl StomachBuilder {
                 );
                 return;
             }
+            if matches!(cls_kind, 7 | 8 | 9 | 10 | 12 | 26) {
+                let pt = Scaled::from_pt_f64;
+                let class_pt = eqtb.count(CountReg::CLASS_PT);
+                let twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+                let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+                let (pre_glue, post_glue, f_style, pt_sz, h_bls, heading_str, suppress_indent) =
+                    match cls_kind {
+                        7 | 8 | 9 => {
+                            // `elsarticle.cls`: `10pt / 12pt`, `1. Title` (bold) / `1.1. Title` (italic),
+                            // `\@afterindenttrue` (first paragraph IS indented!).
+                            let h_str = match number {
+                                Some(ref n) => format!("{n}.  {title}"),
+                                None => title.clone(),
+                            };
+                            let (pre, post, st) = if level == 1 {
+                                (
+                                    GlueSpec::new(pt(12.0), pt(3.0), pt(2.0)),
+                                    GlueSpec::new(pt(6.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Bold,
+                                )
+                            } else {
+                                (
+                                    GlueSpec::new(pt(10.0), pt(2.0), pt(2.0)),
+                                    GlueSpec::new(pt(4.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Italic,
+                                )
+                            };
+                            (pre, post, st, 10.0, 12.0, h_str, false)
+                        }
+                        10 => {
+                            // `mn2e.cls` / `mnras.cls`: `9pt / 11pt`, `\section` uppercase bold (`1  INTRODUCTION`),
+                            // `\subsection` mixed-case bold (`2.1  Title`).
+                            let disp_t = if level == 1 {
+                                title.to_uppercase()
+                            } else {
+                                title.clone()
+                            };
+                            let h_str = match number {
+                                Some(ref n) => format!("{n}\u{2003}{disp_t}"),
+                                None => disp_t,
+                            };
+                            let (pre, post, st) = if level == 1 {
+                                (
+                                    GlueSpec::new(pt(14.0), pt(4.0), pt(2.0)),
+                                    GlueSpec::new(pt(5.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Bold,
+                                )
+                            } else if level == 2 {
+                                (
+                                    GlueSpec::new(pt(11.0), pt(3.0), pt(2.0)),
+                                    GlueSpec::new(pt(4.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Bold,
+                                )
+                            } else {
+                                (
+                                    GlueSpec::new(pt(9.0), pt(2.0), pt(1.0)),
+                                    GlueSpec::new(pt(3.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Italic,
+                                )
+                            };
+                            (pre, post, st, 9.0, 11.0, h_str, true)
+                        }
+                        12 => {
+                            // `iopart.cls`: `12pt / 16pt` (or `10pt / 12pt`), `1. Introduction` (bold),
+                            // `2.1. Subsection` (italic).
+                            let (nsz, nbls) = if class_pt >= 12 {
+                                (12.0, 16.0)
+                            } else {
+                                (10.0, 12.0)
+                            };
+                            let h_str = match number {
+                                Some(ref n) => format!("{n}.  {title}"),
+                                None => title.clone(),
+                            };
+                            let (pre, post, st) = if level == 1 {
+                                (
+                                    GlueSpec::new(pt(18.0), pt(4.0), pt(4.0)),
+                                    GlueSpec::new(pt(9.0), pt(2.0), Scaled::ZERO),
+                                    FontStyle::Bold,
+                                )
+                            } else {
+                                (
+                                    GlueSpec::new(pt(13.0), pt(3.0), pt(2.0)),
+                                    GlueSpec::new(pt(6.0), pt(1.0), Scaled::ZERO),
+                                    FontStyle::Italic,
+                                )
+                            };
+                            (pre, post, st, nsz, nbls, h_str, true)
+                        }
+                        _ => {
+                            // `achemso.cls` (`cls_kind == 26`): single-spaced bold headings (`14.4pt` in 2-col, `17.28pt` in 1-col).
+                            let h_str = match number {
+                                Some(ref n) => format!("{n}\u{2003}{title}"),
+                                None => title.clone(),
+                            };
+                            let (pre, post, sz, bls) = match (twocol, level) {
+                                (true, 1) => (
+                                    GlueSpec::new(pt(15.0), pt(4.0), pt(2.0)),
+                                    GlueSpec::new(pt(6.0), pt(1.0), Scaled::ZERO),
+                                    14.4,
+                                    17.0,
+                                ),
+                                (true, _) => (
+                                    GlueSpec::new(pt(12.0), pt(3.0), pt(2.0)),
+                                    GlueSpec::new(pt(4.0), pt(1.0), Scaled::ZERO),
+                                    12.0,
+                                    14.5,
+                                ),
+                                (false, 1) => (
+                                    GlueSpec::new(pt(22.0), pt(5.0), pt(3.0)),
+                                    GlueSpec::new(pt(10.0), pt(2.0), Scaled::ZERO),
+                                    17.28,
+                                    21.0,
+                                ),
+                                (false, _) => (
+                                    GlueSpec::new(pt(18.0), pt(4.0), pt(2.0)),
+                                    GlueSpec::new(pt(8.0), pt(2.0), Scaled::ZERO),
+                                    14.4,
+                                    18.0,
+                                ),
+                            };
+                            (pre, post, FontStyle::Bold, sz, bls, h_str, true)
+                        }
+                    };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: heading_str.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                self.addvspace(pre_glue, span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(f_style, pt(pt_sz)),
+                    pt(h_bls),
+                    false,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = suppress_indent;
+                self.try_ship_pages(eqtb, fonts, false);
+                return;
+            }
             // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
             // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
             // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
@@ -423,8 +598,15 @@ impl StomachBuilder {
         self.flush_paragraph(eqtb, fonts, hyphen);
         let class_pt = eqtb.count(CountReg::CLASS_PT);
         let pt = Scaled::from_pt_f64;
-        let (normal_pt, _) = latex_size_pt(class_pt, LatexSize::Normal);
+        let (normal_pt, nominal_normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
         let (small_pt, small_bls) = latex_size_pt(class_pt, LatexSize::Small);
+        let cur_nbls = eqtb.skip(SkipReg::LATEX_NORMALBASELINESKIP).width;
+        let nom_nbls = pt(nominal_normal_bls);
+        let eff_small_bls = if nom_nbls.sp() > 0 && (cur_nbls.sp() - nom_nbls.sp()).abs() > 3276 {
+            Scaled::round_xn_over_d(pt(small_bls).sp(), cur_nbls.sp() as i64, nom_nbls.sp() as i64)
+        } else {
+            pt(small_bls)
+        };
         let (normal_t, small_t) = abstract_list_seps(class_pt);
         // TeX's 2.5em and 1.5em: n·em + em/2, truncated (scan_dimen with a fraction).
         let em_times = |q: Scaled, whole: i32| Scaled::from_sp(q.sp() * whole + q.sp() / 2);
@@ -450,7 +632,7 @@ impl StomachBuilder {
         let mut fk = eqtb.font();
         fk.size_sp = pt(small_pt);
         eqtb.set_font(fk, false);
-        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(small_bls)), false);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(eff_small_bls), false);
         eqtb.set_dimen(DimenReg::PARINDENT, indent, false);
     }
 
@@ -590,13 +772,15 @@ impl StomachBuilder {
         let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         // Measured from pdflatex: REVTeX (`cls_kind == 2`) and IEEEtran (`cls_kind == 1`) use
-        // `\itemsep = 0pt` in `thebibliography`; `NeurIPS`/`arxiv.sty`/`ICML` already contribute
-        // `\parskip = 5.5pt..6pt` per item; `ACL` (`\@normalsize` in `acl2016.sty`) uses `~8.5pt`
-        // (`itemsep + parsep`); `INTERSPEECH`/`spconf` use a compact `2.5pt` item gap; 12pt
-        // standard article lists use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
+        // `\itemsep = 0pt` in `thebibliography` (`mn2e` also `0pt`; `elsarticle`/`iopart` `1pt`);
+        // `NeurIPS`/`arxiv.sty`/`ICML` already contribute `\parskip = 5.5pt..6pt` per item;
+        // `ACL` (`\@normalsize` in `acl2016.sty`) uses `~8.5pt` (`itemsep + parsep`);
+        // `INTERSPEECH`/`spconf` use a compact `2.5pt` item gap; 12pt standard article lists
+        // use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
         let bib_glue_opt = if is_bib_item {
             match cls_kind {
-                1 | 2 => None,
+                1 | 2 | 10 => None,
+                7 | 8 | 9 | 12 => Some(GlueSpec::fixed(Scaled::from_pt_f64(1.0))),
                 CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY | CONF_CLS_ICML => Some(GlueSpec::new(
                     Scaled::from_pt_f64(3.5),
                     Scaled::from_pt_f64(2.0),
@@ -1900,7 +2084,7 @@ impl StomachBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_rich_inlines_to_current_hlist(
+    pub(in crate::engine) fn push_rich_inlines_to_current_hlist(
         &mut self,
         inlines: &[ferritex_vm::vm::TitleInline],
         base_font: FontKey,

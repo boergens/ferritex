@@ -537,6 +537,7 @@ pub enum StomachCommand {
         glue: GlueSpec,
         span: SourceSpan,
     },
+    Unskip,
     HKern {
         width: Scaled,
     },
@@ -602,6 +603,7 @@ pub enum StomachCommand {
         marker: String,
         inline_superscript: bool,
         text: String,
+        rich: Vec<TitleInline>,
         font_size: Scaled,
         span: SourceSpan,
     },
@@ -759,6 +761,7 @@ pub enum StomachCommand {
     EndSpanningHeader,
     ColumnBreak,
     SetCentering(bool),
+    ResetCentering,
     RecordLabel {
         key: String,
         value: String,

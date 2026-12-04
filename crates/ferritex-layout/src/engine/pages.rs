@@ -524,7 +524,9 @@ impl StomachBuilder {
     }
 
     pub(in crate::engine) fn force_ship_current_page(&mut self, eqtb: &mut Eqtb, fonts: &FontSystem) {
-        let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+        let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2
+            || self.carryover.active_column == 1
+            || !self.carryover.col1_vitems.is_empty();
         let cur = core::mem::take(&mut self.carryover.pending_vitems);
         self.carryover.col_top_float_height = Scaled::ZERO;
         self.carryover.col_top_float_items_len = 0;
@@ -1180,10 +1182,201 @@ impl StomachBuilder {
                     && full_tw > Scaled::from_pt_f64(500.0)));
         let pg_str = display_num.to_string();
         let (normal_pt, _) = latex_size_pt(eqtb.count(CountReg::CLASS_PT), LatexSize::Normal);
+        let read_toks_str = |reg: usize| -> String {
+            let Some(toks) = eqtb.toks(reg) else {
+                return String::new();
+            };
+            let mut s = String::with_capacity(toks.len());
+            for t in toks.iter() {
+                if let ferritex_core::TokenKind::Char { ch, .. } = t.kind {
+                    s.push(ch);
+                }
+            }
+            s
+        };
         if (cls_kind == 3 && nonacm) || ieee_conf_empty {
             // acmart [nonacm] and IEEEtran [conference] / ieeeconf (\pagestyle{empty}): no page number.
         } else if cls_kind == 2 && display_num == 1 {
             // revtex4-2 page 1 (\thispagestyle{titlepage}): no page number.
+        } else if cls_kind == 8 && display_num == 1 {
+            // elsarticle [5p,final] page 1: no footer page number.
+        } else if cls_kind == 10 {
+            // mn2e / mnras: page 1 has bottom-left `© <pubyear> RAS`; pages 2+ have 8pt running header.
+            if display_num == 1 {
+                let pubyr = read_toks_str(4126);
+                if !pubyr.is_empty() {
+                    let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                    let footer_y = voffset + vsize + Scaled::from_pt_int(22);
+                    if let Some(tc_slot) = fonts
+                        .slots()
+                        .iter()
+                        .position(|d| d.tfm_name == "tcrm0800")
+                    {
+                        let tc_fk = FontKey {
+                            style: FontStyle::Roman,
+                            size_sp: Scaled::from_pt_f64(8.0),
+                            tfm_id: tc_slot as u16,
+                            expand_permille: 0,
+                        };
+                        let sym_w = fonts.glyph(tc_fk, 169).width;
+                        elements.push(LayoutElement::GlyphRun {
+                            x: hoffset,
+                            baseline_y: footer_y,
+                            text: String::from("\u{00a9}"),
+                            font: tc_fk,
+                            width: sym_w,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        });
+                        let tail = format!(" {pubyr} RAS");
+                        let tail_box =
+                            self.text_box(&tail, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                        elements.push(LayoutElement::GlyphRun {
+                            x: hoffset + sym_w,
+                            baseline_y: footer_y,
+                            text: tail,
+                            font: rom8,
+                            width: tail_box.width,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        });
+                    } else {
+                        let cr_txt = format!("(c) {pubyr} RAS");
+                        let cr_box =
+                            self.text_box(&cr_txt, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                        elements.push(LayoutElement::GlyphRun {
+                            x: hoffset,
+                            baseline_y: footer_y,
+                            text: cr_txt,
+                            font: rom8,
+                            width: cr_box.width,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        });
+                    }
+                }
+            } else {
+                let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                let it8 = FontKey::styled(FontStyle::Italic, Scaled::from_pt_f64(8.0));
+                let pg_box = self.text_box(&pg_str, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                let hdr_y = (voffset - Scaled::from_pt_f64(15.0)).max(Scaled::from_pt_f64(20.0));
+                if display_num % 2 == 0 {
+                    elements.insert(
+                        0,
+                        LayoutElement::GlyphRun {
+                            x: hoffset,
+                            baseline_y: hdr_y,
+                            text: pg_str,
+                            font: rom8,
+                            width: pg_box.width,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        },
+                    );
+                    let sh_au = read_toks_str(4125);
+                    if !sh_au.is_empty() {
+                        let au_box =
+                            self.text_box(&sh_au, it8, 0x0000_00ff, SourceSpan::default(), fonts);
+                        elements.insert(
+                            1,
+                            LayoutElement::GlyphRun {
+                                x: hoffset + pg_box.width + Scaled::from_pt_f64(18.0),
+                                baseline_y: hdr_y,
+                                text: sh_au,
+                                font: it8,
+                                width: au_box.width,
+                                color_rgba: 0x0000_00ff,
+                                span: SourceSpan::default(),
+                            },
+                        );
+                    }
+                } else {
+                    let pg_x = hoffset + full_tw - pg_box.width;
+                    elements.insert(
+                        0,
+                        LayoutElement::GlyphRun {
+                            x: pg_x,
+                            baseline_y: hdr_y,
+                            text: pg_str,
+                            font: rom8,
+                            width: pg_box.width,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        },
+                    );
+                    let sh_ti = read_toks_str(4124);
+                    if !sh_ti.is_empty() {
+                        let ti_box =
+                            self.text_box(&sh_ti, it8, 0x0000_00ff, SourceSpan::default(), fonts);
+                        let ti_x = (pg_x - Scaled::from_pt_f64(18.0) - ti_box.width).max(hoffset);
+                        elements.insert(
+                            1,
+                            LayoutElement::GlyphRun {
+                                x: ti_x,
+                                baseline_y: hdr_y,
+                                text: sh_ti,
+                                font: it8,
+                                width: ti_box.width,
+                                color_rgba: 0x0000_00ff,
+                                span: SourceSpan::default(),
+                            },
+                        );
+                    }
+                }
+            }
+        } else if cls_kind == 12 {
+            // iopart: page 1 empty; pages 2+ have 10pt running header (`Short Title` + page no), no footer.
+            if display_num >= 2 {
+                let hdr_pt = if eqtb.count(CountReg::CLASS_PT) >= 12 {
+                    10.0
+                } else {
+                    8.0
+                };
+                let rom_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(hdr_pt));
+                let it_fk = FontKey::styled(FontStyle::Italic, Scaled::from_pt_f64(hdr_pt));
+                let pg_box =
+                    self.text_box(&pg_str, rom_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+                let hdr_y = (voffset - Scaled::from_pt_f64(14.0)).max(Scaled::from_pt_f64(20.0));
+                let pg_x = if display_num % 2 != 0 {
+                    hoffset + full_tw - pg_box.width
+                } else {
+                    hoffset
+                };
+                elements.insert(
+                    0,
+                    LayoutElement::GlyphRun {
+                        x: pg_x,
+                        baseline_y: hdr_y,
+                        text: pg_str,
+                        font: rom_fk,
+                        width: pg_box.width,
+                        color_rgba: 0x0000_00ff,
+                        span: SourceSpan::default(),
+                    },
+                );
+                let sh_ti = read_toks_str(4124);
+                if !sh_ti.is_empty() {
+                    let ti_box =
+                        self.text_box(&sh_ti, it_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+                    let ti_x = if display_num % 2 != 0 {
+                        hoffset
+                    } else {
+                        (hoffset + full_tw - ti_box.width).max(hoffset + pg_box.width + Scaled::from_pt_f64(12.0))
+                    };
+                    elements.insert(
+                        1,
+                        LayoutElement::GlyphRun {
+                            x: ti_x,
+                            baseline_y: hdr_y,
+                            text: sh_ti,
+                            font: it_fk,
+                            width: ti_box.width,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        },
+                    );
+                }
+            }
         } else if matches!(cls_kind, 1 | 2) {
             let hdr_pt = if cls_kind == 1 { 8.0 } else { normal_pt };
             let pg_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(hdr_pt));

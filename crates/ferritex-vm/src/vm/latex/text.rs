@@ -267,6 +267,26 @@ impl<'a> TexVm<'a> {
                 ));
                 self.push_tokens(wrapped);
             }
+        } else if name == "textsf" {
+            let sf_id = self.interner.intern("sffamily");
+            let mut wrapped = Vec::with_capacity(body.len() + 3);
+            wrapped.push(Token::new(
+                TokenKind::Char {
+                    ch: '{',
+                    cat: CatCode::BeginGroup,
+                },
+                span,
+            ));
+            wrapped.push(Token::new(TokenKind::ControlSeq(sf_id), span));
+            wrapped.extend(body);
+            wrapped.push(Token::new(
+                TokenKind::Char {
+                    ch: '}',
+                    cat: CatCode::EndGroup,
+                },
+                span,
+            ));
+            self.push_tokens(wrapped);
         } else {
             let mut wrapped = Vec::with_capacity(body.len() + 2);
             wrapped.push(Token::new(
@@ -989,9 +1009,14 @@ impl<'a> TexVm<'a> {
             "faGithub" => self.push_tokens(Self::str_to_other_tokens("[GitHub]", span)),
             "faGlobe" => self.push_tokens(Self::str_to_other_tokens("[Web]", span)),
             "faEnvelope" => self.push_tokens(Self::str_to_other_tokens("[Email]", span)),
-            "setul" | "soulregister" | "setkeys" => {
+            "setul" | "soulregister" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
+            }
+            "setkeys" => {
+                let fam = self.read_macro_arg();
+                let kv = self.read_macro_arg();
+                self.handle_science_setkeys(&fam, &kv, span);
             }
             "useunder" => {
                 let _ = self.read_macro_arg();

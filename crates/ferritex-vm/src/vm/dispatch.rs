@@ -309,7 +309,14 @@ impl<'a> TexVm<'a> {
                     line,
                 })
             }
-            PrimId::VfilNeg | PrimId::HfilNeg | PrimId::Unskip | PrimId::Unkern => None,
+            PrimId::Unskip => {
+                if self.in_hmode_hint {
+                    Some(StomachCommand::Unskip)
+                } else {
+                    None
+                }
+            }
+            PrimId::VfilNeg | PrimId::HfilNeg | PrimId::Unkern => None,
             PrimId::Hspace => {
                 let star = self.consume_optional_star();
                 if star {
@@ -481,8 +488,19 @@ impl<'a> TexVm<'a> {
                 Some(StomachCommand::NoIndent)
             }
             PrimId::Indent => {
-                self.in_hmode_hint = true;
-                None
+                if self.in_hmode_hint {
+                    let pi = self.eqtb.dimen(DimenReg::PARINDENT).max(Scaled::ZERO);
+                    Some(StomachCommand::InlineRule {
+                        width: pi,
+                        height: Scaled::ZERO,
+                        depth: Scaled::ZERO,
+                        color_rgba: 0,
+                        span,
+                    })
+                } else {
+                    self.in_hmode_hint = true;
+                    None
+                }
             }
             PrimId::Hrule | PrimId::Vrule => self.prim_hrule(prim, cs_id, span),
             PrimId::Leaders => {
@@ -620,6 +638,7 @@ impl<'a> TexVm<'a> {
                         marker: String::new(),
                         inline_superscript: false,
                         text: txt,
+                        rich: Vec::new(),
                         font_size: Scaled::from_pt_f64(8.0),
                         span,
                     });
@@ -630,18 +649,29 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::Footnote => {
-                if self.try_read_bracket_tokens().is_some() {
-                    self.approximate(span, "\\footnote: optional number ignored");
-                }
-                let txt = self.read_braced_or_word_text();
-                let n = self.eqtb.count(CountReg::FOOTNOTE_NO) + 1;
-                self.eqtb.set_count(CountReg::FOOTNOTE_NO, n, true);
+                let num_opt = self
+                    .try_read_bracket_tokens()
+                    .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<i32>().ok());
+                let body = self.read_macro_arg();
+                let txt = self.tokens_to_plain_text(&body);
+                let n = match num_opt {
+                    Some(v) => v,
+                    None => {
+                        let v = self.eqtb.count(CountReg::FOOTNOTE_NO) + 1;
+                        self.eqtb.set_count(CountReg::FOOTNOTE_NO, v, true);
+                        v
+                    }
+                };
+                let marker = self.format_current_footnote_marker(n);
+                let fn_sz = Scaled::from_pt_f64((self.base_font_pt - 2.0).clamp(7.5, 10.0));
+                let rich = self.eval_tokens_to_inlines(body, fn_sz, false, span);
                 self.in_hmode_hint = true;
                 Some(StomachCommand::Footnote {
-                    marker: n.to_string(),
+                    marker,
                     inline_superscript: true,
                     text: txt,
-                    font_size: Scaled::from_pt_f64(8.0),
+                    rich,
+                    font_size: fn_sz,
                     span,
                 })
             }
@@ -760,6 +790,10 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_skip(SkipReg::RIGHT_SKIP, r, false);
                 self.eqtb.set_count(CountReg::FINAL_HYPHEN_DEMERITS, 0, false);
                 self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
+                if self.local_centering_active() {
+                    self.set_local_centering_flag(false);
+                    return Some(StomachCommand::SetCentering(false));
+                }
                 None
             }
             PrimId::TextSymbol => self.prim_text_symbol(cs_id, span),
@@ -845,15 +879,18 @@ impl<'a> TexVm<'a> {
             PrimId::DocumentClass => self.prim_document_class_with_cite_hook(span),
             PrimId::UsePackage => self.prim_use_package_with_cite_hook(span),
             PrimId::Title => {
-                let _ = self.try_read_bracket_tokens();
+                let opt = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
+                self.capture_science_title(opt, raw.clone(), span);
                 self.set_title_tokens(raw, span);
                 None
             }
             PrimId::Author => {
                 let opt = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
-                self.set_or_append_author_tokens(opt, raw, None, span);
+                if !self.capture_science_author(opt.clone(), raw.clone(), span) {
+                    self.set_or_append_author_tokens(opt, raw, None, span);
+                }
                 None
             }
             PrimId::Date => {
@@ -867,7 +904,7 @@ impl<'a> TexVm<'a> {
             PrimId::Section
             | PrimId::Subsection
             | PrimId::Subsubsection
-            | PrimId::ParagraphHeading => self.prim_section(prim, span),
+            | PrimId::ParagraphHeading => self.dispatch_section_with_journal_hooks(prim, cs_id, span),
             PrimId::BeginEnv => self.prim_begin_env(span),
             PrimId::EndEnv => self.prim_end_env(span),
             PrimId::Item => self.prim_item(span),
@@ -876,7 +913,10 @@ impl<'a> TexVm<'a> {
                 self.in_hmode_hint = false;
                 Some(StomachCommand::EndCaption)
             }
-            PrimId::Centering => Some(StomachCommand::SetCentering(true)),
+            PrimId::Centering => {
+                self.set_local_centering_flag(true);
+                Some(StomachCommand::SetCentering(true))
+            }
             PrimId::Label => {
                 let key = self.read_braced_or_word_text().trim().to_string();
                 let val = self.last_ref_value.clone();
@@ -921,7 +961,12 @@ impl<'a> TexVm<'a> {
             PrimId::BibItem => self.prim_bibitem(span),
             PrimId::TextBf | PrimId::TextIt | PrimId::Emph | PrimId::TextTt | PrimId::TextRm => self.prim_text_bf(prim, span),
             PrimId::SwitchBf => {
-                let fk = self.apply_font_style_transform(FontStyle::Bold);
+                let cur = self.eqtb.font();
+                let fk = if self.fonts.slot_tfm_name(cur.tfm_id).starts_with("cmss") {
+                    self.select_cmss_font(cur.size_sp, true)
+                } else {
+                    self.apply_font_style_transform(FontStyle::Bold)
+                };
                 self.eqtb.set_font(fk, false);
                 None
             }
@@ -1184,8 +1229,10 @@ impl<'a> TexVm<'a> {
                     let full_tw = self.eqtb.dimen(DimenReg::FULL_TEXTWIDTH);
                     self.eqtb.set_dimen(DimenReg::HSIZE, full_tw, false);
                     self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, full_tw, false);
+                    let par_id = self.interner.intern("par");
                     let end_id = self.interner.intern("__ferritex_endspanhdr");
                     let mut seq = hdr_toks;
+                    seq.push(Token::new(TokenKind::ControlSeq(par_id), span));
                     seq.push(Token::new(TokenKind::ControlSeq(end_id), span));
                     self.push_tokens(seq);
                     return Some(StomachCommand::SetColumns {
@@ -1952,6 +1999,12 @@ impl<'a> TexVm<'a> {
             PrimId::SwitchFontMisc => {
                 let name = self.bound_prim_name(cs_id);
                 let cur = self.eqtb.font();
+                if matches!(name, "sffamily" | "sf") {
+                    let is_bold = matches!(cur.style, FontStyle::Bold | FontStyle::BoldItalic);
+                    let fk = self.select_cmss_font(cur.size_sp, is_bold);
+                    self.eqtb.set_font(fk, false);
+                    return None;
+                }
                 let next_style = match name {
                     "upshape" => match cur.style {
                         FontStyle::BoldItalic | FontStyle::Bold => FontStyle::Bold,
@@ -2331,17 +2384,34 @@ impl<'a> TexVm<'a> {
                             v
                         }
                     };
+                    let mk = self.format_current_footnote_marker(n);
+                    let sup_snip = format!("\\raise 0.75ex\\hbox{{{{\\normalfont\\scriptsize {mk}}}}}");
                     self.in_hmode_hint = true;
-                    self.push_scantokens_str(&format!("$^{{\\mathrm{{{n}}}}}$"), span);
+                    self.push_scantokens_str(&sup_snip, span);
                     None
                 } else {
-                    let txt = self.read_braced_or_word_text();
-                    let n = num_opt.unwrap_or_else(|| self.eqtb.count(CountReg::FOOTNOTE_NO).max(1));
+                    let body = self.read_macro_arg();
+                    let txt = self.tokens_to_plain_text(&body);
+                    let marker = match num_opt {
+                        Some(v) if v > 0 => self.format_current_footnote_marker(v),
+                        Some(_) => String::new(),
+                        None => {
+                            let cur_n = self.eqtb.count(CountReg::FOOTNOTE_NO);
+                            if cur_n > 0 {
+                                self.format_current_footnote_marker(cur_n)
+                            } else {
+                                String::new()
+                            }
+                        }
+                    };
+                    let fn_sz = Scaled::from_pt_f64((self.base_font_pt - 2.0).clamp(7.5, 10.0));
+                    let rich = self.eval_tokens_to_inlines(body, fn_sz, false, span);
                     Some(StomachCommand::Footnote {
-                        marker: n.to_string(),
+                        marker,
                         inline_superscript: false,
                         text: txt,
-                        font_size: Scaled::from_pt_f64(8.0),
+                        rich,
+                        font_size: fn_sz,
                         span,
                     })
                 }

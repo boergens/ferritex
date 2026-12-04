@@ -14,6 +14,7 @@ const CITE_FLAG_EXPLICIT: i32 = 1 << 3;
 const CITE_FLAG_CITE_IS_CITEP: i32 = 1 << 4;
 const CITE_FLAG_ALT_DELIM: i32 = 1 << 5;
 const CITE_FLAG_SORT_COMPRESS: i32 = 1 << 6;
+const CITE_FLAG_SUPER: i32 = 1 << 7;
 
 const NATBIB_META_PREFIX: &str = "\x1FNB\x1F";
 const NUM_META_PREFIX: &str = "\x1FNUM\x1F";
@@ -88,7 +89,10 @@ impl<'a> TexVm<'a> {
             return false;
         }
         let cls_kind = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        matches!(cls_kind, 1 | 2 | 3 | 6 | 7 | 8 | 9 | 20 | 21 | 22 | 23)
+        matches!(
+            cls_kind,
+            1 | 2 | 3 | 6 | 7 | 8 | 9 | 20 | 21 | 22 | 23 | 26
+        )
     }
 
     fn cite_delims(&self, authoryear: bool) -> (char, char) {
@@ -114,23 +118,38 @@ impl<'a> TexVm<'a> {
                 .map(|(k, v)| (k.trim().to_ascii_lowercase(), Some(v.trim().to_ascii_lowercase())))
                 .unwrap_or_else(|| (item.to_ascii_lowercase(), None));
             match (key.0.as_str(), key.1.as_deref()) {
-                ("numbers" | "super" | "acmnumeric" | "ieee" | "numeric", None | Some("true")) => {
+                ("super", None | Some("true")) => {
                     new_mode = Some(CITE_MODE_NUMBERS);
+                    cur |= CITE_FLAG_SUPER;
                 }
-                ("numbers" | "super", Some("false")) => {
+                ("numbers" | "acmnumeric" | "ieee" | "numeric", None | Some("true")) => {
+                    new_mode = Some(CITE_MODE_NUMBERS);
+                    cur &= !CITE_FLAG_SUPER;
+                }
+                ("super", Some("false")) => {
+                    cur &= !CITE_FLAG_SUPER;
+                }
+                ("numbers", Some("false")) => {
                     new_mode = Some(CITE_MODE_AUTHORYEAR);
+                    cur &= !CITE_FLAG_SUPER;
                 }
                 (
                     "authoryear" | "acmauthoryear" | "ay" | "harvard" | "chicago",
                     None | Some("true"),
                 ) => {
                     new_mode = Some(CITE_MODE_AUTHORYEAR);
+                    cur &= !CITE_FLAG_SUPER;
                 }
                 ("citestyle" | "bibstyle" | "style", Some(v)) => {
-                    if matches!(v, "numbers" | "super" | "numeric" | "acmnumeric" | "ieee") {
+                    if v == "super" {
                         new_mode = Some(CITE_MODE_NUMBERS);
+                        cur |= CITE_FLAG_SUPER;
+                    } else if matches!(v, "numbers" | "numeric" | "acmnumeric" | "ieee") {
+                        new_mode = Some(CITE_MODE_NUMBERS);
+                        cur &= !CITE_FLAG_SUPER;
                     } else if matches!(v, "authoryear" | "acmauthoryear" | "ay" | "harvard") {
                         new_mode = Some(CITE_MODE_AUTHORYEAR);
+                        cur &= !CITE_FLAG_SUPER;
                     }
                 }
                 ("round" | "paren" | "parens", _) => saw_round = true,
@@ -181,17 +200,33 @@ impl<'a> TexVm<'a> {
                 .split(',')
                 .any(|o| o.trim().eq_ignore_ascii_case(needle))
         };
-        if has_opt("authoryear") || has_opt("harv") {
+        if has_opt("authoryear") || has_opt("harv") || has_opt("usenatbib") {
             self.set_cite_state(CITE_MODE_AUTHORYEAR | CITE_FLAG_EXPLICIT);
         } else if has_opt("numbers") || has_opt("super") || has_opt("sort&compress") {
             let mut st = CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT;
+            if has_opt("super") {
+                st |= CITE_FLAG_SUPER;
+            }
             if has_opt("sort&compress") || has_opt("compress") {
                 st |= CITE_FLAG_SORT_COMPRESS;
             }
             self.set_cite_state(st);
         } else if (self.cite_state() & CITE_FLAG_EXPLICIT) == 0 {
             match cls_base.as_str() {
-                "revtex4-2" | "revtex4-1" | "revtex4" | "achemso" => {
+                "achemso" => {
+                    let super_off = opt_plain.split(',').any(|o| {
+                        o.chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("super=false")
+                    });
+                    let mut st = CITE_MODE_NUMBERS | CITE_FLAG_SORT_COMPRESS;
+                    if !super_off {
+                        st |= CITE_FLAG_SUPER;
+                    }
+                    self.set_cite_state(st);
+                }
+                "revtex4-2" | "revtex4-1" | "revtex4" => {
                     self.set_cite_state(CITE_MODE_NUMBERS | CITE_FLAG_SORT_COMPRESS);
                 }
                 "ieeetran" | "ieeeconf" | "ieeecolor" | "ieeetran4pscc" | "elsarticle"
@@ -200,7 +235,7 @@ impl<'a> TexVm<'a> {
                 | "jhep" | "mdpi" | "spie" | "lipics" | "lipics-v2019" | "lipics-v2021" => {
                     self.set_cite_state(CITE_MODE_NUMBERS);
                 }
-                "mnras" | "aa" | "aastex" | "aastex62" | "aastex63" | "aastex631"
+                "mnras" | "mn2e" | "aa" | "aastex" | "aastex62" | "aastex63" | "aastex631"
                 | "emulateapj" | "jmlr" => {
                     self.set_cite_state(CITE_MODE_AUTHORYEAR);
                 }
@@ -284,7 +319,15 @@ impl<'a> TexVm<'a> {
                     self.set_cite_state(next_base);
                     self.apply_cite_style_options(&combined, true);
                 }
-                "cite" | "overcite" | "mcite" | "mciteplus" | "achemso" => {
+                "overcite" | "achemso" => {
+                    self.set_cite_state(
+                        CITE_MODE_NUMBERS
+                            | CITE_FLAG_EXPLICIT
+                            | CITE_FLAG_SORT_COMPRESS
+                            | CITE_FLAG_SUPER,
+                    );
+                }
+                "cite" | "mcite" | "mciteplus" => {
                     self.set_cite_state(
                         CITE_MODE_NUMBERS | CITE_FLAG_EXPLICIT | CITE_FLAG_SORT_COMPRESS,
                     );
@@ -873,14 +916,24 @@ impl<'a> TexVm<'a> {
         self.eqtb.set_count(CountReg::ENUM_IV, seq as i32, false);
         let is_num_mode = self.is_numeric_natbib_mode();
         if seq == 1 {
-            // REVTeX (`cls_kind == 2`) sets `thebibliography` in `9pt / 10.5pt` (`pdflatex` measured).
-            if (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 2 {
+            // Class-specific `thebibliography` font size & leading (`pdflatex` measured):
+            // - REVTeX (`2`) & `elsarticle` (`7..=9`): `9pt / 10.5pt`
+            // - `mn2e` / `mnras` (`10`): `8pt / 9.5pt`
+            // - `iopart` (`12`) at 12pt: `10pt / 13pt` (`\small`)
+            let bib_cls = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+            let bib_sz_bls = match bib_cls {
+                2 | 7 | 8 | 9 => Some((9.0, 10.5)),
+                10 => Some((8.0, 9.5)),
+                12 if self.eqtb.count(CountReg::CLASS_PT) >= 12 => Some((10.0, 13.0)),
+                _ => None,
+            };
+            if let Some((sz_pt, bls_pt)) = bib_sz_bls {
                 let mut fk = self.eqtb.font();
-                fk.size_sp = Scaled::from_pt_f64(9.0);
+                fk.size_sp = Scaled::from_pt_f64(sz_pt);
                 self.eqtb.set_font(fk, false);
                 self.eqtb.set_skip(
                     SkipReg::BASELINESKIP,
-                    GlueSpec::fixed(Scaled::from_pt_f64(10.5)),
+                    GlueSpec::fixed(Scaled::from_pt_f64(bls_pt)),
                     false,
                 );
             }
@@ -899,6 +952,12 @@ impl<'a> TexVm<'a> {
         }
 
         let num_indent = Scaled::from_pt_f64(self.numeric_bib_indent_pt());
+        let is_achemso = (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 26;
+        let num_marker = if is_achemso {
+            format!("({seq})")
+        } else {
+            format!("[{seq}]")
+        };
         let dest = Some(format!("cite:{kt}"));
         let ig_id = self.interner.intern("ignorespaces");
         self.push_tokens(vec![Token::new(TokenKind::ControlSeq(ig_id), span)]);
@@ -931,7 +990,7 @@ impl<'a> TexVm<'a> {
                         });
                     }
                     return Some(StomachCommand::ListItem {
-                        marker: format!("[{seq}]"),
+                        marker: num_marker,
                         indent: num_indent,
                         dest,
                         span,
@@ -964,7 +1023,7 @@ impl<'a> TexVm<'a> {
                 .insert(kt, format!("{NUM_META_PREFIX}{seq}"));
         }
         Some(StomachCommand::ListItem {
-            marker: format!("[{seq}]"),
+            marker: num_marker,
             indent: num_indent,
             dest,
             span,
@@ -1092,6 +1151,9 @@ impl<'a> TexVm<'a> {
                 if plain_cite_as_citet {
                     let (op, cl) = self.cite_delims(true);
                     parts.push(format!("{auth} {op}{yr}{cl}"));
+                } else if (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 10 {
+                    // MNRAS / mn2e `natbib` style omits comma between author and year.
+                    parts.push(format!("{auth} {yr}"));
                 } else {
                     parts.push(format!("{auth}, {yr}"));
                 }
@@ -1135,6 +1197,97 @@ impl<'a> TexVm<'a> {
                 idx += 1;
             }
             parts = compressed;
+        }
+
+        let is_super = !authoryear
+            && !is_online
+            && !is_bare_alp
+            && !is_yearpar
+            && !had_brackets
+            && (self.cite_state() & CITE_FLAG_SUPER) != 0;
+
+        if is_super {
+            // `natbib` / `achemso` superscript citation (`\unskip` pulls any preceding space
+            // before the superscript, and if the following token is a word letter/digit rather
+            // than space or punctuation, e.g. `long. \cite{...}For`, restore an interword space
+            // after the superscript so the two words can break cleanly).
+            let needs_space_after = if let Some(nt) = self.next_raw_token() {
+                let add = matches!(
+                    nt.kind,
+                    TokenKind::Char { ch, cat }
+                        if cat == CatCode::Letter
+                            || (cat == CatCode::Other
+                                && !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '\'' | '-'))
+                );
+                self.back_input(nt);
+                add
+            } else {
+                false
+            };
+            let core_tex = parts.join(",").replace('\u{2013}', "--");
+            let sup_snip = format!("\\raise 0.75ex\\hbox{{{{\\normalfont\\scriptsize {core_tex}}}}}");
+            let mut seq = self.tokenize_tex_snippet("\\unskip\\penalty 10000\\kern 1pt ", span);
+            if self.hyperref_cfg.enabled {
+                if let Some(fk) = first_key {
+                    let lnk_id = self.interner.intern("__ftx_super_cite_lnk");
+                    self.eqtb
+                        .set_cs(lnk_id, CsBinding::Primitive(PrimId::AuthorMeta as u16), true);
+                    seq.push(Token::new(TokenKind::ControlSeq(lnk_id), span));
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    ));
+                    seq.extend(Self::str_to_other_tokens(&fk, span));
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    ));
+                    seq.extend(self.tokenize_tex_snippet(&sup_snip, span));
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    if needs_space_after {
+                        seq.push(Token::new(
+                            TokenKind::Char {
+                                ch: ' ',
+                                cat: CatCode::Space,
+                            },
+                            span,
+                        ));
+                    }
+                    self.push_tokens(seq);
+                    return None;
+                }
+            }
+            seq.extend(self.tokenize_tex_snippet(&sup_snip, span));
+            if needs_space_after {
+                seq.push(Token::new(
+                    TokenKind::Char {
+                        ch: ' ',
+                        cat: CatCode::Space,
+                    },
+                    span,
+                ));
+            }
+            self.push_tokens(seq);
+            return None;
         }
 
         let formatted = if is_online || is_bare_alp {

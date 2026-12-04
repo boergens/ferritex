@@ -844,7 +844,42 @@ impl<'a> TexVm<'a> {
     }
 
     #[inline]
+    pub(in crate::vm) fn local_centering_active(&self) -> bool {
+        self.interner
+            .lookup("__ftx_centering")
+            .is_some_and(|id| matches!(self.eqtb.cs(id), CsBinding::CharDef(1)))
+    }
+
+    #[inline]
+    pub(in crate::vm) fn set_local_centering_flag(&mut self, active: bool) {
+        let id = self.interner.intern("__ftx_centering");
+        self.eqtb
+            .set_cs(id, CsBinding::CharDef(if active { 1 } else { 0 }), false);
+    }
+
+    pub(in crate::vm) fn format_current_footnote_marker(&self, n: i32) -> String {
+        if let Some(tf_id) = self.interner.lookup("thefootnote") {
+            if let CsBinding::Macro(mid) = self.eqtb.cs(tf_id) {
+                for tok in &self.macros.get(mid).body {
+                    if let TokenKind::ControlSeq(cid) = tok.kind {
+                        match self.interner.resolve(cid) {
+                            "fnsymbol" => return Self::fnsymbol_marker(n.max(1) as usize),
+                            "alph" => return Self::format_counter_style("alph", n),
+                            "Alph" => return Self::format_counter_style("Alph", n),
+                            "roman" => return Self::format_counter_style("roman", n),
+                            "Roman" => return Self::format_counter_style("Roman", n),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        n.to_string()
+    }
+
+    #[inline]
     fn close_group(&mut self) {
+        let was_centering = self.local_centering_active();
         let (_, after_toks) = self.eqtb.end_group_with_aftergroup();
         if !after_toks.is_empty() {
             self.push_tokens(after_toks);
@@ -855,6 +890,9 @@ impl<'a> TexVm<'a> {
             .is_some_and(|b| self.eqtb.group_level() < b.level)
         {
             self.finish_box();
+        }
+        if was_centering && !self.local_centering_active() {
+            self.pending_box_ends.push(StomachCommand::ResetCentering);
         }
     }
 

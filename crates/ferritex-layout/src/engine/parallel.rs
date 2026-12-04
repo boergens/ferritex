@@ -524,7 +524,7 @@ fn match_checkpoint_with_page_delta(
         return None;
     }
     let cls_raw = actual_cp.eqtb.count(LAYOUT_CLASS_REG);
-    if matches!(cls_raw & 0xFF, 1 | 2) {
+    if matches!(cls_raw & 0xFF, 1 | 2 | 8 | 10 | 12) {
         return None;
     }
     let mut shifted_eqtb = cand_cp.eqtb.clone();
@@ -548,7 +548,7 @@ fn can_relocate_pages(
         return false;
     }
     let cls_kind = cls_raw & 0xFF;
-    if matches!(cls_kind, 1 | 2) {
+    if matches!(cls_kind, 1 | 2 | 8 | 10 | 12) {
         return false;
     }
     let nonacm = (cls_raw & 512) != 0;

@@ -1350,6 +1350,8 @@ impl<'a> TexVm<'a> {
                 | "svjour3"
                 | "aa"
                 | "mnras"
+                | "mn2e"
+                | "achemso"
                 | "scrartcl"
                 | "iopart"
                 | "eptcs"
@@ -1414,7 +1416,7 @@ impl<'a> TexVm<'a> {
     // Goal 2: Rich `\title`, `\author`, `\date`, `\thanks`, `\and` & `MakeTitle`
     // =========================================================================
 
-    fn preview_tokens_without_thanks(&mut self, raw: &[Token]) -> String {
+    pub(in crate::vm) fn preview_tokens_without_thanks(&mut self, raw: &[Token]) -> String {
         let mut filtered = Vec::with_capacity(raw.len());
         let mut i = 0usize;
         while i < raw.len() {
@@ -1695,6 +1697,7 @@ impl<'a> TexVm<'a> {
             marker: format!("{prefix}{idx}"),
             inline_superscript: true,
             text: String::new(),
+            rich: Vec::new(),
             font_size: Scaled::ZERO,
             span,
         })
@@ -1776,7 +1779,7 @@ impl<'a> TexVm<'a> {
         });
     }
 
-    fn eval_tokens_to_inlines(
+    pub(in crate::vm) fn eval_tokens_to_inlines(
         &mut self,
         tokens: Vec<Token>,
         base_size: Scaled,
@@ -1909,6 +1912,7 @@ impl<'a> TexVm<'a> {
                     marker,
                     inline_superscript,
                     text,
+                    rich,
                     ..
                 } => {
                     if let Some((idx_s, suppress_mark)) = marker
@@ -1932,10 +1936,15 @@ impl<'a> TexVm<'a> {
                                 items: fn_items,
                             });
                         }
-                    } else if inline_superscript && !text.trim().is_empty() {
+                    } else if inline_superscript && (!rich.is_empty() || !text.trim().is_empty()) {
+                        let fn_items = if !rich.is_empty() {
+                            rich
+                        } else {
+                            Self::plain_str_to_inlines(text.trim())
+                        };
                         items.push(TitleInline::Thanks {
                             marker,
-                            items: Self::plain_str_to_inlines(text.trim()),
+                            items: fn_items,
                         });
                     }
                 }
@@ -2245,6 +2254,7 @@ impl<'a> TexVm<'a> {
                     marker,
                     inline_superscript,
                     text,
+                    rich,
                     ..
                 } => {
                     if let Some((idx_s, suppress_mark)) = marker
@@ -2268,10 +2278,15 @@ impl<'a> TexVm<'a> {
                                 items: fn_items,
                             });
                         }
-                    } else if inline_superscript && !text.trim().is_empty() {
+                    } else if inline_superscript && (!rich.is_empty() || !text.trim().is_empty()) {
+                        let fn_items = if !rich.is_empty() {
+                            rich
+                        } else {
+                            Self::plain_str_to_inlines(text.trim())
+                        };
                         cur_items.push(TitleInline::Thanks {
                             marker,
-                            items: Self::plain_str_to_inlines(text.trim()),
+                            items: fn_items,
                         });
                     }
                 }
@@ -2613,6 +2628,9 @@ impl<'a> TexVm<'a> {
         cs_id: CsId,
         span: SourceSpan,
     ) -> Option<StomachCommand> {
+        if let Some(res) = self.try_emit_science_maketitle(span) {
+            return res;
+        }
         if self
             .get_internal_str("__ftx_maketitle_used")
             .is_some_and(|v| v == "1")

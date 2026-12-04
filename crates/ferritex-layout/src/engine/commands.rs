@@ -18,6 +18,7 @@ impl StomachBuilder {
             && !self.in_spanning_header
             && !self.in_ieee_table_caption
             && self.saved_caption_centering.is_none()
+            && self.saved_abstract_centering.is_none()
             && self.deferred_abstract_ctx.is_none()
             && self.deferred_abstract_vitems.is_empty()
             && self.box_stack.is_empty()
@@ -34,6 +35,7 @@ impl StomachBuilder {
             char_run: Vec::with_capacity(32),
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
+            saved_abstract_centering: None,
             caption_start_vitems_len: None,
             in_ieee_table_caption: false,
             in_spanning_header: false,
@@ -59,6 +61,7 @@ impl StomachBuilder {
             char_run: Vec::with_capacity(32),
             char_run_font: FontKey::default(),
             saved_caption_centering: None,
+            saved_abstract_centering: None,
             caption_start_vitems_len: None,
             in_ieee_table_caption: false,
             in_spanning_header: false,
@@ -218,6 +221,11 @@ impl StomachBuilder {
             }
             StomachCommand::HSkip { glue, span } => {
                 self.hlist.push(HItem::Glue { spec: glue, span });
+            }
+            StomachCommand::Unskip => {
+                if matches!(self.hlist.last(), Some(HItem::Glue { .. })) {
+                    self.hlist.pop();
+                }
             }
             StomachCommand::HKern { width } => {
                 self.hlist.push(HItem::Kern { width, explicit: true });
@@ -382,6 +390,7 @@ impl StomachBuilder {
                 marker,
                 inline_superscript,
                 text,
+                rich,
                 font_size,
                 span,
             } => {
@@ -399,8 +408,13 @@ impl StomachBuilder {
                     self.hlist.push(HItem::Box(mbox));
                 }
 
-                // Format bottom-of-page footnote lines (`\insert\footins`, `\@makefntext`:
-                // `\parindent 1em\noindent\hb@xt@1.8em{\hss\@makefnmark}#1` — zero gap after mark)
+                // Format bottom-of-page footnote lines (`\insert\footins`, `\@makefntext`)
+                let fn_hsize = if eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                    eqtb.dimen(DimenReg::COLUMNWIDTH)
+                        .max(Scaled::from_pt_int(72))
+                } else {
+                    eqtb.dimen(DimenReg::HSIZE)
+                };
                 let fn_fk = FontKey::styled(FontStyle::Roman, font_size);
                 let mut fn_items: Vec<HItem> = Vec::with_capacity(text.len() + 8);
                 if !marker.is_empty() {
@@ -417,9 +431,32 @@ impl StomachBuilder {
                     fn_items.push(HItem::Kern { width: lead, explicit: true });
                     fn_items.push(HItem::Box(mbox));
                 }
-                typeset_text_hitems(&mut fn_items, &text, fn_fk, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
+                if !rich.is_empty() {
+                    let saved_hlist = core::mem::take(&mut self.hlist);
+                    let saved_run = core::mem::take(&mut self.char_run);
+                    let saved_run_font = self.char_run_font;
+                    self.hlist = fn_items;
+                    self.push_rich_inlines_to_current_hlist(
+                        &rich,
+                        fn_fk,
+                        false,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.flush_char_run(fonts);
+                    fn_items = core::mem::take(&mut self.hlist);
+                    self.hlist = saved_hlist;
+                    self.char_run = saved_run;
+                    self.char_run_font = saved_run_font;
+                } else {
+                    typeset_text_hitems(&mut fn_items, &text, fn_fk, eqtb.color_rgba(), span, fonts, true, Some(&*eqtb));
+                }
                 let fn_params = ParagraphParams {
-                    hsize: eqtb.dimen(DimenReg::HSIZE),
+                    hsize: fn_hsize,
                     left_margin: Scaled::ZERO,
                     right_margin: Scaled::ZERO,
                     first_line_indent: Scaled::ZERO,
@@ -439,8 +476,12 @@ impl StomachBuilder {
                     ..ParagraphParams::default()
                 }
                 .with_eqtb_extras(eqtb);
+                let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+                let fn_bls = Scaled::from_pt_f64((font_size.to_pt_f64() + 1.5).max(9.5));
+                eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(fn_bls), false);
                 let fn_lines =
                     break_paragraph_with_eqtb(&fn_items, &fn_params, Some(hyphen), Some(fonts), Some(eqtb));
+                eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
                 if !fn_lines.is_empty() {
                     if !self.in_hbox() && !self.hlist.is_empty() {
                         self.hlist.push(HItem::InsertFootnotes(fn_lines));
@@ -562,12 +603,15 @@ impl StomachBuilder {
                 self.layout_section_heading(level, number, title, true, eqtb, fonts, hyphen, span);
             }
             StomachCommand::BeginAbstract { span } => {
+                self.flush_paragraph(eqtb, fonts, hyphen);
+                self.saved_abstract_centering = Some(self.carryover.centering);
+                self.carryover.centering = false;
                 let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
                 let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-                if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
-                    // article.cls, two columns: \section*{\abstractname}.
+                if (standard || cls_kind == 26) && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                    // article.cls / achemso.cls in two columns: \section*{\abstractname}.
                     self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
-                } else if standard {
+                } else if standard || cls_kind == 26 {
                     self.begin_standard_abstract(eqtb, fonts, hyphen, span);
                 } else if matches!(cls_kind, 2 | 3 | 5) && !self.carryover.maketitle_seen {
                     // revtex4-2, acmart, and amsart: `\begin{abstract}...\end{abstract}` precedes
@@ -749,6 +793,7 @@ impl StomachBuilder {
                 }
             }
             StomachCommand::EndAbstract { span } => {
+                let restored_centering = self.saved_abstract_centering.take();
                 if let Some((cls_kind, prev_hsize, saved)) = self.deferred_abstract_ctx.take() {
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.carryover.left_margin_extra = Scaled::ZERO;
@@ -761,12 +806,16 @@ impl StomachBuilder {
                     self.deferred_abstract_vitems = core::mem::take(&mut self.carryover.pending_vitems);
                     eqtb.set_dimen(DimenReg::HSIZE, prev_hsize, false);
                     self.restore_vlist_context(saved);
+                    if let Some(prev_c) = restored_centering {
+                        self.carryover.centering = prev_c;
+                    }
                     return;
                 }
                 let standard = eqtb.count(CountReg::STANDARD_CLASS) != 0;
-                if standard && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
+                let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+                if (standard || cls_kind == 26) && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
                     self.flush_paragraph(eqtb, fonts, hyphen);
-                } else if standard {
+                } else if standard || cls_kind == 26 {
                     // \endquotation: \@endparenv adds \topsep + \partopsep of \small.
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.carryover.left_margin_extra = Scaled::ZERO;
@@ -807,6 +856,9 @@ impl StomachBuilder {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
                     }
                     self.try_ship_pages(eqtb, fonts, false);
+                }
+                if let Some(prev_c) = restored_centering {
+                    self.carryover.centering = prev_c;
                 }
             }
             StomachCommand::BeginTheoremLike {
@@ -1922,20 +1974,55 @@ impl StomachBuilder {
                 columns,
                 spanning_header,
             } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                if self.carryover.has_boxes_on_page || !self.carryover.col1_vitems.is_empty() {
-                    self.force_ship_current_page(eqtb, fonts);
+                // Shared-Eqtb guard: `PrimId::OneColumn` sets `COLUMN_COUNT = 1` and
+                // `HSIZE = FULL_TEXTWIDTH` in `Eqtb` before `SetColumns` reaches the stomach.
+                // If two-column material is still open (`active_column == 1` or `col1_vitems`
+                // non-empty), flush and ship the pending two-column page under the 2-column
+                // geometry first so `col1_vitems` is never dropped!
+                let had_open_twocol = columns == 1
+                    && eqtb.count(CountReg::COLUMN_COUNT) == 1
+                    && (self.carryover.active_column == 1 || !self.carryover.col1_vitems.is_empty());
+                if had_open_twocol {
+                    let saved_hs = eqtb.dimen(DimenReg::HSIZE);
+                    let saved_cw = eqtb.dimen(DimenReg::COLUMNWIDTH);
+                    let full_tw = eqtb.dimen(DimenReg::FULL_TEXTWIDTH).max(saved_hs);
+                    let sep = eqtb.dimen(DimenReg::COLUMN_SEP);
+                    let col_w = Scaled::from_sp(((full_tw - sep).sp() / 2).max(65_536 * 72));
+                    eqtb.set_count(CountReg::COLUMN_COUNT, 2, true);
+                    eqtb.set_dimen(DimenReg::HSIZE, col_w, true);
+                    eqtb.set_dimen(DimenReg::COLUMNWIDTH, col_w, true);
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    self.try_ship_pages(eqtb, fonts, false);
+                    if self.carryover.has_boxes_on_page || !self.carryover.col1_vitems.is_empty() {
+                        self.force_ship_current_page(eqtb, fonts);
+                    }
+                    eqtb.set_count(CountReg::COLUMN_COUNT, 1, true);
+                    eqtb.set_dimen(DimenReg::HSIZE, saved_hs, true);
+                    eqtb.set_dimen(DimenReg::COLUMNWIDTH, saved_cw, true);
+                } else {
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    if self.carryover.has_boxes_on_page || !self.carryover.col1_vitems.is_empty() {
+                        self.force_ship_current_page(eqtb, fonts);
+                    }
                 }
                 self.carryover.active_column = 0;
                 self.in_spanning_header = columns >= 2 && spanning_header;
             }
             StomachCommand::EndSpanningHeader => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
+                self.carryover.centering = false;
                 self.in_spanning_header = false;
                 // latex.ltx \@topnewpage: the header's \vbox ends with \vskip -\dbltextfloatsep and
-                // is placed like a top float followed by \dbltextfloatsep, so nothing is added
-                // between the header (with its own trailing glue) and the columns.
-                let hdr_items = core::mem::take(&mut self.carryover.pending_vitems);
+                // is placed like a top float followed by \dbltextfloatsep, so explicit trailing
+                // vertical skips inside the spanning header are preserved rather than discarded.
+                let mut hdr_items = core::mem::take(&mut self.carryover.pending_vitems);
+                for it in hdr_items.iter_mut().rev() {
+                    match it {
+                        VItem::Glue { discardable, .. } => *discardable = false,
+                        VItem::Penalty(_) => {}
+                        _ => break,
+                    }
+                }
                 // The columns start fresh: their first line gets \topskip.
                 self.carryover.has_boxes_on_page = false;
                 self.carryover.prev_depth = Scaled::ZERO;
@@ -1952,6 +2039,9 @@ impl StomachBuilder {
             StomachCommand::SetCentering(c) => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 self.carryover.centering = c;
+            }
+            StomachCommand::ResetCentering => {
+                self.carryover.centering = false;
             }
             StomachCommand::BeginBox { kind, spec, .. } => {
                 // tex.web §1083 `begin_box`: `push_nest` with an empty list (and, for an
