@@ -24,22 +24,64 @@ Measured on 2026-12-03 (Linux, release build):
 | 2,491 real arXiv + Hugging Face papers (`tools/bench_arxiv.py --pdflatex-sample 400`) | **Fidelity (`n=361` pdflatex refs):** strict pass **8/361 (2.2%)**, median recall/precision **0.918 / 0.930**, exact pages **98/361 (27.1%)** (**30.6%** on error-free builds), within ±1 page **198/361 (54.8%)** (**59.3%** on error-free builds). **Robustness (`n=2,491`):** **0 crashes**, **0 timeouts**, max wall **819 ms**, p50 **109.6 ms** (13.9× faster than pdflatex), zero-error **2,018/2,491 (81.0%)**, median **5** logged approximations/paper |
 | Real LaTeX format boot | `ferritex initex pdflatex.ini` boots `latex.ltx` + `expl3` in **9.9 s** (`FTXFMT07`, reload 13.8 ms) |
 
-### Architectural direction (owner decisions, 2026-12-03)
+### Architectural direction (owner decision, 2026-12-04; supersedes 2026-12-03)
 
-1. **Keep the native Rust LaTeX layer for performance.** Do not interpret TeX Live `.sty`/`.cls`
-   macro packages at runtime and do not chase 8-bit `inputenc` byte hacks. Standard classes and
-   high-frequency packages (`amsmath`, `graphicx`, `hyperref`, `geometry`, `natbib`, `booktabs`,
-   `siunitx`, `tikz`, conference/journal classes, ...) are implemented natively in Rust under
-   `crates/ferritex-vm/src/vm/latex/`.
-2. **Execute paper-local `.sty`/`.cls`/`.tex` files through the VM.** Files inside the document's
-   own directory tree (`VirtualFileSystem::read_local_file`, never TeX Live trees) are loaded by
-   `vm/latex/local_files.rs` with `@` as a letter, option hooks, and cycle protection while native
-   handlers keep precedence for structural commands they own.
-3. **Measure fidelity honestly and count approximations.** Benchmark reports lead with strict
-   `pdflatex` fidelity (exact pages + ≥ 0.98 word LCS recall/precision with 0 errors), not the
-   zero-error build rate. Whenever the native layer knowingly does less than LaTeX, call
-   `vm.approximate(span, "<stable short name>")` (`Severity::Approximation`: written to `.log`,
-   counted in the CLI summary `N approximations`, and ranked by `tools/bench_arxiv.py`).
+1. **The real class and package definitions define LaTeX.** latex.ltx, the `.cls`/`.sty` files
+   (TeX Live's and the paper's own) are what a document means; Ferritex must run them rather than
+   replace them. A 10-paper deep dive on fresh arXiv papers (2026-12-04, §1a) showed that nearly
+   every intent error came from native code standing in for a definition it did not match.
+2. **Speed comes from caching and guarded fast paths, not from replacement.**
+   - Cache the state after the preamble (class + packages + options) as a format/checkpoint keyed
+     by a hash of the preamble and of every file it read. First build of a template ~0.5 s, every
+     later build reloads in ~15 ms (a dumped LaTeX format reloads in 15 ms today).
+   - Native Rust implementations become *fast paths*: one is bound to a macro only while the
+     macro's current definition equals the body it implements (hash guard at `\def` time). A class
+     that redefines `\@startsection`, `\@makecaption`, ... gets its own definition interpreted.
+     Each fast path is tested against the interpreter on the same input.
+3. **No 8-bit `inputenc` byte hacks.**
+4. **Measure fidelity honestly and count approximations** (`vm.approximate`), including packages
+   and options that are ignored. Score by word positions against pdflatex, not page counts.
+
+### 1a. Deep dive 2026-12-04: 10 random arXiv papers (2612.05834 ... 2612.06285)
+
+Pages matched exactly in 3/10 (19/20 on the tuned `problematic-20` set). Root causes, by reach:
+
+- **Name-based class/package dispatch overrides intent.** Known class names never read the shipped
+  `.cls` (iopart's `\eqnobysec` undefined); unknown local classes > 24 KiB
+  (`MAX_LOCAL_CLS_BYTES`, `local_files.rs`) silently become article (sn-jnl; 124/178 local classes
+  in the corpus); after running a local class, ~90 `PROTECTED_STRUCTURAL_CMDS` are put back over
+  its definitions; jheppub/acl.sty are replaced by hard-coded older layouts.
+- **Strings instead of token lists/boxes:** theorem notes, `\item[..]` labels, `\@author`,
+  `\setlength` values (`\setlength{\x}{\macro}` = 0pt), accents outside a fixed table.
+- **Tables split on raw `&`/`\\` before expansion** (`\ifdefined...\fi` across rows fails); cells
+  are flat segment lists (a `\setbox` in a cell is typeset); invented auto-shrink of wide tables.
+- **Hand-numbered private registers:** `CITE_STATE_REG` (references.rs) = `CAPTION_PAGESTYLE_FLAGS`
+  = 4282 (`\pagestyle{plain}` turns amsart citations into "(1)", `\bibliographystyle` shrinks
+  captions).
+- **Fixed font slots, not NFSS** (no small caps, `times` leaves sans/tt, no OpenType/fontspec).
+- **Non-TeX heuristics tuned to benchmark papers** (36pt emergency-stretch retry in
+  `paragraphs.rs`, table auto-shrink in `engine/tables.rs`). The 2,491-paper corpus has only
+  2016-2020 papers.
+
+### 1b. Pure-LaTeX experiment (`ferritex initex pdflatex.ini --pure`)
+
+`--pure` dumps a format (`<name>+pure`) without the native LaTeX layer, so latex.ltx and the real
+class/package files run. A plain article runs real `article.cls` (citations print `[?]` as in LaTeX)
+but the 10 papers give 2-196 errors each. What blocks it, in order:
+
+1. **No TeX output routine.** `\shipout` builds and discards its box (`BoxContext::Discard`),
+   `\output` is never fired; pages, floats, footnotes and columns are decided by the native page
+   builder. `\insert` works only for class 254 (turned into a native footnote), `\vsplit` is not
+   implemented, `\vadjust` is set inline. Box registers hold tokens/plain text with optional layout
+   material. Needed: tex.web §980-1028 (page builder with `\insert` classes, `fire_up`), real node
+   lists in box registers, `\vsplit`, `\unvbox` of page material.
+2. **Math is parsed natively, not executed in math mode:** most pure-mode errors are
+   "invalid in math mode" / "allowed only in math mode" / "Missing $ inserted".
+3. Smaller: `tabular` (`\halign` inside `\vcenter`) prints nothing; `trivlist`/`center` gives
+   "missing \item"; empty documents ship 4 pages.
+
+Pure-mode typesetting time is 0.65-2.0 s per paper with errors (pdflatex body: 0.1-1.4 s), so the
+interpreter also needs the fast-path work before it is competitive.
 
 Live demo: <https://ferritex-live.pages.dev> (WebAssembly; see `demo/README.md`).
 
@@ -80,7 +122,7 @@ cargo build --release -p ferritex-wasm --target wasm32-unknown-unknown
 target/release/ferritex build doc.tex [-o out.pdf] [--synctex] [--fmt x.rtexfmt]
 target/release/ferritex bench               # 28p + 280p monograph: speed, incremental == cold, vs pdflatex
 target/release/ferritex corpus --count 30 --with-pdflatex --out-dir /tmp/c
-target/release/ferritex initex pdflatex.ini -o pdflatex.rtexfmt
+target/release/ferritex initex pdflatex.ini [--pure] -o pdflatex.rtexfmt   # --pure: no native LaTeX layer (§1b)
 tools/compare_words.py target/release/ferritex doc.tex
 tools/compare_linebreaks.py target/release/ferritex
 python3 tools/bench_arxiv.py --corpus-dir bench-data/arxiv --pdflatex-sample 400 --jobs 24 --out-dir bench-data/arxiv/latest-run

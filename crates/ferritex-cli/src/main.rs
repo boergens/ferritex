@@ -55,7 +55,7 @@ fn print_usage() {
     println!(
         "Ferritex v0.3.0 — Pure-Rust Incremental CoW TeX82/e-TeX/LaTeX Engine\n\n\
          USAGE:\n  \
-           ferritex initex [plain.tex] [-o plain.rtexfmt]\n  \
+           ferritex initex [plain.tex] [--pure] [-o plain.rtexfmt]\n  \
            ferritex build <input.tex> [--fmt plain.rtexfmt] [--jobname name] [--synctex] [-o output.pdf]\n  \
                           [--step-limit N] [--time-limit-ms N]\n  \
            ferritex bundle [-o web/texlive-core.ftxbundle] [--no-pfb]\n  \
@@ -68,12 +68,16 @@ fn print_usage() {
 fn cmd_initex(args: &[String]) {
     let mut input_name = String::from("plain.tex");
     let mut output_path = PathBuf::from("plain.rtexfmt");
+    let mut pure = false;
 
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "-o" && i + 1 < args.len() {
             output_path = PathBuf::from(&args[i + 1]);
             i += 2;
+        } else if args[i] == "--pure" {
+            pure = true;
+            i += 1;
         } else if !args[i].starts_with('-') {
             input_name = args[i].clone();
             if output_path == Path::new("plain.rtexfmt") {
@@ -100,8 +104,10 @@ fn cmd_initex(args: &[String]) {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("plain");
+    // `--pure`: no native LaTeX layer; latex.ltx and the class/package files define LaTeX.
+    let format_label = if pure { format!("{format_label}+pure") } else { format_label.to_string() };
     let (snap, diags, log) =
-        IncrementalEngine::dump_initex_format_with_log(format_label, &format_src, &vfs)
+        IncrementalEngine::dump_initex_format_with_log(&format_label, &format_src, &vfs)
             .unwrap_or_else(|e| {
                 eprintln!("initex error: {e}");
                 std::process::exit(1);

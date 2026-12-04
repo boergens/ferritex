@@ -358,17 +358,25 @@ impl<'a> TexVm<'a> {
         vm
     }
 
+    /// Whether a format was dumped with `ferritex initex --pure`: only TeX/e-TeX/pdfTeX
+    /// primitives are native and every LaTeX command keeps its real definition from latex.ltx
+    /// and the class and package files (no native LaTeX layer on top).
+    pub fn is_pure_format_name(name: &str) -> bool {
+        name.ends_with("+pure")
+    }
+
     /// Ensures any newly-added primitives/registers are bound into an existing `.rtexfmt` snapshot
     /// without overwriting kernel macros defined during `--ini` format creation.
     pub fn upgrade_format_snapshot(snapshot: &mut FormatSnapshot) {
         let dummy_vfs = ferritex_vfs::MemoryVfs::new();
         let mut fonts = FontSystem::load_from_vfs(&dummy_vfs);
         let mut hyph = HyphenationDict::new();
-        let is_latex = snapshot.format_name.contains("latex")
-            || snapshot
-                .interner
-                .lookup("documentclass")
-                .map_or(false, |id| !matches!(snapshot.eqtb.cs(id), CsBinding::Undefined));
+        let is_latex = !Self::is_pure_format_name(&snapshot.format_name)
+            && (snapshot.format_name.contains("latex")
+                || snapshot
+                    .interner
+                    .lookup("documentclass")
+                    .map_or(false, |id| !matches!(snapshot.eqtb.cs(id), CsBinding::Undefined)));
 
         let mut fresh_eqtb = Eqtb::new();
         let mut helper = TexVm {
@@ -627,8 +635,12 @@ impl<'a> TexVm<'a> {
                 }
             }
 
-            // Activate full LaTeX2e + AMS + Virtual Font + `.bbl` authoring layer on top of kernel bootstrap
-            self.register_latex_layer();
+            // Activate full LaTeX2e + AMS + Virtual Font + `.bbl` authoring layer on top of kernel
+            // bootstrap, unless this is a pure format, where the real latex.ltx / class / package
+            // definitions stay in charge (see `is_pure_format_name`).
+            if !Self::is_pure_format_name(format_name) {
+                self.register_latex_layer();
+            }
         }
 
         let mut snap = FormatSnapshot {
