@@ -711,11 +711,12 @@ impl<'a> TexVm<'a> {
             "acknowledgments" | "acknowledgements" | "acknowledgment"
             | "acknowledgement" | "Acknowledgement" | "Acknowledgements" | "ack"
             | "acks" => {
+                let ack_level = if self.is_acm_or_sigalt_class() { 1 } else { 2 };
                 self.open_group();
                 self.env_stack.push(env);
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::SectionHeading {
-                    level: 2,
+                    level: ack_level,
                     number: None,
                     title: String::from("Acknowledgments"),
                     span,
@@ -893,10 +894,14 @@ impl<'a> TexVm<'a> {
                 }
                 let is_algo = env.starts_with("algorithm");
                 let is_sideways = env.starts_with("sideways");
-                let placement_spec = self
+                let is_acm_teaser = env == "teaserfigure" && self.is_acmart_class();
+                let opt_spec = self
                     .try_read_bracket_tokens()
-                    .map(|t| self.tokens_to_plain_text(&t))
-                    .unwrap_or_else(|| {
+                    .map(|t| self.tokens_to_plain_text(&t));
+                let placement_spec = if is_acm_teaser {
+                    String::from("__acm_teaser")
+                } else {
+                    opt_spec.unwrap_or_else(|| {
                         if is_algo {
                             String::from("h")
                         } else if is_sideways {
@@ -904,8 +909,9 @@ impl<'a> TexVm<'a> {
                         } else {
                             String::from("t")
                         }
-                    });
-                let spanning = env.ends_with('*');
+                    })
+                };
+                let spanning = env.ends_with('*') || env == "teaserfigure";
                 if self.env_stack.last().is_some_and(|e| e == "center") {
                     if let Some(last) = self.env_stack.last_mut() {
                         *last = String::from("center_had_float");
@@ -1056,6 +1062,9 @@ impl<'a> TexVm<'a> {
                     let _widest = self.read_braced_or_word_text();
                 }
                 self.open_group();
+                if self.is_acm_or_sigalt_class() {
+                    self.set_latex_size(LatexSize::Footnote);
+                }
                 self.rebind_at_empty_non_long();
                 self.env_stack.push(env);
                 if let Some(conf_cmd) = self.try_begin_conf_style_bibliography(span) {
@@ -1212,8 +1221,19 @@ impl<'a> TexVm<'a> {
         }
         if matches!(
             env.as_str(),
-            "adjustwidth" | "adjustwidth*" | "addmargin" | "sloppypar" | "flushleft"
-                | "FlushLeft" | "flushright" | "FlushRight"
+            "adjustwidth"
+                | "adjustwidth*"
+                | "addmargin"
+                | "sloppypar"
+                | "flushleft"
+                | "FlushLeft"
+                | "flushright"
+                | "FlushRight"
+                | "thebibliography"
+                | "mcitethebibliography"
+                | "mcbibliography"
+                | "references"
+                | "biblist"
         ) {
             let par_id = self.interner.intern("par");
             let eg = self.interner.intern("__ferritex_endgroup");

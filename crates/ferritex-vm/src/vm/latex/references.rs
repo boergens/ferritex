@@ -230,8 +230,10 @@ impl<'a> TexVm<'a> {
                     self.set_cite_state(CITE_MODE_NUMBERS | CITE_FLAG_SORT_COMPRESS);
                 }
                 "ieeetran" | "ieeeconf" | "ieeecolor" | "ieeetran4pscc" | "elsarticle"
-                | "elsart" | "elsart3p" | "elsart5p" | "acmart" | "sigconf" | "sig-alternate"
-                | "sig-alternate-05-2015" | "sigplanconf" | "llncs" | "lncs" | "iopart"
+                | "elsart" | "elsart3p" | "elsart5p" | "acmart" | "aamas" | "acmlarge"
+                | "acmsmall" | "acmtog" | "sigchi" | "sigconf" | "sig-alternate"
+                | "sig-alternate-05-2015" | "acm_proc_article-sp" | "sigplanconf" | "llncs"
+                | "lncs" | "iopart"
                 | "jhep" | "mdpi" | "spie" | "lipics" | "lipics-v2019" | "lipics-v2021" => {
                     self.set_cite_state(CITE_MODE_NUMBERS);
                 }
@@ -2311,6 +2313,13 @@ impl<'a> TexVm<'a> {
         span: SourceSpan,
     ) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
+        if matches!(
+            name.as_str(),
+            "acmNumber" | "acmVolume" | "acmArticle" | "acmMonth" | "acmJournal"
+        ) && self.handle_acm_journal_meta(&name, span)
+        {
+            return None;
+        }
         match name.as_str() {
             "acmNumber" | "acmVolume" | "acmArticle" | "acmMonth" | "acmJournal" | "acmformat"
             | "startPage" | "department" | "teaser" | "orcidA" | "orcidB" | "orcidC"

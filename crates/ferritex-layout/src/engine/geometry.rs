@@ -21,20 +21,38 @@ pub(in crate::engine) fn activate_class_fonts(
         fonts.activate_times_virtual_fonts(vfs);
     }
     if cls_kind == 3 {
-        if eqtb.math_fam_font(0, 1) == 0 && vfs.read_tfm("nxlmi03").is_some() {
-            let tiers = [
-                (0usize, "nxlmi03", Scaled::from_pt_int(10)),
-                (1usize, "nxlmi037", Scaled::from_pt_f64(7.3)),
-                (2usize, "nxlmi035", Scaled::from_pt_f64(5.5)),
-            ];
-            for (tier, tfm_name, sz) in tiers {
-                let fk = fonts.shared_font(tfm_name, sz, vfs);
-                fonts.set_skewchar(fk.tfm_id, 127);
-                eqtb.set_math_fam_font(tier, 1, fk.tfm_id, true);
+        if (flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0 {
+            for cand in ["phvb7t", "cmssbx10", "phvr7t", "cmss10", "ptmb7t", "cmbx12"] {
+                if vfs.read_tfm(cand).is_some() {
+                    let _ = fonts.shared_font(cand, Scaled::from_pt_int(10), vfs);
+                }
             }
-        }
-        if vfs.read_tfm("LinLibertineT-tlf-ot1").is_some() {
-            let _ = fonts.shared_font("LinLibertineT-tlf-ot1", Scaled::from_pt_int(10), vfs);
+        } else {
+            fonts.activate_libertine_virtual_fonts(vfs);
+            if eqtb.math_fam_font(0, 1) == 0 && vfs.read_tfm("nxlmi03").is_some() {
+                let tiers = [
+                    (0usize, "nxlmi03", Scaled::from_pt_int(10)),
+                    (1usize, "nxlmi037", Scaled::from_pt_f64(7.3)),
+                    (2usize, "nxlmi035", Scaled::from_pt_f64(5.5)),
+                ];
+                for (tier, tfm_name, sz) in tiers {
+                    let fk = fonts.shared_font(tfm_name, sz, vfs);
+                    fonts.set_skewchar(fk.tfm_id, 127);
+                    eqtb.set_math_fam_font(tier, 1, fk.tfm_id, true);
+                }
+            }
+            for cand in [
+                "LinLibertineT-tlf-ot1",
+                "LinBiolinumTB-tlf-ot1",
+                "LinBiolinumT-tlf-ot1",
+                "LinBiolinumTI-tlf-ot1",
+                "cmssbx10",
+                "cmss10",
+            ] {
+                if vfs.read_tfm(cand).is_some() {
+                    let _ = fonts.shared_font(cand, Scaled::from_pt_int(10), vfs);
+                }
+            }
         }
     }
 }

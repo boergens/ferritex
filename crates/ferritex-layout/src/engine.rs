@@ -164,6 +164,10 @@ const LAYOUT_CLASS_REG: usize = 4238;
 const LAYOUT_FLAG_TIMES_FONT: i32 = 1 << 11;
 const LAYOUT_FLAG_LATEX_DOC: i32 = 1 << 14;
 const LAYOUT_FLAG_ZERO_ORIGIN: i32 = 1 << 15;
+const LAYOUT_FLAG_ACM_SIGCONF: i32 = 1 << 17;
+const LAYOUT_FLAG_ACM_JOURNAL: i32 = 1 << 18;
+const LAYOUT_FLAG_ACM_LARGE: i32 = 1 << 19;
+const LAYOUT_FLAG_SIG_ALTERNATE: i32 = 1 << 20;
 
 struct SavedVListContext {
     hlist: Vec<HItem>,
@@ -205,6 +209,7 @@ struct StomachBuilder {
     pending_after_par_floats: Vec<(String, Vec<VItem>, Scaled)>,
     deferred_abstract_ctx: Option<(i32, Scaled, SavedVListContext)>,
     deferred_abstract_vitems: Vec<VItem>,
+    deferred_teaser_vitems: Vec<VItem>,
     /// Boxes being built (`\hbox{...}` etc.), innermost last.
     box_stack: Vec<OpenLayoutBox>,
 }

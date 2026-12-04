@@ -475,7 +475,13 @@ impl<'a> TexVm<'a> {
             }
             PrimId::NewPage => {
                 self.in_hmode_hint = false;
-                let clear_page = self.interner.resolve(cs_id) == "clearpage";
+                let (is_pb, clear_page) = {
+                    let cname = self.interner.resolve(cs_id);
+                    (cname == "pagebreak", cname == "clearpage")
+                };
+                if is_pb {
+                    let _ = self.try_read_bracket_tokens();
+                }
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 Some(StomachCommand::NewPage {
                     clear_page,
@@ -1157,14 +1163,24 @@ impl<'a> TexVm<'a> {
                 )
             }
             PrimId::Url => {
+                if self.interner.resolve(cs_id) == "doi"
+                    && self.is_acm_or_sigalt_class()
+                    && !self.acm_maketitle_done()
+                    && !self.in_hmode_hint
+                {
+                    let v = self.read_verbatim_url_arg(false);
+                    self.set_internal_str("__ftx_acm_doi", v.trim(), span);
+                    return None;
+                }
                 let url = self.read_verbatim_url_arg(true);
                 let u_trim = url.trim().to_string();
                 self.hyperref_cfg.enabled = true;
+                let use_mono = !self.is_acmart_class();
                 self.emit_hyperlink_with_text(
                     LinkTarget::ExternalUrl(u_trim.clone()),
                     &u_trim,
                     self.hyperref_cfg.url_rgba,
-                    true,
+                    use_mono,
                     span,
                 )
             }

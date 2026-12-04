@@ -2478,4 +2478,59 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n",
             }
         }
     }
+
+    #[test]
+    fn guillemets_and_subroutinized_type1_glyphs_emit_zero_missing_glyph_warnings() {
+        let src = r#"\documentclass{article}
+\begin{document}
+Roman «bonjour» and \guillemotleft salut\guillemotright{} and \textit{italic «citation»}.
+\end{document}
+"#
+        .as_bytes();
+        // 1. MemoryVfs (no external Type 1 files)
+        let mem_vfs = ferritex_vfs::MemoryVfs::new();
+        let mut mem_eng = ferritex_layout::IncrementalEngine::new(&mem_vfs);
+        mem_eng.compile_cold(src, &mem_vfs);
+        let (mem_pdf, mem_warns) =
+            write_pdf_report(mem_eng.pages(), Some(&mem_eng.fonts), Some(&mem_vfs));
+        assert!(mem_pdf.starts_with(b"%PDF-1.7"));
+        assert!(mem_warns.is_empty(), "MemoryVfs warnings: {mem_warns:?}");
+
+        // 2. NativeVfs (TeX Live `cmr10` + `cmti10` -> `ecrm1000`/`ecti1000` + `acmart` Biolinum `/F`)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let nat_vfs = ferritex_vfs::native::NativeVfs::new(".");
+            if nat_vfs.read_tfm("cmr10").is_some() {
+                let mut nat_eng = ferritex_layout::IncrementalEngine::new(&nat_vfs);
+                nat_eng.compile_cold(src, &nat_vfs);
+                let (nat_pdf, nat_warns) =
+                    write_pdf_report(nat_eng.pages(), Some(&nat_eng.fonts), Some(&nat_vfs));
+                assert!(nat_pdf.starts_with(b"%PDF-1.7"));
+                assert!(
+                    nat_warns.is_empty(),
+                    "NativeVfs guillemet warnings on cmr10/cmti10: {nat_warns:?}"
+                );
+
+                let acm_src = r#"\documentclass[sigconf]{acmart}
+\begin{document}
+\title{Multi-sensor Fusion and Forecasting}
+\author{Alice Researcher}
+\affiliation{\institution{University of Testing}\country{France}}
+\begin{abstract}
+Guillemets «mezzo» and \textit{«cammin»}.
+\end{abstract}
+\maketitle
+\section{Introduction}
+The often cluttered pattern with Quoc and This.
+\end{document}
+"#
+                .as_bytes();
+                let mut acm_eng = ferritex_layout::IncrementalEngine::new(&nat_vfs);
+                acm_eng.compile_cold(acm_src, &nat_vfs);
+                let (_acm_pdf, acm_warns) =
+                    write_pdf_report(acm_eng.pages(), Some(&acm_eng.fonts), Some(&nat_vfs));
+                assert!(acm_warns.is_empty(), "acmart PDF warnings: {acm_warns:?}");
+            }
+        }
+    }
 }

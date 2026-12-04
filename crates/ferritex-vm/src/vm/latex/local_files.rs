@@ -1340,6 +1340,8 @@ impl<'a> TexVm<'a> {
                 | "ieeetran"
                 | "ieeeconf"
                 | "acmart"
+                | "aamas"
+                | "acm_proc_article-sp"
                 | "revtex4-2"
                 | "revtex4-1"
                 | "revtex4"
@@ -1496,6 +1498,7 @@ impl<'a> TexVm<'a> {
     pub(in crate::vm) fn set_title_tokens(&mut self, raw: Vec<Token>, span: SourceSpan) {
         self.set_internal_str("__ftx_maketitle_used", "0", span);
         self.set_internal_str("__ftx_rvx_maketitle_done", "0", span);
+        self.reset_acm_maketitle_flag(span);
         let preview = self.preview_tokens_without_thanks(&raw);
         let non_empty_preview = if preview.is_empty() && !raw.is_empty() {
             String::from(" ")
@@ -1561,6 +1564,12 @@ impl<'a> TexVm<'a> {
             && !self.revtex_maketitle_done()
         {
             self.record_revtex_author(raw.clone(), span);
+        } else if force_append_sep.is_none()
+            && self.is_acmart_class()
+            && !self.in_local_pkg_or_cls()
+            && !self.acm_maketitle_done()
+        {
+            self.record_acm_author(raw.clone(), span);
         }
         let mut has_affil_idx = false;
         if let Some(opt) = opt_toks {
@@ -1608,6 +1617,13 @@ impl<'a> TexVm<'a> {
             && !self.revtex_maketitle_done()
         {
             self.record_revtex_affiliation(raw, span);
+            return;
+        }
+        if self.is_acmart_class()
+            && !self.in_local_pkg_or_cls()
+            && !self.acm_maketitle_done()
+        {
+            self.record_acm_affiliation(raw, span);
             return;
         }
         if let Some(opt) = opt_toks {
@@ -1738,7 +1754,7 @@ impl<'a> TexVm<'a> {
         (style, scale)
     }
 
-    fn push_text_char_to_inlines(
+    pub(in crate::vm) fn push_text_char_to_inlines(
         items: &mut Vec<TitleInline>,
         ch: char,
         style: RichStyleKind,
@@ -2000,7 +2016,7 @@ impl<'a> TexVm<'a> {
         out
     }
 
-    fn inlines_to_plain_string(items: &[TitleInline]) -> String {
+    pub(in crate::vm) fn inlines_to_plain_string(items: &[TitleInline]) -> String {
         let mut s = String::new();
         for it in items {
             match it {
@@ -2385,7 +2401,7 @@ impl<'a> TexVm<'a> {
         (sup, merge_groups)
     }
 
-    fn get_internal_usize(&mut self, key: &str) -> usize {
+    pub(in crate::vm) fn get_internal_usize(&mut self, key: &str) -> usize {
         self.get_internal_str(key)
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0)
@@ -3157,9 +3173,13 @@ impl<'a> TexVm<'a> {
 
     /// Build `StomachCommand::MakeTitle` with pre-evaluated rich title, author, and date content.
     pub(in crate::vm) fn make_title_command(&mut self, span: SourceSpan) -> StomachCommand {
+        if self.is_acmart_class() {
+            return self.build_acmart_maketitle_command(span);
+        }
         let class_pt = self.eqtb.count(CountReg::CLASS_PT);
         let cls_flags = self.eqtb.count(4238);
         let cls_kind = cls_flags & 0xFF;
+        let is_sigalt = self.is_sig_alternate_class();
         let revtex_preprint = (cls_flags & (1 << 10)) != 0 || class_pt == 12;
         let conf_pts = Self::conf_style_title_author_pt(cls_kind, class_pt);
         let title_pt = if let Some((tp, _)) = conf_pts {
@@ -3174,6 +3194,7 @@ impl<'a> TexVm<'a> {
                         12.0
                     }
                 }
+                3 if is_sigalt => 18.0,
                 5 => match class_pt {
                     11 => 11.0,
                     12 => 12.0,
@@ -3195,6 +3216,7 @@ impl<'a> TexVm<'a> {
                         10.0
                     }
                 }
+                3 if is_sigalt => 12.0,
                 5 => 8.0,
                 6 => 10.0,
                 _ => latex_size_pt(class_pt, LatexSize::Large).0,
@@ -3302,6 +3324,10 @@ impl<'a> TexVm<'a> {
         };
 
         self.set_internal_str("__ftx_in_maketitle_eval", "0", span);
+        if is_sigalt {
+            self.attach_sig_alternate_copyright_footnote(&mut rich_author, span);
+            self.set_internal_str("__ftx_acm_maketitle_done", "1", span);
+        }
         if cls_kind == 2 {
             self.clear_revtex_frontmatter_state(span);
         }

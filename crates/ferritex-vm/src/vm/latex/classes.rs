@@ -19,6 +19,11 @@ pub(in crate::vm) const LAYOUT_FLAG_TWOSIDE: i32 = 1 << 13;
 pub(in crate::vm) const LAYOUT_FLAG_LATEX_DOC: i32 = 1 << 14;
 pub(in crate::vm) const LAYOUT_FLAG_ZERO_ORIGIN: i32 = 1 << 15;
 pub(in crate::vm) const LAYOUT_FLAG_IEEE_COMPSOC: i32 = 1 << 16;
+pub(in crate::vm) const LAYOUT_FLAG_ACM_SIGCONF: i32 = 1 << 17;
+pub(in crate::vm) const LAYOUT_FLAG_ACM_JOURNAL: i32 = 1 << 18;
+pub(in crate::vm) const LAYOUT_FLAG_ACM_LARGE: i32 = 1 << 19;
+pub(in crate::vm) const LAYOUT_FLAG_SIG_ALTERNATE: i32 = 1 << 20;
+pub(in crate::vm) const LAYOUT_FLAG_AAMAS: i32 = 1 << 21;
 
 const GEOM_STATE_MACRO: &str = "__ftx_geom_state";
 pub(in crate::vm) const NORM_BLS_MACRO: &str = "ftxNormBls";
@@ -453,7 +458,7 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
             parskip: 0.0,
         }),
     },
-    // --- ACM (`acmart`, `sigconf`, `sigplanconf`, `acmsmall`, `sig-alternate`) ---
+    // --- ACM (`acmart`, `aamas`, `sigconf`, `sigplanconf`, `acmsmall`, `acmlarge`, `sig-alternate`) ---
     ClassProfile {
         names: &["acmart"],
         required_opt: Some("sigplan"),
@@ -511,18 +516,46 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         }),
     },
     ClassProfile {
-        names: &["acmart"],
-        required_opt: Some("sigconf"),
+        names: &["aamas"],
+        required_opt: None,
         required_pt: None,
         cls_kind: 3,
         standard: false,
-        default_pt: 10,
+        default_pt: 9,
         default_paper: PaperKind::Letter,
         col_mode: ColMode::TwoColDefault,
         default_twoside: false,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_SIGCONF | LAYOUT_FLAG_AAMAS | LAYOUT_FLAG_NONACM,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 506.295,
+            textheight: 626.0,
+            columnsep: 24.0,
+            margin_h: MarginH::Fixed { osm: -18.26999, esm: -18.26999 },
+            topmargin: -15.26999,
+            headheight: 13.0,
+            headsep: 14.0,
+            footskip: 12.0,
+            parindent: 10.0,
+            baselineskip: BlsSpec::Fixed(11.0),
+            topskip: 10.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["acmart"],
+        required_opt: Some("sigconf"),
+        required_pt: None,
+        cls_kind: 3,
+        standard: false,
+        default_pt: 9,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::TwoColDefault,
+        default_twoside: false,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: LAYOUT_FLAG_ACM_SIGCONF | LAYOUT_FLAG_NONACM,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 506.295,
             textheight: 626.0,
@@ -544,13 +577,13 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         required_pt: None,
         cls_kind: 3,
         standard: false,
-        default_pt: 10,
+        default_pt: 9,
         default_paper: PaperKind::Letter,
         col_mode: ColMode::TwoColDefault,
         default_twoside: false,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_SIGCONF | LAYOUT_FLAG_NONACM,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 506.295,
             textheight: 626.0,
@@ -567,18 +600,18 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         }),
     },
     ClassProfile {
-        names: &["acmart"],
+        names: &["acmart", "acmtog"],
         required_opt: Some("acmtog"),
         required_pt: None,
         cls_kind: 3,
         standard: false,
-        default_pt: 10,
+        default_pt: 9,
         default_paper: PaperKind::Letter,
         col_mode: ColMode::TwoColDefault,
         default_twoside: false,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_SIGCONF,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 506.295,
             textheight: 626.0,
@@ -595,18 +628,18 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         }),
     },
     ClassProfile {
-        names: &["sigconf", "sigchi", "acmtog", "sig-alternate", "sig-alternate-05-2015"],
+        names: &["sigconf", "sigchi", "acmtog"],
         required_opt: None,
         required_pt: None,
         cls_kind: 3,
         standard: false,
-        default_pt: 10,
+        default_pt: 9,
         default_paper: PaperKind::Letter,
         col_mode: ColMode::TwoColDefault,
         default_twoside: false,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_SIGCONF | LAYOUT_FLAG_NONACM,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 506.295,
             textheight: 626.0,
@@ -618,6 +651,34 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
             footskip: 12.0,
             parindent: 10.0,
             baselineskip: BlsSpec::Fixed(11.0),
+            topskip: 10.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["sig-alternate", "sig-alternate-05-2015", "acm_proc_article-sp"],
+        required_opt: None,
+        required_pt: None,
+        cls_kind: 3,
+        standard: false,
+        default_pt: 9,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::TwoColDefault,
+        default_twoside: false,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: LAYOUT_FLAG_SIG_ALTERNATE | LAYOUT_FLAG_NONACM,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 504.0,
+            textheight: 666.0,
+            columnsep: 24.0,
+            margin_h: MarginH::Fixed { osm: -18.26999, esm: -18.26999 },
+            topmargin: -55.26999,
+            headheight: 12.0,
+            headsep: 25.0,
+            footskip: 30.0,
+            parindent: 9.0,
+            baselineskip: BlsSpec::ByPt { pt10: 10.5, pt11: 12.0, pt12: 12.0 },
             topskip: 10.0,
             parskip: 0.0,
         }),
@@ -634,7 +695,7 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         default_twoside: true,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_JOURNAL,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 395.8225,
             textheight: 574.0,
@@ -662,7 +723,7 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         default_twoside: true,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_JOURNAL,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 395.8225,
             textheight: 574.0,
@@ -679,7 +740,35 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         }),
     },
     ClassProfile {
-        names: &["acmart", "acmlarge"],
+        names: &["acmart"],
+        required_opt: Some("acmlarge"),
+        required_pt: None,
+        cls_kind: 3,
+        standard: false,
+        default_pt: 10,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::OneColDefault,
+        default_twoside: true,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: LAYOUT_FLAG_ACM_JOURNAL | LAYOUT_FLAG_ACM_LARGE,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 452.295,
+            textheight: 550.0,
+            columnsep: 10.0,
+            margin_h: MarginH::Fixed { osm: 8.73001, esm: 8.73001 },
+            topmargin: 5.73001,
+            headheight: 13.0,
+            headsep: 14.0,
+            footskip: 24.0,
+            parindent: 10.0,
+            baselineskip: BlsSpec::Fixed(12.0),
+            topskip: 10.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["acmlarge"],
         required_opt: None,
         required_pt: None,
         cls_kind: 3,
@@ -690,7 +779,35 @@ pub static CLASS_PROFILES: &[ClassProfile] = &[
         default_twoside: true,
         flush_bottom: Some(true),
         times_font: false,
-        extra_flags: 0,
+        extra_flags: LAYOUT_FLAG_ACM_JOURNAL | LAYOUT_FLAG_ACM_LARGE,
+        layout: LayoutRule::Measured(MeasuredGeometry {
+            textwidth: 452.295,
+            textheight: 550.0,
+            columnsep: 10.0,
+            margin_h: MarginH::Fixed { osm: 8.73001, esm: 8.73001 },
+            topmargin: 5.73001,
+            headheight: 13.0,
+            headsep: 14.0,
+            footskip: 24.0,
+            parindent: 10.0,
+            baselineskip: BlsSpec::Fixed(12.0),
+            topskip: 10.0,
+            parskip: 0.0,
+        }),
+    },
+    ClassProfile {
+        names: &["acmart"],
+        required_opt: None,
+        required_pt: None,
+        cls_kind: 3,
+        standard: false,
+        default_pt: 9,
+        default_paper: PaperKind::Letter,
+        col_mode: ColMode::OneColDefault,
+        default_twoside: true,
+        flush_bottom: Some(true),
+        times_font: false,
+        extra_flags: LAYOUT_FLAG_ACM_JOURNAL,
         layout: LayoutRule::Measured(MeasuredGeometry {
             textwidth: 430.00462,
             textheight: 560.0,
@@ -1475,6 +1592,8 @@ pub fn is_supported_class_name(cls_lower: &str) -> bool {
             | "ieeetran"
             | "ieeeconf"
             | "acmart"
+            | "aamas"
+            | "acm_proc_article-sp"
             | "revtex4-2"
             | "revtex4-1"
             | "revtex4"
@@ -1932,8 +2051,24 @@ impl<'a> TexVm<'a> {
         if prof.times_font || has_opt("times") {
             flags |= LAYOUT_FLAG_TIMES_FONT;
             self.fonts.activate_times_virtual_fonts(self.vfs);
+        } else if prof.cls_kind == 3 && (flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0 {
+            self.fonts.activate_libertine_virtual_fonts(self.vfs);
+            for sans_tfm in [
+                "LinBiolinumTB-tlf-ot1",
+                "LinBiolinumT-tlf-ot1",
+                "LinBiolinumTI-tlf-ot1",
+            ] {
+                if self.vfs.read_tfm(sans_tfm).is_some() {
+                    let _ = self
+                        .fonts
+                        .shared_font(sans_tfm, Scaled::from_pt_int(10), self.vfs);
+                }
+            }
         }
         self.eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+        if prof.cls_kind == 3 {
+            self.init_acm_class_state(&opts, span);
+        }
         self.eqtb
             .set_count(CountReg::STANDARD_CLASS, i32::from(prof.standard), true);
 

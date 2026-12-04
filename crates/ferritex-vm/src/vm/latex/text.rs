@@ -62,8 +62,8 @@ impl<'a> TexVm<'a> {
             "textregistered" => ('\u{00ae}', self.ts1_font()),
             "texttrademark" => ('\u{2122}', self.ts1_font()),
             "textvisiblespace" => ('\u{2423}', cur),
-            "guillemotleft" => ('\u{00ab}', cur),
-            "guillemotright" => ('\u{00bb}', cur),
+            "guillemotleft" | "guillemetleft" => ('\u{00ab}', cur),
+            "guillemotright" | "guillemetright" => ('\u{00bb}', cur),
             "guilsinglleft" => ('\u{2039}', cur),
             "guilsinglright" => ('\u{203a}', cur),
             "quotedblbase" => ('\u{201e}', cur),
@@ -774,6 +774,8 @@ impl<'a> TexVm<'a> {
             self.nominal_normal_size_and_bls()
         } else if (flags & 0xFF) == 1 {
             Self::ieeetran_size_sp(class_pt, (flags & LAYOUT_FLAG_IEEE_COMPSOC) != 0, size)
+        } else if (flags & 0xFF) == 3 {
+            Self::acm_size_sp(class_pt, flags, size)
         } else {
             let (pt, bls) = latex_size_pt(class_pt, size);
             (Scaled::from_pt_f64(pt), Scaled::from_pt_f64(bls))

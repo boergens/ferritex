@@ -360,6 +360,8 @@ impl<'a> TexVm<'a> {
                         "Box" | "square" => s.push('\u{25a1}'),
                         "checkmark" => s.push('\u{2713}'),
                         "ldots" | "dots" | "hdots" | "cdots" => s.push_str("..."),
+                        "guillemotleft" | "guillemetleft" => s.push('\u{00ab}'),
+                        "guillemotright" | "guillemetright" => s.push('\u{00bb}'),
                         "'" | "`" | "\"" | "^" | "~" | "=" | "H" | "v" | "u" | "c" | "." | "d"
                         | "b" | "k" | "r" | "t" => {
                             let mut base_ch = ' ';

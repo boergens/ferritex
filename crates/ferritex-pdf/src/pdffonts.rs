@@ -562,6 +562,28 @@ impl<'a> PdfFonts<'a> {
             order.push(String::from("psyr"));
             order.push(tfm.to_string());
         }
+        if matches!(ch, '\u{00AB}' | '\u{00BB}' | '\u{2039}' | '\u{203A}') {
+            // T1 CM-Super (`sfrm1000.pfb`, `sfti1000.pfb`, `sfbx1000.pfb`, ...) provides
+            // native `guillemotleft`/`guillemotright` matching Computer Modern style & slant.
+            let t_low = tfm.to_ascii_lowercase();
+            let primary_ec = if t_low.contains("bxti") || t_low.contains("bi") {
+                "ecbi1000"
+            } else if t_low.contains("ti") || t_low.contains("sl") {
+                "ecti1000"
+            } else if t_low.contains("bx") || t_low.contains("bf") {
+                "ecbx1000"
+            } else if t_low.contains("ss") {
+                "ecss1000"
+            } else if t_low.contains("tt") {
+                "ectt1000"
+            } else {
+                "ecrm1000"
+            };
+            order.push(String::from(primary_ec));
+            if primary_ec != "ecrm1000" {
+                order.push(String::from("ecrm1000"));
+            }
+        }
         order.extend(
             Self::fallback_tfms(size_pt)
                 .into_iter()
@@ -590,6 +612,54 @@ impl<'a> PdfFonts<'a> {
                 if let Some(r) = self.compose(fi, ch) {
                     found = Some(r);
                     break 'fonts;
+                }
+            }
+        }
+        if found.is_none()
+            && matches!(ch, '\u{00AB}' | '\u{00BB}' | '\u{2039}' | '\u{203A}')
+        {
+            // OT1 fallback when T1 `ec*` fonts are unavailable (e.g. CM-only VFS / WASM):
+            // compose tightly kerned `<`/`>` from `cmmi` (or primary font) with guillemet ToUnicode.
+            let is_left = matches!(ch, '\u{00AB}' | '\u{2039}');
+            let is_double = matches!(ch, '\u{00AB}' | '\u{00BB}');
+            let gname = if is_left { "less" } else { "greater" };
+            let mut src_cands = Vec::with_capacity(order.len() + 1);
+            src_cands.push(tfm.to_string());
+            src_cands.extend(order.iter().cloned());
+            for f_tfm in &src_cands {
+                let Some(fi) = self.load(f_tfm) else { continue };
+                let single_tou = if is_double { "" } else { text.as_str() };
+                if let Some(code) = self.embedded[fi].code_for(gname, single_tou) {
+                    if is_double {
+                        found = Some(Resolved {
+                            glyphs: vec![
+                                Placed {
+                                    font: fi,
+                                    code,
+                                    dx: 0.0,
+                                    dy: -35.0,
+                                },
+                                Placed {
+                                    font: fi,
+                                    code,
+                                    dx: 260.0,
+                                    dy: -35.0,
+                                },
+                            ],
+                            advance: 550.0,
+                        });
+                    } else {
+                        found = Some(Resolved {
+                            glyphs: vec![Placed {
+                                font: fi,
+                                code,
+                                dx: 0.0,
+                                dy: -35.0,
+                            }],
+                            advance: 380.0,
+                        });
+                    }
+                    break;
                 }
             }
         }

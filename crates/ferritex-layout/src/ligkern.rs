@@ -41,7 +41,20 @@ pub fn lk_to_hitems(
     out: &mut Vec<HItem>,
     src: &dyn Fn(usize) -> (u32, SourceSpan),
 ) {
+    // Track open `HItem::Disc` entries `(out_idx, remaining_lk_nodes, start_out_len)` so
+    // expanding a multi-letter non-Unicode ligature (`Th`, `Qu`, `ft`, `tt`) inside a
+    // discretionary's `replace_count` window updates `HItem::Disc.replace_count` to the exact
+    // number of emitted `HItem`s.
+    let mut pending_discs: Vec<(usize, usize, usize)> = Vec::new();
+
     for node in nodes {
+        let mut counting = false;
+        for d in &pending_discs {
+            if d.1 > 0 {
+                counting = true;
+                break;
+            }
+        }
         match node {
             LkNode::Char { code, src: i } => {
                 let gm = fonts.glyph(font, code);
@@ -65,26 +78,59 @@ pub fn lk_to_hitems(
                 right_hit,
             } => {
                 let gm = fonts.glyph(font, code);
-                let (color_rgba, mut span) = src(chars.first().map_or(0, |&(_, i)| i));
-                for &(_, i) in chars.iter().skip(1) {
-                    span = span.merge(src(i).1);
-                }
                 let codes: Box<[u8]> = chars.iter().map(|&(c, _)| c).collect();
-                out.push(HItem::Glyph {
-                    ch: ligature_unicode(&codes, code),
-                    tfm_code: code,
-                    font,
-                    width: gm.width,
-                    height: gm.height,
-                    depth: gm.depth,
-                    color_rgba,
-                    span,
-                    lig: Some(Box::new(LigatureChars {
-                        chars: codes,
-                        left_hit,
-                        right_hit,
-                    })),
-                });
+                if let Some(uch) = try_single_unicode_ligature(&codes, code) {
+                    let (color_rgba, mut span) = src(chars.first().map_or(0, |&(_, i)| i));
+                    for &(_, i) in chars.iter().skip(1) {
+                        span = span.merge(src(i).1);
+                    }
+                    out.push(HItem::Glyph {
+                        ch: uch,
+                        tfm_code: code,
+                        font,
+                        width: gm.width,
+                        height: gm.height,
+                        depth: gm.depth,
+                        color_rgba,
+                        span,
+                        lig: Some(Box::new(LigatureChars {
+                            chars: codes,
+                            left_hit,
+                            right_hit,
+                        })),
+                    });
+                } else {
+                    // Non-Unicode multi-character ligature (`Th`, `Qu`, `ft`, `tt`, etc. in
+                    // OpenType-derived TFMs like `LinLibertine*-tlf-ot1`): emit each constituent
+                    // character glyph and preserve the exact TFM ligature advance width via a
+                    // font kern so no letter is dropped in PDF rendering or text extraction.
+                    let mut sum_w = Scaled::ZERO;
+                    for &(c, _) in &chars {
+                        sum_w += fonts.glyph(font, c).width;
+                    }
+                    let diff = gm.width - sum_w;
+                    for (ci, &(c, src_i)) in chars.iter().enumerate() {
+                        let cgm = fonts.glyph(font, c);
+                        let (color_rgba, span) = src(src_i);
+                        out.push(HItem::Glyph {
+                            ch: c as char,
+                            tfm_code: c,
+                            font,
+                            width: cgm.width,
+                            height: cgm.height,
+                            depth: cgm.depth,
+                            color_rgba,
+                            span,
+                            lig: None,
+                        });
+                        if ci == 0 && chars.len() > 1 && diff != Scaled::ZERO {
+                            out.push(HItem::Kern {
+                                width: diff,
+                                explicit: false,
+                            });
+                        }
+                    }
+                }
             }
             LkNode::Kern(width) => out.push(HItem::Kern {
                 width,
@@ -99,12 +145,54 @@ pub fn lk_to_hitems(
                 lk_to_hitems(pre, font, fonts, &mut pre_items, src);
                 let mut post_items = Vec::with_capacity(post.len());
                 lk_to_hitems(post, font, fonts, &mut post_items, src);
+                let disc_idx = out.len();
                 out.push(HItem::Disc {
                     pre: pre_items,
                     post: post_items,
-                    replace_count: replace_count as u16,
+                    replace_count: 0,
                 });
+                if replace_count > 0 {
+                    pending_discs.push((disc_idx, replace_count, out.len()));
+                }
+                if counting {
+                    for d in &mut pending_discs {
+                        // Don't decrement the newly pushed disc for itself.
+                        if d.0 != disc_idx && d.1 > 0 {
+                            d.1 -= 1;
+                            if d.1 == 0 {
+                                let emitted = out.len() - d.2;
+                                if let HItem::Disc { replace_count: rc, .. } = &mut out[d.0] {
+                                    *rc = emitted as u16;
+                                }
+                            }
+                        }
+                    }
+                    pending_discs.retain(|d| d.1 > 0);
+                }
+                continue;
             }
+        }
+        if counting {
+            let cur_len = out.len();
+            for d in &mut pending_discs {
+                if d.1 > 0 {
+                    d.1 -= 1;
+                    if d.1 == 0 {
+                        let emitted = cur_len - d.2;
+                        if let HItem::Disc { replace_count: rc, .. } = &mut out[d.0] {
+                            *rc = emitted as u16;
+                        }
+                    }
+                }
+            }
+            pending_discs.retain(|d| d.1 > 0);
+        }
+    }
+    let final_len = out.len();
+    for (disc_idx, _, start_len) in pending_discs {
+        let emitted = final_len.saturating_sub(start_len);
+        if let HItem::Disc { replace_count: rc, .. } = &mut out[disc_idx] {
+            *rc = emitted as u16;
         }
     }
 }
@@ -816,6 +904,39 @@ impl<'a> Reconstitutor<'a> {
 /// fonts Ferritex sets) whose ligature character is `code`: the presentation forms for the f
 /// ligatures, curly quotes for `` and '', dashes for -- and ---, and so on. Text extraction
 /// maps the f ligatures back to their letters (the PDF's ToUnicode).
+fn try_single_unicode_ligature(chars: &[u8], code: u8) -> Option<char> {
+    Some(match chars {
+        b"ff" => '\u{FB00}',
+        b"fi" => '\u{FB01}',
+        b"fl" => '\u{FB02}',
+        b"ffi" => '\u{FB03}',
+        b"ffl" => '\u{FB04}',
+        b"``" => '\u{201C}',
+        b"''" => '\u{201D}',
+        b",," => '\u{201E}',
+        b"!`" => '\u{00A1}',
+        b"?`" => '\u{00BF}',
+        b"--" => '\u{2013}',
+        b"---" => '\u{2014}',
+        b"<<" => '\u{00AB}',
+        b">>" => '\u{00BB}',
+        _ if chars.len() <= 1 => match code {
+            0x0B => '\u{FB00}',
+            0x0C => '\u{FB01}',
+            0x0D => '\u{FB02}',
+            0x0E => '\u{FB03}',
+            0x0F => '\u{FB04}',
+            0x7B => '\u{2013}',
+            0x7C => '\u{2014}',
+            0x5C => '\u{201C}',
+            0x22 => '\u{201D}',
+            0x21..=0x7E => code as char,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 pub fn ligature_unicode(chars: &[u8], code: u8) -> char {
     match chars {
         b"ff" => '\u{FB00}',

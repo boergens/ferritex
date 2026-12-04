@@ -12,6 +12,25 @@ const CONF_FLAG_PREPRINT: i32 = 1 << 20;
 const CONF_FLAG_LOCATA_HDR: i32 = 1 << 21;
 
 impl StomachBuilder {
+    fn find_named_or_styled_font(
+        fonts: &FontSystem,
+        candidates: &[&str],
+        fallback_style: FontStyle,
+        size: Scaled,
+    ) -> FontKey {
+        for &cand in candidates {
+            if let Some(pos) = fonts.slots().iter().position(|d| d.tfm_name == cand) {
+                return FontKey {
+                    style: fallback_style,
+                    size_sp: size,
+                    tfm_id: pos as u16,
+                    expand_permille: 0,
+                };
+            }
+        }
+        FontKey::styled(fallback_style, size)
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// `\section` & co. as article.cls's `\@startsection` (`outline`: add a bookmark).
     #[allow(clippy::too_many_arguments)]
@@ -523,6 +542,279 @@ impl StomachBuilder {
                 self.try_ship_pages(eqtb, fonts, false);
                 return;
             }
+            if cls_kind == 3 {
+                let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+                let class_pt = eqtb.count(CountReg::CLASS_PT);
+                let pt = Scaled::from_pt_f64;
+                let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+                let bm_title = match number {
+                    Some(ref n) => format!("{n} {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: bm_title,
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+
+                if (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0 {
+                    // `sig-alternate` / `sig-alternate-05-2015` (measured from `pdflatex`):
+                    // `\section`: `12pt/14pt` Times Bold (`ptmb7t`), `10pt +4/-2` above, `4pt` below,
+                    // numbered `1. INTRODUCTION` (uppercase), unnumbered preserves `title` casing
+                    // (`ABSTRACT`, `CCS Concepts`, `Keywords`, `Acknowledgments`, `References`).
+                    if level >= 4 {
+                        self.addvspace(GlueSpec::new(pt(6.0), pt(2.0), pt(1.0)), span);
+                        self.emit_destination(sec_dest);
+                        self.carryover.suppress_next_indent = false;
+                        let run_fk = FontKey::styled(FontStyle::Italic, pt(9.0));
+                        let trimmed = title.trim();
+                        let htxt = if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
+                            trimmed.to_string()
+                        } else {
+                            format!("{trimmed}.")
+                        };
+                        typeset_text_hitems(
+                            &mut self.hlist,
+                            &htxt,
+                            run_fk,
+                            eqtb.color_rgba(),
+                            span,
+                            fonts,
+                            true,
+                            Some(&*eqtb),
+                        );
+                        self.hlist.push(HItem::Glue {
+                            spec: GlueSpec::fixed(pt(5.0)),
+                            span,
+                        });
+                        return;
+                    }
+                    let (pre_g, post_g, h_fk, h_bls, heading_str) = match level {
+                        1 => {
+                            let fk = Self::find_named_or_styled_font(
+                                fonts,
+                                &["ptmb7t", "cmbx12"],
+                                FontStyle::Bold,
+                                pt(12.0),
+                            );
+                            let hstr = match number {
+                                Some(n) => format!("{n}. {}", title.to_uppercase()),
+                                None => title,
+                            };
+                            (
+                                GlueSpec::new(pt(10.0), pt(4.0), pt(2.0)),
+                                GlueSpec::fixed(pt(4.0)),
+                                fk,
+                                pt(14.0),
+                                hstr,
+                            )
+                        }
+                        2 => {
+                            let fk = Self::find_named_or_styled_font(
+                                fonts,
+                                &["ptmb7t", "cmbx12"],
+                                FontStyle::Bold,
+                                pt(12.0),
+                            );
+                            let hstr = match number {
+                                Some(n) => format!("{n} {title}"),
+                                None => title,
+                            };
+                            (
+                                GlueSpec::new(pt(8.0), pt(2.0), pt(1.0)),
+                                GlueSpec::fixed(pt(3.0)),
+                                fk,
+                                pt(14.0),
+                                hstr,
+                            )
+                        }
+                        _ => {
+                            let fk = FontKey::styled(FontStyle::Italic, pt(11.0));
+                            let hstr = match number {
+                                Some(n) => format!("{n} {title}"),
+                                None => title,
+                            };
+                            (
+                                GlueSpec::new(pt(6.0), pt(2.0), pt(1.0)),
+                                GlueSpec::fixed(pt(2.0)),
+                                fk,
+                                pt(13.0),
+                                hstr,
+                            )
+                        }
+                    };
+                    self.addvspace(pre_g, span);
+                    self.emit_destination(sec_dest);
+                    self.typeset_standalone_block(
+                        &heading_str,
+                        h_fk,
+                        h_bls,
+                        false,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                    self.push_vertical_glue(post_g, false, span);
+                    self.carryover.suppress_next_indent = true;
+                    self.try_ship_pages(eqtb, fonts, false);
+                    return;
+                }
+
+                // `acmart` / `aamas` (`acmart.cls` lines 3260–3318):
+                // `\section` & `\subsection`: `-.75\baselineskip +-` above, `.25\baselineskip` below;
+                // `\subsubsection` & `\paragraph`: `-.5\baselineskip` above, `-3.5pt` run-in (except `sigplan` level 3).
+                let is_sigconf = (cls_flags & LAYOUT_FLAG_ACM_SIGCONF) != 0;
+                let is_journal = (cls_flags & LAYOUT_FLAG_ACM_JOURNAL) != 0;
+                let is_large = (cls_flags & LAYOUT_FLAG_ACM_LARGE) != 0;
+                let is_sigplan = !is_sigconf && !is_journal;
+                let is_manuscript = is_journal && !is_large && class_pt == 9;
+                let (normal_pt, normal_bls) = if is_manuscript {
+                    (9.0, 13.75)
+                } else if class_pt == 9 {
+                    (9.0, 11.0)
+                } else {
+                    (10.0, 12.0)
+                };
+
+                if level >= 4 || (level == 3 && !is_sigplan) {
+                    self.addvspace(
+                        GlueSpec::new(pt(0.5 * normal_bls), pt(2.0), pt(0.2)),
+                        span,
+                    );
+                    self.emit_destination(sec_dest);
+                    self.carryover.suppress_next_indent = level == 3;
+                    let run_fk = if level == 3 {
+                        Self::find_named_or_styled_font(
+                            fonts,
+                            &["LinBiolinumTI-tlf-ot1"],
+                            FontStyle::Italic,
+                            pt(normal_pt),
+                        )
+                    } else if is_sigplan {
+                        FontKey::styled(FontStyle::BoldItalic, pt(normal_pt))
+                    } else {
+                        FontKey::styled(FontStyle::Italic, pt(normal_pt))
+                    };
+                    let trimmed = title.trim();
+                    let punctuated = if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
+                        trimmed.to_string()
+                    } else {
+                        format!("{trimmed}.")
+                    };
+                    let color = eqtb.color_rgba();
+                    if level == 3 {
+                        if let Some(ref n) = number {
+                            typeset_text_hitems(
+                                &mut self.hlist,
+                                n,
+                                run_fk,
+                                color,
+                                span,
+                                fonts,
+                                true,
+                                Some(&*eqtb),
+                            );
+                            self.hlist.push(HItem::Glue {
+                                spec: GlueSpec::fixed(pt(0.5 * normal_pt)),
+                                span,
+                            });
+                        }
+                    }
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        &punctuated,
+                        run_fk,
+                        color,
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::fixed(pt(3.5)),
+                        span,
+                    });
+                    return;
+                }
+
+                let pre_fac = if is_sigconf { 0.65 } else { 0.75 };
+                let post_fac = if is_sigconf { 0.22 } else { 0.25 };
+                let pre_g = GlueSpec::new(pt(pre_fac * normal_bls), pt(2.0), pt(0.2));
+                let post_g = GlueSpec::fixed(pt(post_fac * normal_bls));
+                let (h_fk, h_bls, upper) = if is_sigconf {
+                    // `sigconf` / `aamas`: `\bfseries\Large` (`10.95pt/13pt` Bold), level 1 uppercase
+                    (
+                        FontKey::styled(FontStyle::Bold, pt(10.95)),
+                        pt(13.0),
+                        level == 1,
+                    )
+                } else if is_large {
+                    // `acmlarge`: `\sffamily\large` (`10.95pt/13pt` Biolinum sans), level 1 uppercase
+                    (
+                        Self::find_named_or_styled_font(
+                            fonts,
+                            &["LinBiolinumT-tlf-ot1", "cmss10"],
+                            FontStyle::Bold,
+                            pt(10.95),
+                        ),
+                        pt(13.0),
+                        level == 1,
+                    )
+                } else if is_journal {
+                    // `acmsmall` / `manuscript`: `\sffamily\bfseries` (`normal_pt/normal_bls`), level 1 uppercase
+                    (
+                        Self::find_named_or_styled_font(
+                            fonts,
+                            &["LinBiolinumTB-tlf-ot1", "cmssbx10"],
+                            FontStyle::Bold,
+                            pt(normal_pt),
+                        ),
+                        pt(normal_bls),
+                        level == 1,
+                    )
+                } else if level == 1 {
+                    // `sigplan`: `\bfseries\Large` (`12pt/14pt` Bold), mixed-case
+                    (
+                        FontKey::styled(FontStyle::Bold, pt(12.0)),
+                        pt(14.0),
+                        false,
+                    )
+                } else {
+                    (
+                        FontKey::styled(FontStyle::Bold, pt(normal_pt)),
+                        pt(normal_bls),
+                        false,
+                    )
+                };
+
+                let disp_title = if upper { title.to_uppercase() } else { title };
+                let heading_str = match number {
+                    Some(n) => format!("{n}\u{2003}{disp_title}"),
+                    None => disp_title,
+                };
+                self.addvspace(pre_g, span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    h_fk,
+                    h_bls,
+                    false,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_g, false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+                return;
+            }
             // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
             // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
             // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
@@ -771,15 +1063,15 @@ impl StomachBuilder {
         }
         let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        // Measured from pdflatex: REVTeX (`cls_kind == 2`) and IEEEtran (`cls_kind == 1`) use
-        // `\itemsep = 0pt` in `thebibliography` (`mn2e` also `0pt`; `elsarticle`/`iopart` `1pt`);
-        // `NeurIPS`/`arxiv.sty`/`ICML` already contribute `\parskip = 5.5pt..6pt` per item;
-        // `ACL` (`\@normalsize` in `acl2016.sty`) uses `~8.5pt` (`itemsep + parsep`);
-        // `INTERSPEECH`/`spconf` use a compact `2.5pt` item gap; 12pt standard article lists
-        // use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
+        // Measured from pdflatex: REVTeX (`cls_kind == 2`), IEEEtran (`cls_kind == 1`), ACM /
+        // `sig-alternate` (`cls_kind == 3`), and `mn2e` (`cls_kind == 10`) use `\itemsep = 0pt`
+        // in `thebibliography`; `elsarticle`/`iopart` use `1pt`; `NeurIPS`/`arxiv.sty`/`ICML`
+        // already contribute `\parskip = 5.5pt..6pt` per item; `ACL` (`\@normalsize` in
+        // `acl2016.sty`) uses `~8.5pt` (`itemsep + parsep`); `INTERSPEECH`/`spconf` use `2.5pt`;
+        // 12pt standard article lists use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
         let bib_glue_opt = if is_bib_item {
             match cls_kind {
-                1 | 2 | 10 => None,
+                1 | 2 | 3 | 10 => None,
                 7 | 8 | 9 | 12 => Some(GlueSpec::fixed(Scaled::from_pt_f64(1.0))),
                 CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY | CONF_CLS_ICML => Some(GlueSpec::new(
                     Scaled::from_pt_f64(3.5),
@@ -1936,7 +2228,10 @@ impl StomachBuilder {
             Scaled::round_xn_over_d(base_font.size_sp.sp(), scale_permille as i64, 1000)
         };
         match style {
-            RichStyleKind::Inherit => FontKey::styled(base_font.style, size_sp),
+            RichStyleKind::Inherit => FontKey {
+                size_sp,
+                ..base_font
+            },
             RichStyleKind::Roman => FontKey::styled(FontStyle::Roman, size_sp),
             RichStyleKind::Bold => {
                 let st = if matches!(base_font.style, FontStyle::Italic | FontStyle::BoldItalic) {
@@ -1989,10 +2284,24 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
         let class_pt = eqtb.count(CountReg::CLASS_PT);
-        let fn_pt = match class_pt {
-            11 => 9.0,
-            12 => 10.0,
-            _ => 8.0,
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = cls_flags & 0xFF;
+        let is_sigalt = cls_kind == 3 && (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0;
+        let (fn_pt, fn_bls, fn_min_lh) = if cls_kind == 3 && !is_sigalt {
+            if class_pt == 9 {
+                (7.0, 8.2, 8.2)
+            } else {
+                (8.0, 9.6, 9.6)
+            }
+        } else if is_sigalt {
+            (8.0, 9.0, 9.0)
+        } else {
+            let p = match class_pt {
+                11 => 9.0,
+                12 => 10.0,
+                _ => 8.0,
+            };
+            (p, p + 1.5, 9.6)
         };
         let fn_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(fn_pt));
         let mut fn_items: Vec<HItem> = Vec::new();
@@ -2059,7 +2368,7 @@ impl StomachBuilder {
         let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
         eqtb.set_skip(
             SkipReg::BASELINESKIP,
-            GlueSpec::fixed(Scaled::from_pt_f64(fn_pt + 1.5)),
+            GlueSpec::fixed(Scaled::from_pt_f64(fn_bls)),
             false,
         );
         let fn_lines = break_paragraph_with_eqtb(
@@ -2077,7 +2386,7 @@ impl StomachBuilder {
             }
             for fl in fn_lines {
                 self.carryover.footnote_height +=
-                    (fl.height + fl.depth).max(Scaled::from_pt_f64(9.6));
+                    (fl.height + fl.depth).max(Scaled::from_pt_f64(fn_min_lh));
                 self.carryover.pending_footnotes.push(fl);
             }
         }
@@ -2571,6 +2880,20 @@ impl StomachBuilder {
             } else {
                 self.push_vertical_glue(GlueSpec::fixed(pt(14.0)), false, span);
             }
+            return;
+        }
+        if cls_kind == 3 {
+            self.layout_acm_or_sigalt_maketitle(
+                date,
+                rich_title,
+                rich_author,
+                rich_date,
+                fn_hsize,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
             return;
         }
         if cls_kind == 5 {
@@ -3850,6 +4173,383 @@ impl StomachBuilder {
 
         eqtb.set_skip(SkipReg::PARSKIP, saved_parskip, false);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_acm_or_sigalt_maketitle(
+        &mut self,
+        date: &str,
+        rich_title: &[ferritex_vm::vm::TitleInline],
+        rich_author: &ferritex_vm::vm::AuthorBlock,
+        rich_date: &[ferritex_vm::vm::TitleInline],
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let pt = Scaled::from_pt_f64;
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let is_sigalt = (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0;
+        let is_journal = !is_sigalt && (cls_flags & LAYOUT_FLAG_ACM_JOURNAL) != 0;
+        let is_large = !is_sigalt && (cls_flags & LAYOUT_FLAG_ACM_LARGE) != 0;
+        let is_sigconf = !is_sigalt && (cls_flags & LAYOUT_FLAG_ACM_SIGCONF) != 0;
+
+        if !self.carryover.has_boxes_on_page {
+            if !self.in_spanning_header {
+                let top = eqtb.skip(SkipReg::TOPSKIP).width;
+                self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+            }
+            self.carryover.has_boxes_on_page = true;
+            self.carryover.prev_depth = Scaled::ZERO;
+            eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
+        }
+
+        if is_sigalt {
+            // `sig-alternate` / `sig-alternate-05-2015`:
+            // `18pt/20pt` bold sans-serif (`phvb7t`/`cmssbx10`) centered title, `10pt` skip,
+            // up to 3 horizontal author columns per row (`12pt/14pt` `phvr7t`/`cmss10` name/email,
+            // `10pt/12pt` `phvr7t`/`cmss10` `\affaddr`), `10pt` post-author skip.
+            self.push_vertical_glue(GlueSpec::fixed(pt(6.0)), false, span);
+            if !rich_title.is_empty() {
+                let title_fk = Self::find_named_or_styled_font(
+                    fonts,
+                    &["phvb7t", "cmssbx10"],
+                    FontStyle::Bold,
+                    pt(18.0),
+                );
+                self.typeset_rich_standalone_block(
+                    rich_title,
+                    title_fk,
+                    pt(20.0),
+                    true,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            let au_fk = Self::find_named_or_styled_font(
+                fonts,
+                &["phvr7t", "cmss10"],
+                FontStyle::Roman,
+                pt(12.0),
+            );
+            let aff_fk = Self::find_named_or_styled_font(
+                fonts,
+                &["phvr7t", "cmss10"],
+                FontStyle::Roman,
+                pt(10.0),
+            );
+            if !rich_author.columns.is_empty() {
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                self.layout_acm_author_columns_grid(
+                    &rich_author.columns,
+                    au_fk,
+                    pt(13.5),
+                    aff_fk,
+                    pt(11.5),
+                    3,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            if !date.trim().is_empty() && !rich_date.is_empty() {
+                self.push_vertical_glue(GlueSpec::fixed(pt(6.0)), false, span);
+                self.typeset_rich_standalone_block(
+                    rich_date,
+                    au_fk,
+                    pt(14.0),
+                    true,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+            return;
+        }
+
+        if is_journal {
+            // `acmlarge` / `acmsmall` / `manuscript` (`\@mktitle@i` + `\@mkauthors@i`):
+            // flush-left bold sans-serif title (`14.4pt/17pt` or `12pt/15pt`), `10pt` skip,
+            // flush-left wrapped author+affiliation rows, `10pt` post-author skip.
+            self.push_vertical_glue(GlueSpec::fixed(pt(4.0)), false, span);
+            let (t_pt, t_bls) = if !is_large && class_pt == 9 {
+                (12.0, 15.0)
+            } else {
+                (14.4, 17.0)
+            };
+            if !rich_title.is_empty() {
+                let title_fk = Self::find_named_or_styled_font(
+                    fonts,
+                    &["LinBiolinumTB-tlf-ot1", "cmssbx10"],
+                    FontStyle::Bold,
+                    pt(t_pt),
+                );
+                self.typeset_rich_standalone_block(
+                    rich_title,
+                    title_fk,
+                    pt(t_bls),
+                    false,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+            let (body_pt, row_bls) = if !is_large && class_pt == 9 {
+                (9.0, 13.0)
+            } else {
+                (10.0, 13.5)
+            };
+            let row_fk = FontKey::styled(FontStyle::Roman, pt(body_pt));
+            let mut emitted_any = false;
+            for col in &rich_author.columns {
+                for row in col {
+                    if row.items.is_empty() {
+                        continue;
+                    }
+                    let g = if !emitted_any { pt(11.0) } else { pt(2.5) };
+                    emitted_any = true;
+                    self.push_vertical_glue(GlueSpec::fixed(g), false, span);
+                    self.typeset_rich_standalone_block(
+                        &row.items,
+                        row_fk,
+                        pt(row_bls),
+                        false,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+            }
+            self.push_vertical_glue(GlueSpec::fixed(pt(11.0)), false, span);
+            return;
+        }
+
+        // `acmart` / `aamas` conference (`sigconf`, `sigplan`, `sigchi`):
+        // centered bold sans-serif (`LinBiolinumTB`, `17.28pt/20pt` for `sigconf`/`aamas`)
+        // or bold serif (`17.28pt/20pt` for `sigplan`) title, `8pt` skip, centered or
+        // up-to-3-column author groups (`12pt/14pt` name, `10pt/12pt` upright affiliation/email).
+        self.push_vertical_glue(GlueSpec::fixed(pt(2.0)), false, span);
+        if !rich_title.is_empty() {
+            let title_fk = if is_sigconf {
+                Self::find_named_or_styled_font(
+                    fonts,
+                    &["LinBiolinumTB-tlf-ot1", "cmssbx10"],
+                    FontStyle::Bold,
+                    pt(17.28),
+                )
+            } else {
+                FontKey::styled(FontStyle::Bold, pt(17.28))
+            };
+            self.typeset_rich_standalone_block(
+                rich_title,
+                title_fk,
+                pt(20.5),
+                true,
+                false,
+                fn_hsize,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+
+        let au_fk = FontKey::styled(FontStyle::Roman, pt(12.0));
+        let aff_fk = FontKey::styled(FontStyle::Roman, pt(10.0));
+        if rich_author.columns.len() == 1 {
+            self.push_vertical_glue(GlueSpec::fixed(pt(8.0)), false, span);
+            for row in &rich_author.columns[0] {
+                if row.items.is_empty() {
+                    continue;
+                }
+                let (fk, bls) = if row.is_affiliation {
+                    (aff_fk, pt(11.5))
+                } else {
+                    (au_fk, pt(14.0))
+                };
+                self.typeset_rich_standalone_block(
+                    &row.items,
+                    fk,
+                    bls,
+                    true,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+            }
+        } else if rich_author.columns.len() >= 2 {
+            self.push_vertical_glue(GlueSpec::fixed(pt(8.0)), false, span);
+            self.layout_acm_author_columns_grid(
+                &rich_author.columns,
+                au_fk,
+                pt(14.0),
+                aff_fk,
+                pt(11.5),
+                3,
+                fn_hsize,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+        if !date.trim().is_empty() && !rich_date.is_empty() {
+            self.push_vertical_glue(GlueSpec::fixed(pt(6.0)), false, span);
+            self.typeset_rich_standalone_block(
+                rich_date,
+                aff_fk,
+                pt(12.0),
+                true,
+                false,
+                fn_hsize,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+        self.push_vertical_glue(GlueSpec::fixed(pt(8.0)), false, span);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_acm_author_columns_grid(
+        &mut self,
+        raw_cols: &[Vec<ferritex_vm::vm::AuthorRow>],
+        au_fk: FontKey,
+        au_bls: Scaled,
+        aff_fk: FontKey,
+        aff_bls: Scaled,
+        max_per_row: usize,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let pt = Scaled::from_pt_f64;
+        let tabcolsep = pt(5.0);
+        let au_strut_h = Scaled::from_sp((au_bls.sp() as f64 * 0.72).round() as i32);
+        let au_strut_d = au_bls - au_strut_h;
+        let aff_strut_h = Scaled::from_sp((aff_bls.sp() as f64 * 0.72).round() as i32);
+        let aff_strut_d = aff_bls - aff_strut_h;
+
+        let mut columns: Vec<(Scaled, Vec<(LayoutBox, Scaled, Scaled)>)> = Vec::new();
+        for col in raw_cols {
+            let mut rows = Vec::new();
+            let mut w = Scaled::ZERO;
+            for row in col {
+                if row.items.is_empty() {
+                    continue;
+                }
+                let (fk, sh, sd) = if row.is_affiliation {
+                    (aff_fk, aff_strut_h, aff_strut_d)
+                } else {
+                    (au_fk, au_strut_h, au_strut_d)
+                };
+                let b = self.rich_inline_hbox(&row.items, fk, fn_hsize, eqtb, fonts, hyphen, span);
+                w = w.max(b.width);
+                let (rh, rd) = (b.height.max(sh), b.depth.max(sd));
+                rows.push((b, rh, rd));
+            }
+            if !rows.is_empty() {
+                columns.push((w + tabcolsep + tabcolsep, rows));
+            }
+        }
+        if columns.is_empty() {
+            return;
+        }
+
+        let avail = eqtb.dimen(DimenReg::HSIZE)
+            - self.carryover.left_margin_extra
+            - self.carryover.right_margin_extra;
+        let gap = pt(12.0);
+        let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut used = Scaled::ZERO;
+        for (i, (w, _)) in columns.iter().enumerate() {
+            let cur = lines.last_mut().unwrap();
+            let need = if cur.is_empty() { *w } else { used + gap + *w };
+            if !cur.is_empty() && (cur.len() >= max_per_row || need > avail) {
+                lines.push(vec![i]);
+                used = *w;
+            } else {
+                cur.push(i);
+                used = need;
+            }
+        }
+
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        let saved_ls = eqtb.skip(SkipReg::LINESKIP);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(au_bls), false);
+        eqtb.set_skip(SkipReg::LINESKIP, GlueSpec::fixed(pt(4.0)), false);
+
+        for (li, line) in lines.into_iter().enumerate() {
+            if li > 0 {
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+            }
+            let natural: Scaled = line.iter().fold(Scaled::ZERO, |a, &i| a + columns[i].0)
+                + Scaled::from_sp(gap.sp() * (line.len() as i32 - 1));
+            let extra = (avail - natural).max(Scaled::ZERO).sp() as f64;
+            let slots = (line.len() + 1) as f64;
+            let pad = Scaled::from_sp((extra / slots).round() as i32);
+            let between = gap + pad;
+            let mut elements = Vec::new();
+            let mut x = pad;
+            let mut height = Scaled::ZERO;
+            let mut depth = Scaled::ZERO;
+            for (k, &i) in line.iter().enumerate() {
+                if k > 0 {
+                    x += between;
+                }
+                let (w, rows) = &columns[i];
+                let mut y = Scaled::ZERO;
+                for (r, (b, h, _)) in rows.iter().enumerate() {
+                    if r > 0 {
+                        y += rows[r - 1].2 + *h;
+                    }
+                    let bx = x + Scaled::from_sp((w.sp() - b.width.sp()) / 2);
+                    blit_box(&mut elements, b, bx, y);
+                }
+                height = height.max(rows[0].1);
+                depth = depth.max(y + rows.last().unwrap().2);
+                x += *w;
+            }
+            self.append_line_to_vlist(
+                BrokenLine {
+                    width: avail,
+                    height,
+                    depth,
+                    left_offset: self.carryover.left_margin_extra,
+                    elements,
+                    vadjusts: Vec::new(),
+                    footnotes: Vec::new(),
+                    span,
+                },
+                eqtb,
+            );
+        }
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+        eqtb.set_skip(SkipReg::LINESKIP, saved_ls, false);
+    }
 }
 
 /// `\topsep + \partopsep` at normal size and in `\small`'s first-level lists
@@ -3872,6 +4572,11 @@ pub(in crate::engine) fn theorem_seps(cls_kind: i32, class_pt: i32) -> (GlueSpec
         GlueSpec::new(Scaled::from_pt_f64(w), Scaled::from_pt_f64(st), Scaled::from_pt_f64(sh))
     };
     match cls_kind {
+        3 => {
+            let bls = if class_pt == 9 { 11.0 } else { 12.0 };
+            let t = g(0.5 * bls, 0.2 * bls, 0.2 * bls);
+            (t, t)
+        }
         5 => {
             let bls = match class_pt {
                 11 => 13.0,
@@ -3898,7 +4603,7 @@ pub(in crate::engine) fn class_float_seps(cls_kind: i32, class_pt: i32) -> (Glue
     };
     match cls_kind {
         1 => (g(10.2, 2.4, 2.4), g(18.6, 2.4, 4.8), g(10.2, 2.4, 2.4)),
-        3 => (g(12.0, 6.0, 4.0), g(15.0, 8.0, 5.0), g(12.0, 6.0, 4.0)),
+        3 => (g(7.0, 3.0, 2.0), g(9.0, 4.0, 3.0), g(7.0, 3.0, 2.0)),
         CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY => {
             (g(10.0, 2.0, 2.0), g(14.0, 2.0, 4.0), g(10.0, 2.0, 2.0))
         }
@@ -4259,5 +4964,299 @@ Body text after fallback abstract.
             "post-maketitle abstract vanished: {p2_text}"
         );
         assert!(p2_text.contains("INTRODUCTION"), "p2_text={p2_text}");
+    }
+
+    #[test]
+    fn aamas_and_acmart_sigconf_frontmatter_teaserfigure_and_incremental_parity() {
+        let vfs = MemoryVfs::new();
+        let make_doc = |cls: &str, body_word: &str| {
+            format!(
+                r#"\documentclass[sigconf]{{{cls}}}
+\setcopyright{{acmlicensed}}
+\acmDOI{{10.1145/3321707.3321721}}
+\acmISBN{{978-1-4503-6111-8/19/07}}
+\acmConference[GECCO '19]{{Genetic and Evolutionary Computation Conference}}{{July 13--17, 2019}}{{Prague}}
+\acmYear{{2019}}
+\acmPrice{{15.00}}
+\begin{{document}}
+\title{{Evolutionary Multi-sensor Fusion for Deep Learning}}
+\author{{Alice Researcher}}
+\authornote{{Equal contribution.}}
+\affiliation{{\institution{{Stanford University}}\city{{Stanford}}\state{{CA}}\country{{USA}}}}
+\email{{alice@stanford.edu}}
+\author{{Bob Systems}}
+\authornotemark[1]
+\affiliation{{\institution{{MIT}}\city{{Cambridge}}\state{{MA}}\country{{USA}}}}
+\email{{bob@mit.edu}}
+\begin{{abstract}}
+We study {body_word} collision-free navigation with guillemets \guillemotleft alpha\guillemotright.
+\end{{abstract}}
+\ccsdesc[500]{{Computing methodologies~Neural networks}}
+\ccsdesc[300]{{Computing methodologies~Distributed artificial intelligence}}
+\keywords{{AutoML; Multi-sensor Fusion; Reinforcement Learning}}
+\begin{{teaserfigure}}
+\rule{{400pt}}{{24pt}}
+\caption{{Full-width teaser figure directly beneath the author block.}}
+\end{{teaserfigure}}
+\maketitle
+\section{{Introduction}}
+Body paragraph in column one and two with {body_word} measurements.
+\clearpage
+Second page body text for incremental parity verification.
+\end{{document}}
+"#
+            )
+        };
+
+        for cls in ["aamas", "acmart"] {
+            let v1 = make_doc(cls, "initial");
+            let v2 = make_doc(cls, "updated");
+            let mut eng = IncrementalEngine::new(&vfs);
+            let res = eng.compile_cold(v1.as_bytes(), &vfs);
+            let bad: Vec<_> = res
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity != ferritex_vm::Severity::Approximation)
+                .collect();
+            assert!(bad.is_empty(), "{cls} unexpected diagnostics: {bad:?}");
+            assert_eq!(eng.pages().len(), 2, "{cls} page count");
+
+            let p1 = &eng.pages()[0];
+            let mut glyphs: Vec<(Scaled, Scaled, &str)> = Vec::new();
+            for el in &p1.elements {
+                if let LayoutElement::GlyphRun {
+                    x,
+                    baseline_y,
+                    text,
+                    ..
+                } = el
+                {
+                    glyphs.push((*x, *baseline_y, text.as_str()));
+                }
+            }
+            let all_text: String = glyphs.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+            assert!(!all_text.contains("December"), "{cls} printed \\today: {all_text}");
+
+            let y_of = |needle: &str| -> Scaled {
+                glyphs
+                    .iter()
+                    .find(|&&(_, _, t)| t.contains(needle))
+                    .unwrap_or_else(|| panic!("{cls}: missing `{needle}` in {all_text}"))
+                    .1
+            };
+            let y_title = y_of("Evolutionary");
+            let y_alice = y_of("Alice");
+            let y_bob = y_of("Bob");
+            let y_teaser = y_of("Full-width");
+            assert!(
+                all_text.contains("CCS CONCEPTS") && all_text.contains("«alpha»"),
+                "{cls}: expected CCS CONCEPTS and guillemets in {all_text}"
+            );
+            let y_abs = y_of("ABSTRACT");
+            let y_ccs = y_of("CCS");
+            assert_eq!(y_ccs, y_of("CONCEPTS"), "{cls}: CCS CONCEPTS on same baseline");
+            let y_kw = y_of("KEYWORDS");
+            let y_intro = y_of("INTRODUCTION");
+            let y_note = y_of("Equal");
+
+            // Alice and Bob sit side-by-side on the same author row!
+            assert_eq!(y_alice, y_bob, "{cls}: expected 2-col side-by-side authors");
+            assert!(y_title < y_alice, "{cls}: title before authors");
+            assert!(y_alice < y_teaser, "{cls}: authors before spanning teaserfigure");
+            assert!(y_teaser < y_abs, "{cls}: teaserfigure above Col-1 ABSTRACT");
+            assert!(y_abs < y_ccs && y_ccs < y_kw, "{cls}: ABSTRACT < CCS CONCEPTS < KEYWORDS");
+            assert!(y_kw < y_intro || y_intro > y_teaser, "{cls}: INTRODUCTION below header");
+            assert!(y_abs < y_note, "{cls}: authornote at bottom of column 1, not above ABSTRACT");
+
+            let _inc = eng.compile_incremental(v2.as_bytes(), &vfs);
+            let mut oracle = IncrementalEngine::new(&vfs);
+            oracle.compile_cold(v2.as_bytes(), &vfs);
+            assert_eq!(eng.pages().len(), oracle.pages().len());
+            for (a, b) in eng.pages().iter().zip(oracle.pages().iter()) {
+                assert_eq!(a.content_hash, b.content_hash, "{cls} incremental hash mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn acmart_acmlarge_journal_and_newpage_bibliography_do_not_overstretch() {
+        let vfs = MemoryVfs::new();
+        let src = r#"\documentclass[acmlarge]{acmart}
+\begin{document}
+\title{Syllabification of the Divine Comedy}
+\author{Andrea Asperti}
+\affiliation{\institution{University of Bologna}\department{DISI}\country{Italy}}
+\email{andrea.asperti@unibo.it}
+\author{Stefano Dal Bianco}
+\affiliation{\institution{University of Siena}\country{Italy}}
+\email{stefano.dalbianco@unisi.it}
+\begin{abstract}
+We provide a syllabification algorithm with guillemets «mezzo del cammin».
+\end{abstract}
+\maketitle
+\section{Introduction}
+The Divina Commedia is structured in hendecasyllables.
+\newpage
+\begin{thebibliography}{10}
+\bibitem{b28} First reference item on short bibliography page before newpage.
+\bibitem{b29} Second reference item right beneath the first item.
+\bibitem{b30} Third reference item right beneath the second item.
+\end{thebibliography}
+\newpage
+\appendix
+\section{Inferno Canto I}
+Appendix text after forced page break.
+\end{document}
+"#
+        .as_bytes();
+        let mut eng = IncrementalEngine::new(&vfs);
+        let res = eng.compile_cold(src, &vfs);
+        let bad: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity != ferritex_vm::Severity::Approximation)
+            .collect();
+        assert!(bad.is_empty(), "diagnostics: {bad:?}");
+        assert_eq!(eng.pages().len(), 3);
+
+        // Page 1: uppercase journal authors + `Authors' addresses:` footnote, no `ABSTRACT` heading.
+        let p1_text: String = eng.pages()[0]
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(p1_text.contains("ANDREA ASPERTI"), "p1={p1_text}");
+        assert!(p1_text.contains("Authors' addresses:"), "p1={p1_text}");
+        assert!(!p1_text.contains("ABSTRACT"), "acmlarge omits Abstract heading: {p1_text}");
+
+        // Page 2: `[1]`, `[2]`, `[3]` bibliography items before `\newpage` must stay tightly packed
+        // (`< 30pt` apart), NEVER stretched into 150pt+ blank gaps by `\flushbottom`!
+        let p2 = &eng.pages()[1];
+        let y_b1 = p2
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                LayoutElement::GlyphRun { baseline_y, text, .. } if text.contains("[1]") => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect("missing [1] on bib page");
+        let y_b2 = p2
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                LayoutElement::GlyphRun { baseline_y, text, .. } if text.contains("[2]") => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect("missing [2] on bib page");
+        let y_b3 = p2
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                LayoutElement::GlyphRun { baseline_y, text, .. } if text.contains("[3]") => {
+                    Some(*baseline_y)
+                }
+                _ => None,
+            })
+            .expect("missing [3] on bib page");
+        let gap_12 = (y_b2 - y_b1).to_pt_f64();
+        let gap_23 = (y_b3 - y_b2).to_pt_f64();
+        assert!(
+            gap_12 < 30.0 && gap_23 < 30.0,
+            "bib items overstretched before \\newpage: gap_12={gap_12}pt, gap_23={gap_23}pt"
+        );
+    }
+
+    #[test]
+    fn sig_alternate_three_column_alignauthor_and_emails() {
+        let vfs = MemoryVfs::new();
+        let src = br#"\documentclass{sig-alternate-05-2015}
+\conferenceinfo{KDD '16}{August 13--17, 2016, San Francisco, CA, USA}
+\CopyrightYear{2016}
+\acmPrice{\$15.00}
+\title{Large Scale Multi-Objective Optimization}
+\numberofauthors{4}
+\author{
+\alignauthor
+Kinjal Basu\\
+       \affaddr{Stanford University}\\
+       \email{kinjal@stanford.edu}
+\alignauthor
+Ankan Saha\\
+       \affaddr{LinkedIn Corporation}\\
+       \email{asaha@linkedin.com}
+\alignauthor
+Shaunak Chatterjee\\
+       \affaddr{LinkedIn Corporation}\\
+       \email{shchatterjee@linkedin.com}
+\alignauthor
+Fourth Author\\
+       \affaddr{MIT CSAIL}\\
+       \email{fourth@mit.edu}
+}
+\ccsdesc[500]{Theory of computation~Mathematical optimization}
+\begin{document}
+\maketitle
+\begin{abstract}
+Multi-objective optimization for recommendation systems.
+\end{abstract}
+\printccsdesc
+\keywords{Large scale optimization, variance reduction}
+\section{Introduction}
+Today most internet applications use data to optimize user experience.
+\end{document}
+"#;
+        let mut eng = IncrementalEngine::new(&vfs);
+        let res = eng.compile_cold(src, &vfs);
+        let bad: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity != ferritex_vm::Severity::Approximation)
+            .collect();
+        assert!(bad.is_empty(), "diagnostics: {bad:?}");
+
+        let p1 = &eng.pages()[0];
+        let mut glyphs: Vec<(Scaled, Scaled, &str)> = Vec::new();
+        for el in &p1.elements {
+            if let LayoutElement::GlyphRun {
+                x,
+                baseline_y,
+                text,
+                ..
+            } = el
+            {
+                glyphs.push((*x, *baseline_y, text.as_str()));
+            }
+        }
+        let all_text: String = glyphs.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+        assert!(!all_text.contains("December"), "sig-alternate printed \\today: {all_text}");
+        assert!(all_text.contains("kinjal@stanford.edu"), "missing email 1: {all_text}");
+        assert!(all_text.contains("asaha@linkedin.com"), "missing email 2: {all_text}");
+        assert!(all_text.contains("shchatterjee@linkedin.com"), "missing email 3: {all_text}");
+        assert!(all_text.contains("fourth@mit.edu"), "missing email 4: {all_text}");
+        assert!(all_text.contains("1. INTRODUCTION"), "missing `1. INTRODUCTION`: {all_text}");
+
+        let pos_of = |needle: &str| -> (Scaled, Scaled) {
+            let g = glyphs
+                .iter()
+                .find(|&&(_, _, t)| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing `{needle}` in {all_text}"));
+            (g.0, g.1)
+        };
+        let (x1, y1) = pos_of("Kinjal");
+        let (x2, y2) = pos_of("Ankan");
+        let (x3, y3) = pos_of("Shaunak");
+        let (_x4, y4) = pos_of("Fourth");
+        assert_eq!(y1, y2, "authors 1 & 2 on same row");
+        assert_eq!(y2, y3, "authors 2 & 3 on same row");
+        assert!(x1 < x2 && x2 < x3, "authors 1, 2, 3 ordered left-to-right: {x1:?}, {x2:?}, {x3:?}");
+        assert!(y4 > y1, "4th author wraps to second row: {y4:?} vs {y1:?}");
     }
 }

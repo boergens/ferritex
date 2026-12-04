@@ -21,6 +21,7 @@ impl StomachBuilder {
             && self.saved_abstract_centering.is_none()
             && self.deferred_abstract_ctx.is_none()
             && self.deferred_abstract_vitems.is_empty()
+            && self.deferred_teaser_vitems.is_empty()
             && self.box_stack.is_empty()
     }
 
@@ -46,6 +47,7 @@ impl StomachBuilder {
             pending_after_par_floats: Vec::new(),
             deferred_abstract_ctx: None,
             deferred_abstract_vitems: Vec::new(),
+            deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
         }
     }
@@ -72,6 +74,7 @@ impl StomachBuilder {
             pending_after_par_floats: Vec::new(),
             deferred_abstract_ctx: None,
             deferred_abstract_vitems: Vec::new(),
+            deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
         }
     }
@@ -116,6 +119,16 @@ impl StomachBuilder {
             }
             StomachCommand::EndDocument => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
+                if !self.deferred_teaser_vitems.is_empty() {
+                    let t_items = core::mem::take(&mut self.deferred_teaser_vitems);
+                    self.carryover.pending_vitems.extend(t_items);
+                    self.recompute_carryover_totals();
+                }
+                if !self.deferred_abstract_vitems.is_empty() {
+                    let a_items = core::mem::take(&mut self.deferred_abstract_vitems);
+                    self.carryover.pending_vitems.extend(a_items);
+                    self.recompute_carryover_totals();
+                }
             }
             StomachCommand::Char {
                 mut ch,
@@ -287,8 +300,11 @@ impl StomachBuilder {
                 if clear_page {
                     self.flush_all_pending_floats(true, eqtb, fonts);
                 } else {
-                    // LaTeX's \newpage is \par\vfil\penalty-10000.
-                    self.push_vertical_glue(GlueSpec::hfil(), true, SourceSpan::default());
+                    // LaTeX's \newpage is \par\vfil\penalty-10000; mark \vfil non-discardable so
+                    // `render_vitems_at`'s trailing-discardable trim preserves `\vfil` before `-10000`.
+                    if self.carryover.has_boxes_on_page {
+                        self.push_vertical_glue(GlueSpec::hfil(), false, SourceSpan::default());
+                    }
                     self.carryover.pending_vitems.push(VItem::Penalty(-10_000));
                     self.try_ship_pages(eqtb, fonts, true);
                 }
@@ -545,6 +561,15 @@ impl StomachBuilder {
                         hyphen,
                         span,
                     );
+                    if !self.deferred_teaser_vitems.is_empty() {
+                        let t_items = core::mem::take(&mut self.deferred_teaser_vitems);
+                        self.carryover.pending_vitems.extend(t_items);
+                        self.push_vertical_glue(
+                            GlueSpec::fixed(Scaled::from_pt_f64(12.0)),
+                            false,
+                            span,
+                        );
+                    }
                     if cls_kind == 2 && !self.deferred_abstract_vitems.is_empty() {
                         let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
                         self.carryover.pending_vitems.extend(abs_items);
@@ -585,6 +610,16 @@ impl StomachBuilder {
                         hyphen,
                         span,
                     );
+                    if !self.deferred_teaser_vitems.is_empty() {
+                        let t_items = core::mem::take(&mut self.deferred_teaser_vitems);
+                        self.carryover.pending_vitems.extend(t_items);
+                        self.push_vertical_glue(
+                            GlueSpec::fixed(Scaled::from_pt_f64(10.0)),
+                            false,
+                            span,
+                        );
+                        self.recompute_carryover_totals();
+                    }
                     if !self.deferred_abstract_vitems.is_empty() {
                         let abs_items = core::mem::take(&mut self.deferred_abstract_vitems);
                         self.carryover.pending_vitems.extend(abs_items);
@@ -618,7 +653,9 @@ impl StomachBuilder {
                     // `\maketitle` in source and is emitted inside/after `\maketitle`.
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     let prev_hsize = eqtb.dimen(DimenReg::HSIZE);
-                    let target_w = if cls_kind == 2 {
+                    let target_w = if cls_kind == 2
+                        || (cls_kind == 3 && (eqtb.count(LAYOUT_CLASS_REG) & LAYOUT_FLAG_ACM_JOURNAL) != 0)
+                    {
                         eqtb.dimen(DimenReg::FULL_TEXTWIDTH).max(prev_hsize)
                     } else {
                         prev_hsize
@@ -668,16 +705,53 @@ impl StomachBuilder {
                             span,
                         });
                     } else {
-                        // acmart: column-1 abstract starting with "Abstract" section heading.
-                        self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
-                        let mut fk = eqtb.font();
-                        fk.size_sp = Scaled::from_pt_f64(9.0);
-                        eqtb.set_font(fk, false);
-                        eqtb.set_skip(
-                            SkipReg::BASELINESKIP,
-                            GlueSpec::fixed(Scaled::from_pt_f64(11.0)),
-                            false,
-                        );
+                        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+                        let class_pt = eqtb.count(CountReg::CLASS_PT);
+                        if (cls_flags & LAYOUT_FLAG_ACM_JOURNAL) != 0 {
+                            // `acmart` journal (`acmlarge` / `acmsmall` / `manuscript`):
+                            // flush-left `\small` abstract without an "Abstract" heading.
+                            self.carryover.suppress_next_indent = true;
+                            eqtb.set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(10.0), false);
+                            let (abs_pt, abs_bls) = if class_pt == 9 {
+                                (8.0, 12.5)
+                            } else {
+                                (9.0, 11.0)
+                            };
+                            let mut fk = eqtb.font();
+                            fk.size_sp = Scaled::from_pt_f64(abs_pt);
+                            eqtb.set_font(fk, false);
+                            eqtb.set_skip(
+                                SkipReg::BASELINESKIP,
+                                GlueSpec::fixed(Scaled::from_pt_f64(abs_bls)),
+                                false,
+                            );
+                        } else {
+                            // `acmart` conference (`sigconf`, `aamas`, `sigplan`):
+                            // column-1 abstract starting with "Abstract" section heading.
+                            self.layout_section_heading(
+                                1,
+                                None,
+                                "Abstract".to_string(),
+                                false,
+                                eqtb,
+                                fonts,
+                                hyphen,
+                                span,
+                            );
+                            let (abs_pt, abs_bls) = if class_pt >= 10 {
+                                (10.0, 12.0)
+                            } else {
+                                (9.0, 11.0)
+                            };
+                            let mut fk = eqtb.font();
+                            fk.size_sp = Scaled::from_pt_f64(abs_pt);
+                            eqtb.set_font(fk, false);
+                            eqtb.set_skip(
+                                SkipReg::BASELINESKIP,
+                                GlueSpec::fixed(Scaled::from_pt_f64(abs_bls)),
+                                false,
+                            );
+                        }
                     }
                 } else if cls_kind == 5 {
                     // amsart abstract placed after \maketitle: 36pt margins, 8pt/10pt, inline `Abstract.`
@@ -765,6 +839,46 @@ impl StomachBuilder {
                         true,
                         Some(&*eqtb),
                     );
+                } else if cls_kind == 3 {
+                    // `sig-alternate` (`\begin{abstract}` after `\maketitle`) or `acmart` post-maketitle fallback.
+                    self.flush_paragraph(eqtb, fonts, hyphen);
+                    let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+                    let class_pt = eqtb.count(CountReg::CLASS_PT);
+                    if (cls_flags & LAYOUT_FLAG_ACM_JOURNAL) != 0 {
+                        self.carryover.suppress_next_indent = true;
+                        let (abs_pt, abs_bls) = if class_pt == 9 { (8.0, 12.5) } else { (9.0, 11.0) };
+                        let mut fk = eqtb.font();
+                        fk.size_sp = Scaled::from_pt_f64(abs_pt);
+                        eqtb.set_font(fk, false);
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(abs_bls)),
+                            false,
+                        );
+                    } else {
+                        let is_sigalt = (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0;
+                        let htitle = if is_sigalt {
+                            "ABSTRACT".to_string()
+                        } else {
+                            "Abstract".to_string()
+                        };
+                        self.layout_section_heading(1, None, htitle, false, eqtb, fonts, hyphen, span);
+                        let (abs_pt, abs_bls) = if is_sigalt {
+                            if class_pt >= 10 { (10.0, 11.5) } else { (9.0, 10.5) }
+                        } else if class_pt >= 10 {
+                            (10.0, 12.0)
+                        } else {
+                            (9.0, 11.0)
+                        };
+                        let mut fk = eqtb.font();
+                        fk.size_sp = Scaled::from_pt_f64(abs_pt);
+                        eqtb.set_font(fk, false);
+                        eqtb.set_skip(
+                            SkipReg::BASELINESKIP,
+                            GlueSpec::fixed(Scaled::from_pt_f64(abs_bls)),
+                            false,
+                        );
+                    }
                 } else {
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
@@ -799,7 +913,7 @@ impl StomachBuilder {
                     self.carryover.left_margin_extra = Scaled::ZERO;
                     self.carryover.right_margin_extra = Scaled::ZERO;
                     if cls_kind == 3 {
-                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(6.0)), true, span);
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(4.0)), true, span);
                     } else if cls_kind == 5 {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(22.0)), true, span);
                     }
@@ -852,6 +966,8 @@ impl StomachBuilder {
                             ),
                             span,
                         );
+                    } else if cls_kind == 3 {
+                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(4.0)), true, span);
                     } else {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(10.0)), true, span);
                     }
@@ -915,7 +1031,7 @@ impl StomachBuilder {
                 } else if is_subcap {
                     if self.carryover.has_boxes_on_page { 4.0 } else { 1.0 }
                 } else if self.carryover.has_boxes_on_page {
-                    10.0
+                    if cls_kind == 3 { 5.0 } else { 10.0 }
                 } else {
                     2.0
                 };
@@ -981,12 +1097,17 @@ impl StomachBuilder {
                         self.caption_start_vitems_len = Some(self.carryover.pending_vitems.len());
                     }
                     let class_pt = eqtb.count(CountReg::CLASS_PT);
+                    let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
                     let std_12pt_cap = cls_kind == 0
                         && eqtb.count(CountReg::STANDARD_CLASS) != 0
                         && class_pt == 12
                         && self.subfig_stack.is_empty();
                     let (cap_pt, _) = if is_algo || std_12pt_cap {
                         latex_size_pt(class_pt, LatexSize::Normal)
+                    } else if cls_kind == 3
+                        && (cls_flags & (LAYOUT_FLAG_SIG_ALTERNATE | LAYOUT_FLAG_ACM_LARGE)) != 0
+                    {
+                        (9.0, 10.5)
                     } else {
                         latex_size_pt(class_pt, LatexSize::Footnote)
                     };
@@ -1174,20 +1295,29 @@ impl StomachBuilder {
                     self.restore_vlist_context(saved);
                     set_space_factor(eqtb, outer_sf);
                     let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
-                    let is_here = (spec_str.contains('H') || spec_str.contains('h'))
-                        && !(spanning && is_twocol);
-                    if is_here && !self.hlist.is_empty() {
-                        self.pending_after_par_floats
-                            .push((spec_str, float_vitems, float_h));
+                    if spec_str == "__acm_teaser" {
+                        if !self.carryover.maketitle_seen {
+                            self.deferred_teaser_vitems.extend(float_vitems);
+                        } else {
+                            self.enqueue_or_place_float("t", true, float_vitems, float_h, eqtb);
+                            self.try_ship_pages(eqtb, fonts, false);
+                        }
                     } else {
-                        self.enqueue_or_place_float(
-                            &spec_str,
-                            spanning,
-                            float_vitems,
-                            float_h,
-                            eqtb,
-                        );
-                        self.try_ship_pages(eqtb, fonts, false);
+                        let is_here = (spec_str.contains('H') || spec_str.contains('h'))
+                            && !(spanning && is_twocol);
+                        if is_here && !self.hlist.is_empty() {
+                            self.pending_after_par_floats
+                                .push((spec_str, float_vitems, float_h));
+                        } else {
+                            self.enqueue_or_place_float(
+                                &spec_str,
+                                spanning,
+                                float_vitems,
+                                float_h,
+                                eqtb,
+                            );
+                            self.try_ship_pages(eqtb, fonts, false);
+                        }
                     }
                 } else {
                     self.push_vertical_glue(glue, true, span);

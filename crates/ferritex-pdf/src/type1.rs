@@ -303,6 +303,55 @@ fn read_token(b: &[u8], i: usize) -> (usize, &[u8]) {
     (end, &b[start..end])
 }
 
+fn parse_subrs<'a>(private: &'a [u8], end: usize) -> Vec<Option<&'a [u8]>> {
+    let Some(spos) = find(&private[..end], b"/Subrs", 0) else {
+        return Vec::new();
+    };
+    let (mut i, cnt_tok) = read_token(&private[..end], spos + 6);
+    let cap = std::str::from_utf8(cnt_tok)
+        .ok()
+        .and_then(|t| t.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(65536);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut subrs = vec![None; cap];
+    while let Some(dpos) = find(&private[..end], b"dup", i) {
+        if dpos > i && !private[dpos - 1].is_ascii_whitespace() {
+            i = dpos + 3;
+            continue;
+        }
+        let (after_idx, idx_tok) = read_token(&private[..end], dpos + 3);
+        let (after_len, len_tok) = read_token(&private[..end], after_idx);
+        let (Some(idx), Some(len)) = (
+            std::str::from_utf8(idx_tok)
+                .ok()
+                .and_then(|t| t.parse::<usize>().ok()),
+            std::str::from_utf8(len_tok)
+                .ok()
+                .and_then(|t| t.parse::<usize>().ok()),
+        ) else {
+            i = dpos + 3;
+            continue;
+        };
+        let (after_rd, _) = read_token(&private[..end], after_len);
+        let data_start = after_rd + 1;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        if data_end > end {
+            break;
+        }
+        if idx < subrs.len() {
+            subrs[idx] = Some(&private[data_start..data_end]);
+        }
+        let (after_np, _) = read_token(&private[..end], data_end);
+        i = after_np;
+    }
+    subrs
+}
+
 /// Walk `/CharStrings ... begin  /name len RD <bytes> ND ...` once, extracting each glyph's
 /// advance width, byte range in `private`, and any `seac` composite dependencies.
 fn parse_charstrings(
@@ -314,6 +363,7 @@ fn parse_charstrings(
         .and_then(|t| std::str::from_utf8(t).ok()?.parse::<i32>().ok())
         .unwrap_or(4);
     let cs_key = find(private, b"/CharStrings", 0)?;
+    let subrs = parse_subrs(private, cs_key);
     let begin = find(private, b"begin", cs_key)? + 5;
 
     let mut widths = HashMap::with_capacity(256);
@@ -351,7 +401,7 @@ fn parse_charstrings(
 
         let mut seac = [None, None];
         if let Some(mut stream) = CharStringStream::new(cipher, len_iv) {
-            let (w_opt, s_comp) = inspect_charstring(&mut stream);
+            let (w_opt, s_comp) = inspect_charstring(&mut stream, &subrs, len_iv);
             seac = s_comp;
             if let Some(w) = w_opt {
                 widths.insert(name_str.clone(), w * unit);
@@ -368,34 +418,64 @@ fn parse_charstrings(
 }
 
 /// Interpret a charstring stream without heap allocation: extract advance width (`hsbw` 13 or
-/// `sbw` 12 7) and any `seac` (`12 6`) composite component names.
-fn inspect_charstring(s: &mut CharStringStream<'_>) -> (Option<f64>, [Option<&'static str>; 2]) {
-    let mut fstack = [0.0f64; 16];
+/// `sbw` 12 7, including inside `/Subrs` via `callsubr` 10) and any `seac` (`12 6`) composite
+/// component names.
+fn inspect_charstring(
+    s: &mut CharStringStream<'_>,
+    subrs: &[Option<&[u8]>],
+    len_iv: i32,
+) -> (Option<f64>, [Option<&'static str>; 2]) {
+    let mut fstack = [0.0f64; 24];
     let mut flen = 0usize;
     let mut width: Option<f64> = None;
     let mut width_failed = false;
     let mut seac = [None, None];
+    inspect_charstring_rec(
+        s,
+        subrs,
+        len_iv,
+        &mut fstack,
+        &mut flen,
+        &mut width,
+        &mut width_failed,
+        &mut seac,
+        0,
+    );
+    (width, seac)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn inspect_charstring_rec(
+    s: &mut CharStringStream<'_>,
+    subrs: &[Option<&[u8]>],
+    len_iv: i32,
+    fstack: &mut [f64; 24],
+    flen: &mut usize,
+    width: &mut Option<f64>,
+    width_failed: &mut bool,
+    seac: &mut [Option<&'static str>; 2],
+    depth: u8,
+) -> bool {
     while let Some(v) = s.next_byte() {
         match v {
             32..=246 => {
-                if flen < fstack.len() {
-                    fstack[flen] = v as f64 - 139.0;
-                    flen += 1;
+                if *flen < fstack.len() {
+                    fstack[*flen] = v as f64 - 139.0;
+                    *flen += 1;
                 }
             }
             247..=250 => {
                 let Some(w) = s.next_byte() else { break };
-                if flen < fstack.len() {
-                    fstack[flen] = (v as f64 - 247.0) * 256.0 + w as f64 + 108.0;
-                    flen += 1;
+                if *flen < fstack.len() {
+                    fstack[*flen] = (v as f64 - 247.0) * 256.0 + w as f64 + 108.0;
+                    *flen += 1;
                 }
             }
             251..=254 => {
                 let Some(w) = s.next_byte() else { break };
-                if flen < fstack.len() {
-                    fstack[flen] = -(v as f64 - 251.0) * 256.0 - w as f64 - 108.0;
-                    flen += 1;
+                if *flen < fstack.len() {
+                    fstack[*flen] = -(v as f64 - 251.0) * 256.0 - w as f64 - 108.0;
+                    *flen += 1;
                 }
             }
             255 => {
@@ -404,74 +484,123 @@ fn inspect_charstring(s: &mut CharStringStream<'_>) -> (Option<f64>, [Option<&'s
                 else {
                     break;
                 };
-                if flen < fstack.len() {
-                    fstack[flen] = i32::from_be_bytes([b0, b1, b2, b3]) as f64;
-                    flen += 1;
+                if *flen < fstack.len() {
+                    fstack[*flen] = i32::from_be_bytes([b0, b1, b2, b3]) as f64;
+                    *flen += 1;
                 }
             }
+            10 => {
+                // callsubr
+                if *flen >= 1 && depth < 8 {
+                    *flen -= 1;
+                    let idx = fstack[*flen] as isize;
+                    if let Some(Some(sub_cipher)) = usize::try_from(idx).ok().and_then(|u| subrs.get(u))
+                    {
+                        if let Some(mut sub_s) = CharStringStream::new(sub_cipher, len_iv) {
+                            if inspect_charstring_rec(
+                                &mut sub_s,
+                                subrs,
+                                len_iv,
+                                fstack,
+                                flen,
+                                width,
+                                width_failed,
+                                seac,
+                                depth + 1,
+                            ) {
+                                return true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if width.is_none() {
+                    *width_failed = true;
+                }
+                *flen = 0;
+            }
+            11 => return false, // return from subr
             13 => {
-                if width.is_none() && !width_failed && flen >= 2 {
-                    width = Some(fstack[1]);
+                if width.is_none() && !*width_failed && *flen >= 2 {
+                    *width = Some(fstack[*flen - 1]);
                 }
-                flen = 0;
+                *flen = 0;
             }
-            14 => break, // endchar
+            14 => return true, // endchar
             12 => {
                 let Some(op2) = s.next_byte() else { break };
                 match op2 {
                     6 => {
-                        if flen >= 5 {
-                            let bchar = fstack[flen - 2] as i32;
-                            let achar = fstack[flen - 1] as i32;
-                            seac = [
+                        if *flen >= 5 {
+                            let bchar = fstack[*flen - 2] as i32;
+                            let achar = fstack[*flen - 1] as i32;
+                            *seac = [
                                 u8::try_from(bchar).ok().and_then(standard_encoding_name),
                                 u8::try_from(achar).ok().and_then(standard_encoding_name),
                             ];
                         }
-                        break;
+                        return true;
                     }
                     7 => {
-                        if width.is_none() && !width_failed && flen >= 3 {
-                            width = Some(fstack[2]);
+                        if width.is_none() && !*width_failed && *flen >= 4 {
+                            *width = Some(fstack[*flen - 2]);
+                        } else if width.is_none() && !*width_failed && *flen >= 3 {
+                            *width = Some(fstack[2]);
                         }
-                        flen = 0;
+                        *flen = 0;
                     }
                     12 => {
-                        if flen >= 2 {
-                            let b = fstack[flen - 1];
-                            let a = fstack[flen - 2];
-                            fstack[flen - 2] = if b != 0.0 { a / b } else { 0.0 };
-                            flen -= 1;
+                        if *flen >= 2 {
+                            let b = fstack[*flen - 1];
+                            let a = fstack[*flen - 2];
+                            fstack[*flen - 2] = if b != 0.0 { a / b } else { 0.0 };
+                            *flen -= 1;
                         } else {
                             if width.is_none() {
-                                width_failed = true;
+                                *width_failed = true;
                             }
-                            flen = 0;
+                            *flen = 0;
+                        }
+                    }
+                    16 => {
+                        // callothersubr (e.g. hint replacement `3 0 callothersubr`): pop args + count + subr#
+                        if *flen >= 2 {
+                            let n_args = (fstack[*flen - 2] as usize).min(*flen - 2);
+                            *flen -= 2 + n_args;
+                        } else {
+                            *flen = 0;
+                        }
+                    }
+                    17 => {
+                        // pop from PostScript stack (push placeholder 0 so stack depth stays aligned)
+                        if *flen < fstack.len() {
+                            fstack[*flen] = 0.0;
+                            *flen += 1;
                         }
                     }
                     _ => {
                         if width.is_none() {
-                            width_failed = true;
+                            *width_failed = true;
                         }
-                        flen = 0;
+                        *flen = 0;
                     }
                 }
             }
             _ => {
                 if width.is_none() {
-                    width_failed = true;
+                    *width_failed = true;
                 }
-                flen = 0;
+                *flen = 0;
             }
         }
     }
-    (width, seac)
+    false
 }
 
 #[cfg(test)]
 fn advance_width(cs: &[u8]) -> Option<f64> {
     let mut s = CharStringStream::new(cs, -1)?;
-    inspect_charstring(&mut s).0
+    inspect_charstring(&mut s, &[], -1).0
 }
 
 #[cfg(test)]

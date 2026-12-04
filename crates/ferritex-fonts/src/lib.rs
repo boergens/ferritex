@@ -1553,17 +1553,41 @@ impl FontSystem {
     /// Switches standard text slots (`Roman`, `Bold`, `Italic`, `BoldItalic`) to Adobe Times
     /// Virtual Fonts (`ptmr7t.vf`, `ptmb7t.vf`, `ptmri7t.vf`, `ptmbi7t.vf`) when available in `vfs`.
     pub fn activate_times_virtual_fonts(&mut self, vfs: &dyn VirtualFileSystem) {
-        let targets = [
-            (FontStyle::Roman, "ptmr7t"),
-            (FontStyle::Bold, "ptmb7t"),
-            (FontStyle::Italic, "ptmri7t"),
-            (FontStyle::BoldItalic, "ptmbi7t"),
-        ];
-        for (style, vf_name) in targets {
+        self.activate_style_virtual_fonts(
+            &[
+                (FontStyle::Roman, "ptmr7t"),
+                (FontStyle::Bold, "ptmb7t"),
+                (FontStyle::Italic, "ptmri7t"),
+                (FontStyle::BoldItalic, "ptmbi7t"),
+            ],
+            vfs,
+        );
+    }
+
+    /// Switches standard text slots (`Roman`, `Bold`, `Italic`, `BoldItalic`) to Linux Libertine
+    /// OT1 Virtual Fonts (`LinLibertine*-tlf-ot1.vf` -> `LinLibertine*.pfb`, as `acmart.cls` does)
+    /// when available in `vfs`.
+    pub fn activate_libertine_virtual_fonts(&mut self, vfs: &dyn VirtualFileSystem) {
+        self.activate_style_virtual_fonts(
+            &[
+                (FontStyle::Roman, "LinLibertineT-tlf-ot1"),
+                (FontStyle::Bold, "LinLibertineTB-tlf-ot1"),
+                (FontStyle::Italic, "LinLibertineTI-tlf-ot1"),
+                (FontStyle::BoldItalic, "LinLibertineTBI-tlf-ot1"),
+            ],
+            vfs,
+        );
+    }
+
+    fn activate_style_virtual_fonts(
+        &mut self,
+        targets: &[(FontStyle, &str)],
+        vfs: &dyn VirtualFileSystem,
+    ) {
+        for &(style, vf_name) in targets {
             let idx = style as usize;
-            // The Times fonts are optional: only a present-but-bad file is an issue.
+            // Optional class/package virtual fonts: only a present-but-bad file is an issue.
             if let Some(arc) = load_tfm_file(&mut self.issues, vfs, vf_name, false) {
-                // Times is one font scaled to every size.
                 self.design_sizes[idx].clear();
                 self.fonts[idx] = Arc::clone(&arc);
                 if idx < self.dynamic_tfms.len() {
@@ -1631,11 +1655,20 @@ impl FontSystem {
 
 fn infer_style_from_tfm_name(name: &str) -> FontStyle {
     let n = name.to_ascii_lowercase();
-    if n.contains("bxti") || n.contains("bi") {
+    if n.contains("biolinumtbi") {
+        FontStyle::BoldItalic
+    } else if n.contains("biolinumtb") {
+        FontStyle::Bold
+    } else if n.contains("biolinumti") {
+        FontStyle::Italic
+    } else if n.contains("biolinum") {
+        FontStyle::Roman
+    } else if n.contains("bxti") || n.contains("bi") {
         FontStyle::BoldItalic
     } else if n.contains("bx")
         || n.contains("bf")
         || n.contains("ptmb")
+        || n.contains("phvb")
         || n.contains("mib")
         || n.contains("bsy")
     {

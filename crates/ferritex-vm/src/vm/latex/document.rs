@@ -610,6 +610,9 @@ impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::JournalMeta`.
     pub(in crate::vm) fn prim_journal_meta(&mut self, cs_id: CsId, span: SourceSpan) -> Option<StomachCommand> {
         let name = self.bound_prim_name(cs_id).to_string();
+        if self.handle_acm_journal_meta(&name, span) {
+            return None;
+        }
         match name.as_str() {
             "alignauthor" => {
                 self.push_tex_snippet(" \\quad ", span);
@@ -653,7 +656,16 @@ impl<'a> TexVm<'a> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "nipsfinalcopy" | "iclrfinalcopy" | "ijcaifinalcopy" | "nocopyright"
-            | "printccsdesc" | "theendnotes" => {}
+            | "theendnotes" => {}
+            "printccsdesc" => {
+                self.emit_acm_printccsdesc(span);
+            }
+            "isbn" | "crdata" | "CopyrightYear" => {
+                if !self.handle_acm_journal_meta(&name, span) {
+                    let _ = self.try_read_bracket_tokens();
+                    let _ = self.read_macro_arg();
+                }
+            }
             "noaffiliation" => {
                 self.record_revtex_noaffiliation(span);
             }
@@ -753,6 +765,14 @@ impl<'a> TexVm<'a> {
                 let body = self.read_macro_arg();
                 if name != "endnote" && self.in_maketitle_eval() {
                     return self.emit_thanks_in_eval(body, false, span);
+                }
+                if matches!(name.as_str(), "authornote" | "titlenote" | "subtitlenote")
+                    && self.is_acm_or_sigalt_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_note(&name, body, span);
+                    return None;
                 }
                 let txt = self.tokens_to_plain_text(&body);
                 if self.in_document && (!txt.trim().is_empty() || !body.is_empty()) {
@@ -1101,6 +1121,32 @@ impl<'a> TexVm<'a> {
                 }
                 None
             }
+            "subtitle" => {
+                let raw = self.read_macro_arg();
+                if self.is_acmart_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_subtitle(raw, span);
+                }
+                None
+            }
+            "authornotemark" => {
+                if self.is_acm_or_sigalt_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_authornotemark(opt_toks, span);
+                }
+                None
+            }
+            "eaddf" => {
+                let email = self.read_verbatim_url_arg(false);
+                if self.is_acm_or_sigalt_class() {
+                    self.record_acm_email(&email, span);
+                }
+                None
+            }
             _ => {
                 let _ = self.read_macro_arg();
                 None
@@ -1119,11 +1165,16 @@ impl<'a> TexVm<'a> {
         let opt = self.try_read_bracket_tokens();
         match cname.as_str() {
             "ccsdesc" => {
-                let _ = self.read_macro_arg();
+                let raw = self.read_macro_arg();
+                if self.is_acm_or_sigalt_class() && !self.in_local_pkg_or_cls() {
+                    self.record_acm_ccsdesc(opt, raw, span);
+                }
             }
             "keywords" => {
                 let raw = self.read_macro_arg();
-                if !self.handle_conf_keywords_cmd(raw.clone(), span) {
+                if self.is_acm_or_sigalt_class() && !self.in_local_pkg_or_cls() {
+                    self.record_acm_keywords(raw, span);
+                } else if !self.handle_conf_keywords_cmd(raw.clone(), span) {
                     let _ = self.capture_science_affiliation("keywords", opt, raw, span);
                 }
             }
@@ -1138,6 +1189,13 @@ impl<'a> TexVm<'a> {
                     && !self.revtex_maketitle_done()
                 {
                     self.append_revtex_author_note(None, body, span);
+                    return None;
+                }
+                if self.is_acmart_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_note("thanks", body, span);
                     return None;
                 }
                 let txt = self.tokens_to_plain_text(&body);
@@ -1173,6 +1231,11 @@ impl<'a> TexVm<'a> {
                     && !self.revtex_maketitle_done()
                 {
                     self.append_revtex_author_note(opt, raw, span);
+                } else if self.is_acmart_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_note("authornote", raw, span);
                 }
             }
             "email" | "homepage" => {
@@ -1192,6 +1255,12 @@ impl<'a> TexVm<'a> {
                         let url_toks = self.url_str_to_roman_tokens(trimmed, span);
                         self.append_revtex_author_note(opt, url_toks, span);
                     }
+                } else if cname == "email"
+                    && self.is_acm_or_sigalt_class()
+                    && !self.in_local_pkg_or_cls()
+                    && !self.acm_maketitle_done()
+                {
+                    self.record_acm_email(&raw_url, span);
                 }
             }
             _ => {
