@@ -180,7 +180,7 @@ fn without_span(el: &LayoutElement) -> LayoutElement {
         | LayoutElement::Image { span, .. }
         | LayoutElement::VectorGraphic { span, .. }
         | LayoutElement::LinkAnnotation { span, .. } => *span = SourceSpan::default(),
-        LayoutElement::Destination { .. } => {}
+        LayoutElement::Destination { .. } | LayoutElement::Write { .. } => {}
     }
     e
 }
@@ -246,7 +246,7 @@ fn first_span_difference(page: usize, a: &ShippedPage, b: &ShippedPage) -> Optio
                 | LayoutElement::Image { span, .. }
                 | LayoutElement::VectorGraphic { span, .. }
                 | LayoutElement::LinkAnnotation { span, .. } => *span,
-                LayoutElement::Destination { .. } => SourceSpan::default(),
+                LayoutElement::Destination { .. } | LayoutElement::Write { .. } => SourceSpan::default(),
             };
             let (sx, sy) = (span(x), span(y));
             return Some(format!(

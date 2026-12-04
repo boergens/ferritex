@@ -36,7 +36,17 @@ impl<'a> TexVm<'a> {
                 self.pending_global = true;
                 None
             }
-            PrimId::Immediate => None,
+            PrimId::Immediate => {
+                // §1375: \immediate\write writes now; \openout/\closeout are immediate here.
+                let tok = self.next_expanded_token()?;
+                if let TokenKind::ControlSeq(id) = tok.kind {
+                    if matches!(self.eqtb.cs(id), CsBinding::Primitive(p) if p == PrimId::Write as u16) {
+                        return self.prim_write(true);
+                    }
+                }
+                self.back_input(tok);
+                None
+            }
             PrimId::Def => {
                 self.handle_def(false, false);
                 None
@@ -849,7 +859,7 @@ impl<'a> TexVm<'a> {
                 self.transcript.write_line(Selector::TermAndLog, &written);
                 None
             }
-            PrimId::Write => self.prim_write(),
+            PrimId::Write => self.prim_write(false),
             PrimId::Read | PrimId::ReadLine => self.prim_read(prim, span),
             PrimId::OpenIn => {
                 let stream = self.read_integer();

@@ -1134,6 +1134,20 @@ impl<'a> TexVm<'a> {
                     return self.box_end(data, context, false, span);
                 }
                 Some(PrimId::LastBox) => return self.box_end(None, context, false, span),
+                Some(PrimId::Vsplit) => {
+                    // §1082: `\vsplit<n> to <dimen>`; the engine splits the list (§977).
+                    let reg = self.scan_register_num() as u16;
+                    if !self.try_consume_keyword("to") {
+                        self.report(Severity::Error, tok.span, "Missing `to' inserted");
+                    }
+                    let height = self.read_stream_dimen();
+                    if matches!(context, BoxContext::SetBox { .. }) {
+                        self.flush_after_assignment();
+                    }
+                    let outer_hmode = self.in_hmode_hint
+                        || self.box_nest.last().is_some_and(|b| b.kind == BoxKind::H);
+                    return Some(StomachCommand::VSplit { reg, height, context, outer_hmode, span });
+                }
                 _ => {
                     // §1084: "A <box> was supposed to be here".
                     self.report(Severity::Error, tok.span, "A <box> was supposed to be here");

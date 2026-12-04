@@ -218,6 +218,8 @@ struct StomachBuilder {
     box_stack: Vec<OpenLayoutBox>,
     /// TeX's own page builder and output routine are in charge (`CountReg::TEX_OUTPUT_ROUTINE`).
     tex_mode: bool,
+    /// `\write`s found on pages shipped out, for the driver to write (tex.web §1366).
+    pending_writes: Vec<(i32, Arc<Vec<ferritex_core::eqtb::Token>>)>,
 }
 
 /// A box whose contents are being collected (TeX's semantic nest entry for a box).
@@ -403,6 +405,37 @@ converges rapidly under bounded stretch ratios and exact scaled-point arithmetic
         // A4 from pdftexconfig.tex, and plain's footline page number on every page.
         assert_eq!(pages[0].page_width, Scaled::from_sp(39_158_276));
         assert_eq!(pages[1].display_number, 2);
+    }
+
+    /// `\vsplit` (tex.web §977): the top part is packed to the requested height and the rest,
+    /// pruned with `\splittopskip` (§968), stays in the register. The split box sizes are
+    /// made visible as rule widths.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pure_format_vsplit_splits_the_register_list() {
+        use ferritex_vfs::native::NativeVfs;
+
+        let vfs = NativeVfs::new(".");
+        let ini = b"\\input pdftexconfig\n\\input plain\n\\dump\n";
+        let (snap, _) = IncrementalEngine::dump_initex_format("ptx+pure", ini, &vfs).unwrap();
+        let mut engine = IncrementalEngine::from_format(snap, &vfs);
+        let doc = br"\splittopskip=0pt
+\setbox1\vbox{\hrule height10pt width1pt\penalty0\hrule height6pt width1pt}
+\setbox2\vsplit1 to 10pt
+\hrule width\ht2 height1pt \hrule width\ht1 height1pt
+\bye
+";
+        let upd = engine.compile_cold(doc, &vfs);
+        assert!(upd.diagnostics.is_empty(), "diags: {:?}", upd.diagnostics);
+        let widths: Vec<Scaled> = engine.pages()[0]
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::Rule { width, height, .. } if *height == Scaled::ONE_PT => Some(*width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, vec![Scaled::from_pt_int(10), Scaled::from_pt_int(6)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -144,7 +144,7 @@ fn element_bbox(el: &LayoutElement) -> Option<ElementBox> {
                 is_glyph: false,
             })
         }
-        LayoutElement::Destination { .. } => None,
+        LayoutElement::Destination { .. } | LayoutElement::Write { .. } => None,
     }
 }
 

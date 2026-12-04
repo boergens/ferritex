@@ -2561,6 +2561,7 @@ impl StomachBuilder {
             | LayoutElement::VectorGraphic { x, .. }
             | LayoutElement::LinkAnnotation { x, .. }
             | LayoutElement::Destination { x, .. } => *x += dx,
+            LayoutElement::Write { .. } => {}
         }
     }
 

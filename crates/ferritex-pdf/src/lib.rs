@@ -1702,7 +1702,9 @@ where
                 let oy = top_y.to_bp_f64();
                 emit_pdf_vector_ops(&mut s, ox, oy, page_h_bp, ops);
             }
-            LayoutElement::LinkAnnotation { .. } | LayoutElement::Destination { .. } => {}
+            LayoutElement::LinkAnnotation { .. }
+            | LayoutElement::Destination { .. }
+            | LayoutElement::Write { .. } => {}
         }
     }
 

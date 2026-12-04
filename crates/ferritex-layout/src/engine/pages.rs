@@ -1180,7 +1180,7 @@ impl StomachBuilder {
                         sh += spec.shrink;
                     }
                 }
-                VItem::Penalty(_) => {}
+                VItem::Penalty(_) | VItem::Whatsit(_) => {}
             }
         }
         self.carryover.natural_height = h;
@@ -1967,7 +1967,7 @@ pub(in crate::engine) fn vlist_natural_height(items: &[VItem]) -> Scaled {
             VItem::Line(l) => h += l.height + l.depth,
             VItem::Rule { height, .. } => h += *height,
             VItem::Glue { spec, .. } => h += spec.width,
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     h
@@ -2012,7 +2012,7 @@ pub(in crate::engine) fn render_vitems_at(
                     normal_shrink += spec.shrink;
                 }
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     // vpack to the page height (§668–§678): infinite stretch takes the extra room first;
@@ -2072,7 +2072,7 @@ pub(in crate::engine) fn render_vitems_at(
                 });
                 cursor_y += height;
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     cursor_y
@@ -2217,6 +2217,11 @@ pub(in crate::engine) fn compute_page_visual_hash(
                     x.hash(h);
                     top_y.hash(h);
                 }
+                LayoutElement::Write { stream, toks } => {
+                    6u8.hash(h);
+                    stream.hash(h);
+                    toks.hash(h);
+                }
             }
         }
     }
@@ -2342,7 +2347,7 @@ pub(in crate::engine) fn find_best_page_break(
                     shrink += spec.shrink.sp() as i64;
                 }
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     best.unwrap_or(items.len()).max(1)

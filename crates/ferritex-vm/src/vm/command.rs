@@ -508,6 +508,20 @@ impl JobDate {
 /// Typed layout instruction emitted by `TexVm` (Mouth + Expander) into `ferritex-layout` (Stomach).
 #[derive(Clone, Debug)]
 pub enum StomachCommand {
+    /// `\vsplit<reg> to <height>` where a box is expected (tex.web §1082, §977); the layout
+    /// engine splits the register's list and disposes of the top part with `context`.
+    VSplit {
+        reg: u16,
+        height: Scaled,
+        context: BoxContext,
+        outer_hmode: bool,
+        span: SourceSpan,
+    },
+    /// A `\write` whatsit (TeX mode): written when the page holding it is shipped out.
+    DeferredWrite {
+        stream: i32,
+        toks: Vec<Token>,
+    },
     /// `\prevdepth := depth` for the current vertical list (tex.web §1242).
     SetPrevDepth {
         depth: Scaled,

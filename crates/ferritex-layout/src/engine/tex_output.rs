@@ -79,7 +79,7 @@ pub(in crate::engine) fn tex_vpack(
                 stretch[spec.stretch_order as usize] += spec.stretch;
                 shrink[spec.shrink_order as usize] += spec.shrink;
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     if d > max_depth {
@@ -120,6 +120,7 @@ pub(in crate::engine) fn tex_vpack(
                 cur_v += set.glue_width(spec);
             }
             VItem::Penalty(_) => {}
+            VItem::Whatsit(el) => elements.push(el.clone()),
         }
     }
     let (height, depth) = if vtop {
@@ -141,6 +142,11 @@ impl StomachBuilder {
     /// tex.web §994 `build_page`: move the contribution list to the current page, keeping
     /// track of the best place to break, and fire the output routine when the page is full.
     pub(in crate::engine) fn tex_build_page(&mut self, eqtb: &mut Eqtb) {
+        self.tex_build_page_inner(eqtb);
+        self.tex_sync_page_registers(eqtb);
+    }
+
+    fn tex_build_page_inner(&mut self, eqtb: &mut Eqtb) {
         if self.carryover.tex_page.output_active
             || self.carryover.tex_page.output_request
             || !self.box_stack.is_empty()
@@ -193,12 +199,14 @@ impl StomachBuilder {
                         discard = true;
                     } else if matches!(
                         page.items.last(),
-                        Some(VItem::Line(_) | VItem::Rule { .. })
+                        Some(VItem::Line(_) | VItem::Rule { .. } | VItem::Whatsit(_))
                     ) {
                         // §1000 precedes_break(page_tail)
                         pi = Some(0);
                     }
                 }
+                // §1000: a whatsit is contributed to the page as it is.
+                VItem::Whatsit(_) => {}
                 VItem::Penalty(n) => {
                     if page.contents < PAGE_BOX_THERE {
                         discard = true;
@@ -272,7 +280,7 @@ impl StomachBuilder {
                     page.total += page.depth + spec.width;
                     page.depth = Scaled::ZERO;
                 }
-                VItem::Penalty(_) => {}
+                VItem::Penalty(_) | VItem::Whatsit(_) => {}
             }
             // §1003: make sure that page_max_depth is not exceeded.
             if page.depth > page.max_depth {
@@ -281,6 +289,21 @@ impl StomachBuilder {
             }
             page.items.push(p);
         }
+    }
+
+    /// Publish the page totals as `\pagegoal`, `\pagetotal` etc. (§982-986; `\pagegoal` is
+    /// `\maxdimen` while the page is empty).
+    fn tex_sync_page_registers(&self, eqtb: &mut Eqtb) {
+        let p = &self.carryover.tex_page;
+        let goal = if p.contents == PAGE_EMPTY { Scaled::MAX_DIMEN } else { p.goal };
+        eqtb.set_dimen(DimenReg::PAGE_GOAL, goal, true);
+        eqtb.set_dimen(DimenReg::PAGE_TOTAL, p.total, true);
+        eqtb.set_dimen(DimenReg::PAGE_STRETCH, p.stretch[0], true);
+        eqtb.set_dimen(DimenReg::PAGE_FIL_STRETCH, p.stretch[1], true);
+        eqtb.set_dimen(DimenReg::PAGE_FILL_STRETCH, p.stretch[2], true);
+        eqtb.set_dimen(DimenReg::PAGE_FILLL_STRETCH, p.stretch[3], true);
+        eqtb.set_dimen(DimenReg::PAGE_SHRINK, p.shrink, true);
+        eqtb.set_dimen(DimenReg::PAGE_DEPTH, p.depth, true);
     }
 
     /// tex.web §987 `freeze_page_specs`.
@@ -441,6 +464,14 @@ impl StomachBuilder {
         let y0 = eqtb.dimen(DimenReg::PDF_VORIGIN) + eqtb.dimen(DimenReg::VOFFSET);
         let mut elements = Vec::with_capacity(lb.elements.len());
         blit_box(&mut elements, &lb, x0, y0 + lb.height);
+        // §1366: the page's \write whatsits are written now (by the driver), in page order.
+        elements.retain(|el| match el {
+            LayoutElement::Write { stream, toks } => {
+                self.pending_writes.push((*stream, Arc::clone(toks)));
+                false
+            }
+            _ => true,
+        });
         let mut page_w = eqtb.dimen(DimenReg::PDF_PAGE_WIDTH);
         if page_w.sp() <= 0 {
             page_w = lb.width + x0 + x0;
@@ -469,5 +500,161 @@ impl StomachBuilder {
             content_hash,
         });
         self.shipped_since_last_check += 1;
+    }
+}
+
+/// tex.web §968 `prune_page_top`: drop glue, kerns and penalties before the first box or
+/// rule, and put `\splittopskip` glue above that box.
+fn prune_page_top(items: Vec<VItem>, split_top_skip: GlueSpec) -> Vec<VItem> {
+    let mut out = Vec::with_capacity(items.len() + 1);
+    let mut seen_box = false;
+    for item in items {
+        if seen_box {
+            out.push(item);
+            continue;
+        }
+        match &item {
+            VItem::Line(_) | VItem::Rule { .. } => {
+                let h = match &item {
+                    VItem::Line(l) => l.height,
+                    VItem::Rule { height, .. } => *height,
+                    _ => Scaled::ZERO,
+                };
+                let mut g = split_top_skip;
+                g.width = if g.width > h { g.width - h } else { Scaled::ZERO };
+                out.push(VItem::Glue { spec: g, discardable: true, span: SourceSpan::default() });
+                out.push(item);
+                seen_box = true;
+            }
+            VItem::Glue { .. } | VItem::Penalty(_) => {}
+            // §968: whatsits (and marks) are kept.
+            VItem::Whatsit(_) => out.push(item),
+        }
+    }
+    out
+}
+
+/// tex.web §970 `vert_break`: the best place to break `items` for height `h` with depth
+/// limit `d` (an index into `items`; `items.len()` is the end of the list).
+fn vert_break(items: &[VItem], h: Scaled, d: Scaled) -> usize {
+    let mut least_cost = AWFUL_BAD;
+    let mut best_place = items.len();
+    let mut cur_height = Scaled::ZERO;
+    let mut prev_dp = Scaled::ZERO;
+    let mut stretch = [Scaled::ZERO; 4];
+    let mut shrink = Scaled::ZERO;
+    let mut i = 0usize;
+    loop {
+        let p = items.get(i);
+        let mut pi: Option<i32> = None;
+        let mut update = false;
+        match p {
+            None => pi = Some(EJECT_PENALTY),
+            Some(VItem::Line(l)) => {
+                cur_height += prev_dp + l.height;
+                prev_dp = l.depth;
+            }
+            Some(VItem::Rule { height, .. }) => {
+                cur_height += prev_dp + *height;
+                prev_dp = Scaled::ZERO;
+            }
+            Some(item @ VItem::Glue { .. }) if is_kern(item) => {
+                if matches!(items.get(i + 1), Some(g @ VItem::Glue { .. }) if !is_kern(g)) {
+                    pi = Some(0);
+                }
+                update = true;
+            }
+            Some(VItem::Glue { .. }) => {
+                if i > 0 && matches!(items[i - 1], VItem::Line(_) | VItem::Rule { .. } | VItem::Whatsit(_)) {
+                    pi = Some(0);
+                }
+                update = true;
+            }
+            Some(VItem::Penalty(n)) => pi = Some(*n),
+            Some(VItem::Whatsit(_)) => {}
+        }
+        if let Some(pi) = pi.filter(|&v| v < INF_PENALTY) {
+            let mut b: i64 = if cur_height < h {
+                if stretch[1].sp() != 0 || stretch[2].sp() != 0 || stretch[3].sp() != 0 {
+                    0
+                } else {
+                    badness((h - cur_height).sp() as i64, stretch[0].sp() as i64)
+                }
+            } else if cur_height - h > shrink {
+                AWFUL_BAD
+            } else {
+                badness((cur_height - h).sp() as i64, shrink.sp() as i64)
+            };
+            if b < AWFUL_BAD {
+                b = if pi <= EJECT_PENALTY {
+                    pi as i64
+                } else if b < INF_BAD {
+                    b + pi as i64
+                } else {
+                    DEPLORABLE
+                };
+            }
+            if b <= least_cost {
+                best_place = i;
+                least_cost = b;
+            }
+            if b == AWFUL_BAD || pi <= EJECT_PENALTY {
+                return best_place;
+            }
+        }
+        if update {
+            if let Some(VItem::Glue { spec, .. }) = p {
+                if !is_kern(p.unwrap()) {
+                    stretch[spec.stretch_order as usize] += spec.stretch;
+                    shrink += spec.shrink;
+                }
+                cur_height += prev_dp + spec.width;
+                prev_dp = Scaled::ZERO;
+            }
+        }
+        if prev_dp > d {
+            cur_height += prev_dp - d;
+            prev_dp = d;
+        }
+        i += 1;
+    }
+}
+
+impl StomachBuilder {
+    /// tex.web §977 `vsplit`: split box `reg` at the best break for height `h`; the rest
+    /// (pruned, §968) stays in the register, the top part is returned packed to `h`.
+    pub(in crate::engine) fn tex_vsplit(&mut self, reg: usize, h: Scaled, eqtb: &mut Eqtb, span: SourceSpan) -> Option<BuiltBox> {
+        let data = eqtb.box_reg(reg).cloned()?;
+        let items = match data.material.as_ref().and_then(|m| m.list.downcast_ref::<StoredBox>()) {
+            Some(StoredBox { content: BoxContent::V(items), .. }) => items.clone(),
+            _ => Vec::new(),
+        };
+        let split_max_depth = eqtb.dimen(DimenReg::SPLIT_MAX_DEPTH);
+        let q = vert_break(&items, h, split_max_depth);
+        let mut top = items;
+        let rest = top.split_off(q.min(top.len()));
+        let rest = prune_page_top(rest, eqtb.skip(SkipReg::SPLIT_TOPSKIP));
+        if rest.is_empty() {
+            eqtb.replace_box_reg_in_place(reg, None);
+        } else {
+            let layout = tex_vpack(&rest, BoxSpec::Natural, Scaled::MAX_DIMEN, false, span);
+            eqtb.replace_box_reg_in_place(reg, Some(Arc::new(stored_box_data(layout, BoxContent::V(rest)))));
+        }
+        let layout = tex_vpack(&top, BoxSpec::To(h), split_max_depth, false, span);
+        Some(BuiltBox { layout, is_vbox: true, text: String::new(), content: BoxContent::V(top) })
+    }
+}
+
+/// A box register value holding `layout` and the list it was packed from.
+pub(in crate::engine) fn stored_box_data(layout: LayoutBox, content: BoxContent) -> BoxRegData {
+    let stored = StoredBox { layout, content };
+    BoxRegData {
+        is_vbox: matches!(stored.content, BoxContent::V(_)),
+        width: stored.layout.width,
+        height: stored.layout.height,
+        depth: stored.layout.depth,
+        tokens: Vec::new(),
+        plain_text: String::new(),
+        material: Some(BoxMaterial { fingerprint: det_hash128(&stored), list: Arc::new(stored) }),
     }
 }

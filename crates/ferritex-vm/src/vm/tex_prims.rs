@@ -251,11 +251,21 @@ impl<'a> TexVm<'a> {
     }
 
     /// `dispatch_primitive` for `PrimId::Write`.
-    pub(in crate::vm) fn prim_write(&mut self) -> Option<StomachCommand> {
+    pub(in crate::vm) fn prim_write(&mut self, immediate: bool) -> Option<StomachCommand> {
         // tex.web §1352: the text is scanned without expansion (scan_toks(false, false))
-        // and expanded when written (§1371 write_out); writes are all immediate here.
+        // and expanded when written (§1371 write_out). In TeX mode a \write that is not
+        // \immediate becomes a whatsit, written when its page is shipped out (§1366).
         let stream = self.read_integer();
         let raw = self.scan_general_text();
+        if !immediate && self.eqtb.count(CountReg::TEX_OUTPUT_ROUTINE) != 0 {
+            return Some(StomachCommand::DeferredWrite { stream, toks: raw });
+        }
+        self.write_out(stream, raw);
+        None
+    }
+
+    /// tex.web §1370 `write_out`: expand the text of a `\write` and write it to its stream.
+    pub fn write_out(&mut self, stream: i32, raw: Vec<Token>) {
         let exp = self.expand_token_vec(raw);
         let written = self.tokens_to_write_string(&exp);
         let open_file = if (0..=15).contains(&stream) {
@@ -281,7 +291,6 @@ impl<'a> TexVm<'a> {
             };
             self.transcript.write_line(sel, &written);
         }
-        None
     }
 
     /// `dispatch_primitive` for `PrimId::Read`, `PrimId::ReadLine`.

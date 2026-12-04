@@ -998,6 +998,9 @@ pub(in crate::engine) fn drive_tex_output(
     if !stomach.tex_mode || vm.run_stop().is_some() {
         return is_end;
     }
+    for (stream, toks) in core::mem::take(&mut stomach.pending_writes) {
+        vm.write_out(stream, (*toks).clone());
+    }
     if is_end && !stomach.carryover.tex_page.output_active {
         if stomach.tex_its_all_over(&mut vm.eqtb) {
             return true;
@@ -1113,7 +1116,7 @@ pub(in crate::engine) fn shift_element_span(el: &mut LayoutElement, from: usize,
         | LayoutElement::Image { span, .. }
         | LayoutElement::VectorGraphic { span, .. }
         | LayoutElement::LinkAnnotation { span, .. } => span.shift_after(from, byte_delta, line_delta),
-        LayoutElement::Destination { .. } => {}
+        LayoutElement::Destination { .. } | LayoutElement::Write { .. } => {}
     }
 }
 
@@ -1135,7 +1138,7 @@ pub(in crate::engine) fn shift_vitem_spans(items: &mut [VItem], from: usize, byt
         match it {
             VItem::Line(line) => shift_line_spans(line, from, byte_delta, line_delta),
             VItem::Glue { span, .. } | VItem::Rule { span, .. } => span.shift_after(from, byte_delta, line_delta),
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
 }

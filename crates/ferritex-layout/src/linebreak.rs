@@ -431,7 +431,8 @@ fn hyphenate_word_after(
             | Some(HItem::Glue { .. })
             | Some(HItem::Penalty { .. })
             | Some(HItem::VAdjust { .. })
-            | Some(HItem::InsertFootnotes(_)) => break,
+            | Some(HItem::InsertFootnotes(_))
+            | Some(HItem::Whatsit(_)) => break,
             Some(HItem::Glyph { .. }) | Some(HItem::Kern { .. }) => s += 1,
             Some(HItem::Box(_)) | Some(HItem::Disc { .. }) => return None,
         }
@@ -674,6 +675,7 @@ fn try_knuth_plass(
             HItem::Penalty { .. }
             | HItem::VAdjust { .. }
             | HItem::InsertFootnotes(_)
+            | HItem::Whatsit(_)
             | HItem::Disc { .. } => {}
         }
         cum[i + 1] = t;

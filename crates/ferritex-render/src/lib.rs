@@ -570,6 +570,7 @@ fn render_page_svg_into(
                 }
                 svg.push_str("</a>");
             }
+            LayoutElement::Write { .. } => {}
             LayoutElement::Destination { name, x, top_y } => {
                 let x_bp = x.to_bp_f64();
                 let y_bp = top_y.to_bp_f64();

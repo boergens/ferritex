@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use ferritex_core::eqtb::Token;
 use ferritex_core::{FontKey, GlueSpec, ImageCrop, LinkTarget, OutlineEntry, Scaled, SourceSpan, VectorOp};
 
 /// Positioned visual or interactive primitive inside a `LayoutBox` or `ShippedPage`.
@@ -52,6 +55,12 @@ pub enum LayoutElement {
         name: String,
         x: Scaled,
         top_y: Scaled,
+    },
+    /// A non-immediate `\write` (a whatsit, tex.web §1341): executed when the page that
+    /// contains it is shipped out (§1366 `write_out`), then removed. TeX mode only.
+    Write {
+        stream: i32,
+        toks: Arc<Vec<Token>>,
     },
 }
 
@@ -122,6 +131,8 @@ pub enum HItem {
     /// Mid-paragraph `\insert\footins` (tex.web §140, §888): migrates to the broken line's
     /// footnotes so only footnotes whose anchor line lands on a column/page ship with it.
     InsertFootnotes(Vec<BrokenLine>),
+    /// A whatsit (`LayoutElement::Write`): no size, not a breakpoint, kept in its line.
+    Whatsit(LayoutElement),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -153,6 +164,8 @@ pub enum VItem {
         span: SourceSpan,
     },
     Penalty(i32),
+    /// A whatsit node (`LayoutElement::Write`): no size; it precedes a break (tex.web §148).
+    Whatsit(LayoutElement),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

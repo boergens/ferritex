@@ -220,6 +220,7 @@ pub fn blit_box(
                 x: *x + dx,
                 top_y: *top_y + dy,
             }),
+            LayoutElement::Write { .. } => target.push(el.clone()),
         }
     }
 }

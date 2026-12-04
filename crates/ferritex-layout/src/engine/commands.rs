@@ -50,6 +50,7 @@ impl StomachBuilder {
             deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
             tex_mode: false,
+            pending_writes: Vec::new(),
         }
     }
 
@@ -78,6 +79,7 @@ impl StomachBuilder {
             deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
             tex_mode: false,
+            pending_writes: Vec::new(),
         }
     }
 
@@ -1276,6 +1278,7 @@ impl StomachBuilder {
                                         | LayoutElement::VectorGraphic { x, .. }
                                         | LayoutElement::LinkAnnotation { x, .. }
                                         | LayoutElement::Destination { x, .. } => *x += shift,
+                                        LayoutElement::Write { .. } => {}
                                     }
                                 }
                             }
@@ -2278,7 +2281,7 @@ impl StomachBuilder {
                 for it in hdr_items.iter_mut().rev() {
                     match it {
                         VItem::Glue { discardable, .. } => *discardable = false,
-                        VItem::Penalty(_) => {}
+                        VItem::Penalty(_) | VItem::Whatsit(_) => {}
                         _ => break,
                     }
                 }
@@ -2301,6 +2304,22 @@ impl StomachBuilder {
             }
             StomachCommand::ResetCentering => {
                 self.carryover.centering = false;
+            }
+            StomachCommand::VSplit { reg, height, context, outer_hmode, span } => {
+                if let Some(b) = self.tex_vsplit(reg as usize, height, eqtb, span) {
+                    self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
+                } else if let BoxContext::SetBox { reg: r, global } = context {
+                    eqtb.set_box_reg(r as usize, None, global);
+                }
+            }
+            StomachCommand::DeferredWrite { stream, toks } => {
+                let el = LayoutElement::Write { stream, toks: Arc::new(toks) };
+                if self.in_hbox() || !self.hlist.is_empty() {
+                    self.hlist.push(HItem::Whatsit(el));
+                } else {
+                    self.carryover.pending_vitems.push(VItem::Whatsit(el));
+                    self.try_ship_pages(eqtb, fonts, false);
+                }
             }
             StomachCommand::SetPrevDepth { depth } => {
                 // Native mode keeps its own spacing model; TeX mode follows \prevdepth.

@@ -1329,6 +1329,11 @@ impl<'a> TexVm<'a> {
     }
 
     fn set_register(&mut self, level: Level, slot: usize, v: GlueSpec, global: bool) {
+        // §1246 alter_integer / §1245 alter_page_so_far: \deadcycles, \insertpenalties and
+        // \pagegoal etc. are not saved and restored by groups (always global).
+        let global = global
+            || (level == Level::Int && matches!(slot, CountReg::DEAD_CYCLES | CountReg::INSERT_PENALTIES))
+            || (level == Level::Dimen && (DimenReg::PAGE_GOAL..=DimenReg::PAGE_FILLL_STRETCH).contains(&slot));
         match level {
             Level::Int => self.eqtb.set_count(slot, v.width.0, global),
             Level::Dimen => {

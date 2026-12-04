@@ -93,6 +93,7 @@ pub(in crate::engine) fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpa
             HItem::Penalty { .. }
             | HItem::VAdjust { .. }
             | HItem::InsertFootnotes(_)
+            | HItem::Whatsit(_)
             | HItem::Disc { .. } => {}
         }
     }
@@ -159,6 +160,10 @@ pub(in crate::engine) fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpa
             | HItem::VAdjust { .. }
             | HItem::InsertFootnotes(_)
             | HItem::Disc { .. } => {}
+            HItem::Whatsit(el) => {
+                flush(&mut run, &mut elements);
+                elements.push(el);
+            }
         }
     }
     flush(&mut run, &mut elements);
@@ -219,7 +224,7 @@ pub(in crate::engine) fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool
                 d = Scaled::ZERO;
                 first_height.get_or_insert(Scaled::ZERO);
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Whatsit(_) => {}
         }
     }
     let natural = x;
@@ -459,6 +464,7 @@ pub(in crate::engine) fn scale_layout_box(
                 *x = sc_x(*x);
                 *top_y = sc_y(*top_y);
             }
+            LayoutElement::Write { .. } => {}
             LayoutElement::VectorGraphic {
                 x,
                 top_y,
@@ -547,6 +553,7 @@ pub(in crate::engine) fn shift_element_y(el: &mut LayoutElement, dy: Scaled) {
         | LayoutElement::VectorGraphic { top_y, .. }
         | LayoutElement::LinkAnnotation { top_y, .. }
         | LayoutElement::Destination { top_y, .. } => *top_y += dy,
+        LayoutElement::Write { .. } => {}
     }
 }
 
@@ -821,6 +828,7 @@ pub(in crate::engine) fn blit_line_elements(
                 x: base_x + x,
                 top_y: baseline_y + top_y,
             }),
+            el @ LayoutElement::Write { .. } => target.push(el),
         }
     }
 }
