@@ -10,10 +10,11 @@ use ferritex_core::{
 use ferritex_fonts::FontSystem;
 use ferritex_vfs::VirtualFileSystem;
 use ferritex_vm::{
-    BoxContext, BoxKind, BoxSpec, BoxTransformSpec, ColAlign, ColKind, ColSpec, ColorPalette,
-    HyperrefConfig, JobDate, MultiRowWidth, PartialRule, ResourceLimits, ScannerState,
-    StomachCommand, TableCell, TableCellMeta, TableCellSegment, TableRow, TableSpec,
-    TableTargetWidth, TableVAlign, TexVm, TheoremEnvSpec, TikzAnchor, Transcript, VmDiagnostic,
+    AlgoPkgConfig, BoxContext, BoxKind, BoxSpec, BoxTransformSpec, ColAlign, ColKind, ColSpec,
+    ColorPalette, HyperrefConfig, JobDate, MultiRowWidth, PartialRule, ResourceLimits,
+    ScannerState, StomachCommand, TableCell, TableCellMeta, TableCellSegment, TableRow, TableSpec,
+    TableTargetWidth, TableVAlign, TexVm, TheoremEnvSpec, TikzAnchor, TocEntry, Transcript,
+    VmDiagnostic,
 };
 
 use crate::boxes::{
@@ -136,6 +137,10 @@ pub struct IncrementalEngine {
     color_palette: ColorPalette,
     graphics_paths: Vec<String>,
     hyperref_cfg: HyperrefConfig,
+    algo_cfg: AlgoPkgConfig,
+    toc_entries: Vec<TocEntry>,
+    has_table_of_contents: bool,
+    has_chapters: bool,
     pub box_memo: HashMap<u128, LayoutBox>,
     /// `\jobname` (TeX's default for a document without a file is `texput`).
     pub jobname: String,

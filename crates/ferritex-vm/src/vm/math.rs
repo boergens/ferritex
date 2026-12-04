@@ -1538,6 +1538,7 @@ impl<'a> TexVm<'a> {
                                 | PrimId::TextColor
                                 | PrimId::Color
                                 | PrimId::TextWrapPass
+                                | PrimId::TextSc
                                 | PrimId::NfssFontCmd
                                 | PrimId::Wave3FontTextCmd),
                             ) => {
@@ -2800,8 +2801,12 @@ impl<'a> TexVm<'a> {
                 let item = self.math_text_item(false, None, span);
                 l.push(item);
             }
-            "mbox" | "fbox" | "textsc" | "textsf" => {
+            "mbox" | "fbox" | "textsf" => {
                 let item = self.math_text_item(false, None, span);
+                l.push(item);
+            }
+            "textsc" => {
+                let item = self.math_smallcaps_item(span);
                 l.push(item);
             }
             "raisebox" => {
@@ -3823,6 +3828,58 @@ impl<'a> TexVm<'a> {
             })),
             span,
         )
+    }
+
+    fn math_smallcaps_item(&mut self, span: SourceSpan) -> MathItem {
+        let raw = self.read_raw_box_or_word_tokens();
+        let exp = self.expand_token_vec(raw);
+        let txt = self.tokens_to_plain_text(&exp);
+        let base_sz = self.eqtb.font().size_sp;
+        let small_sz = Scaled::round_xn_over_d(base_sz.sp(), 800, 1000);
+        let chars: Vec<char> = txt.chars().collect();
+        let mut segments: Vec<MathItem> = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i].is_ascii_lowercase() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_lowercase() {
+                    i += 1;
+                }
+                let run: String = chars[start..i]
+                    .iter()
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                segments.push(MathItem::noad(
+                    NoadKind::Ord,
+                    MathField::Text(Box::new(MathText {
+                        text: run,
+                        font: FontKey::styled(FontStyle::Roman, small_sz),
+                        scales_with_style: false,
+                    })),
+                    span,
+                ));
+            } else {
+                let start = i;
+                while i < chars.len() && !chars[i].is_ascii_lowercase() {
+                    i += 1;
+                }
+                let run: String = chars[start..i].iter().collect();
+                segments.push(MathItem::noad(
+                    NoadKind::Ord,
+                    MathField::Text(Box::new(MathText {
+                        text: run,
+                        font: FontKey::styled(FontStyle::Roman, base_sz),
+                        scales_with_style: false,
+                    })),
+                    span,
+                ));
+            }
+        }
+        if segments.len() == 1 {
+            segments.pop().unwrap()
+        } else {
+            MathItem::noad(NoadKind::Ord, MathField::List(segments), span)
+        }
     }
 
     /// siunitx `\num`: digits in the roman family, `\pm`, `e` exponents as `\times 10^{...}`.

@@ -52,6 +52,10 @@ impl IncrementalEngine {
             color_palette: ColorPalette::new(),
             graphics_paths: Vec::new(),
             hyperref_cfg: HyperrefConfig::default(),
+            algo_cfg: AlgoPkgConfig::default(),
+            toc_entries: Vec::new(),
+            has_table_of_contents: false,
+            has_chapters: false,
             box_memo: HashMap::new(),
             jobname: String::from("texput"),
             main_file_name: String::from("texput.tex"),
@@ -87,6 +91,10 @@ impl IncrementalEngine {
             color_palette: ColorPalette::new(),
             graphics_paths: Vec::new(),
             hyperref_cfg: HyperrefConfig::default(),
+            algo_cfg: AlgoPkgConfig::default(),
+            toc_entries: Vec::new(),
+            has_table_of_contents: false,
+            has_chapters: false,
             box_memo: HashMap::new(),
             jobname: String::from("texput"),
             main_file_name: String::from("texput.tex"),
@@ -220,6 +228,9 @@ impl IncrementalEngine {
         vm.label_pages = self.label_pages.clone();
         vm.citations = self.citations.clone();
         vm.citation_labels = self.citation_labels.clone();
+        vm.toc_entries = self.toc_entries.clone();
+        vm.has_table_of_contents = self.has_table_of_contents;
+        vm.has_chapters = self.has_chapters;
         vm.mount_main_source(src_arc, 0, 1);
 
         let mut stomach = StomachBuilder::new(0);
@@ -315,9 +326,13 @@ impl IncrementalEngine {
         }
 
         let limit_hit = vm.run_stop().is_some();
+        let mut resolved_pass1_toc = vm.recorded_toc.clone();
+        resolve_toc_pages_from_shipped(&mut resolved_pass1_toc, &stomach.shipped_pages);
+
         let refs_changed = vm.labels != self.labels
             || vm.label_kinds != self.label_kinds
             || vm.citation_labels != self.citation_labels;
+        let toc_changed = vm.has_table_of_contents && resolved_pass1_toc != self.toc_entries;
         self.labels = vm.labels.clone();
         self.label_kinds = vm.label_kinds.clone();
         self.label_pages = vm.label_pages.clone();
@@ -327,6 +342,10 @@ impl IncrementalEngine {
         self.color_palette = vm.color_palette.clone();
         self.graphics_paths = vm.graphics_paths.clone();
         self.hyperref_cfg = vm.hyperref_cfg.clone();
+        self.algo_cfg = vm.algo_cfg.clone();
+        self.toc_entries = resolved_pass1_toc;
+        self.has_table_of_contents = vm.has_table_of_contents;
+        self.has_chapters = vm.has_chapters;
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
         let approximation_count = vm.approximation_count;
@@ -337,7 +356,10 @@ impl IncrementalEngine {
         self.file_table = inputs;
 
         let pass1_page_count = stomach.shipped_pages.len();
-        if !limit_hit && refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()) {
+        let need_second_pass = !limit_hit
+            && ((refs_changed && (!self.labels.is_empty() || !self.citation_labels.is_empty()))
+                || (toc_changed && !self.toc_entries.is_empty()));
+        if need_second_pass {
             #[cfg(not(target_arch = "wasm32"))]
             if allow_parallel_pass2 && pass1_page_count >= parallel::MIN_PARALLEL_PASS2_PAGES {
                 if let Some(upd) = self.try_compile_cold_second_pass_parallel(
@@ -363,11 +385,19 @@ impl IncrementalEngine {
                 &in_document_seen,
                 pass1_page_count,
             );
-            self.macros = base_macros;
+            self.macros = base_macros.clone();
             if self.fonts.slots().len() != post_begin_doc_slots_len {
-                self.fonts = base_fonts;
+                self.fonts = base_fonts.clone();
             }
-            return self.compile_cold_second_pass(source, vfs, total_clock);
+            return self.compile_cold_second_pass(
+                source,
+                vfs,
+                total_clock,
+                base_macros,
+                base_fonts,
+                post_begin_doc_slots_len,
+                true,
+            );
         }
 
         for cp in new_checkpoints {
@@ -409,11 +439,16 @@ impl IncrementalEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn compile_cold_second_pass(
         &mut self,
         source: &[u8],
         vfs: &dyn VirtualFileSystem,
         outer_clock: PerfClock,
+        base_macros: MacroArena,
+        base_fonts: FontSystem,
+        post_begin_doc_slots_len: usize,
+        allow_pass3: bool,
     ) -> IncrementalUpdate {
         self.timeline.clear();
         self.pages.clear();
@@ -452,6 +487,9 @@ impl IncrementalEngine {
         vm.label_pages = self.label_pages.clone();
         vm.citations = self.citations.clone();
         vm.citation_labels = self.citation_labels.clone();
+        vm.toc_entries = self.toc_entries.clone();
+        vm.has_table_of_contents = self.has_table_of_contents;
+        vm.has_chapters = self.has_chapters;
         vm.mount_main_source(src_arc, 0, 1);
 
         let mut stomach = StomachBuilder::new(0);
@@ -517,6 +555,11 @@ impl IncrementalEngine {
         if vm.run_stop().is_none() {
             stomach.finish_document(&mut vm.eqtb, vm.fonts, vm.hyphenation);
         }
+        let mut resolved_pass2_toc = vm.recorded_toc.clone();
+        resolve_toc_pages_from_shipped(&mut resolved_pass2_toc, &stomach.shipped_pages);
+
+        let toc_pages_shifted =
+            vm.has_table_of_contents && resolved_pass2_toc != self.toc_entries;
         self.labels = vm.labels.clone();
         self.label_kinds = vm.label_kinds.clone();
         self.label_pages = vm.label_pages.clone();
@@ -526,6 +569,28 @@ impl IncrementalEngine {
         self.color_palette = vm.color_palette.clone();
         self.graphics_paths = vm.graphics_paths.clone();
         self.hyperref_cfg = vm.hyperref_cfg.clone();
+        self.algo_cfg = vm.algo_cfg.clone();
+        self.toc_entries = resolved_pass2_toc;
+        self.has_table_of_contents = vm.has_table_of_contents;
+        self.has_chapters = vm.has_chapters;
+
+        // If rendering the TOC on Pass 2 pushed subsequent sections onto later pages, run one
+        // stabilization pass so TOC page numbers match final pages 100%!
+        if allow_pass3 && vm.run_stop().is_none() && toc_pages_shifted {
+            self.macros = base_macros.clone();
+            if self.fonts.slots().len() != post_begin_doc_slots_len {
+                self.fonts = base_fonts.clone();
+            }
+            return self.compile_cold_second_pass(
+                source,
+                vfs,
+                outer_clock,
+                base_macros,
+                base_fonts,
+                post_begin_doc_slots_len,
+                false,
+            );
+        }
         let memo_reused = stomach.memo_hits;
         let diagnostics = vm.diagnostics.clone();
         let approximation_count = vm.approximation_count;
@@ -664,6 +729,10 @@ impl IncrementalEngine {
         vm.color_palette = self.color_palette.clone();
         vm.graphics_paths = self.graphics_paths.clone();
         vm.hyperref_cfg = self.hyperref_cfg.clone();
+        vm.algo_cfg = self.algo_cfg.clone();
+        vm.toc_entries = self.toc_entries.clone();
+        vm.has_table_of_contents = self.has_table_of_contents;
+        vm.has_chapters = self.has_chapters;
         if cp.carryover.base_font_pt_sp > 0 {
             vm.base_font_pt = (cp.carryover.base_font_pt_sp as f64) / 65536.0;
         }
@@ -775,6 +844,8 @@ impl IncrementalEngine {
         let approximation_count = vm.approximation_count;
         let transcript = vm.transcript.clone();
         let new_inputs = vm.input_files.clone();
+        let vm_has_toc = vm.has_table_of_contents;
+        let vm_recorded_toc = vm.recorded_toc;
         // A changed \label value can change \ref text on pages that are not typeset again
         // (forward references, pages after a cutoff): recompile everything.
         let refs_changed = vm.labels.iter().any(|(k, v)| self.labels.get(k) != Some(v));
@@ -832,6 +903,28 @@ impl IncrementalEngine {
 
         let total_pages = updated_pages.len();
         let total_reused = resumed_after_page + pages_reused_after_cutoff;
+
+        // If the document has a `\tableofcontents`, verify whether any section was added,
+        // renamed, or shifted to a different page across `updated_pages`; if so, recompile cold
+        // so the TOC on page 1 stays 100% synchronized with `compile_cold`!
+        if self.has_table_of_contents || vm_has_toc {
+            let mut check_toc = self.toc_entries.clone();
+            resolve_toc_pages_from_shipped(&mut check_toc, &updated_pages);
+            let added_or_renamed = vm_recorded_toc.iter().any(|rec| {
+                !self
+                    .toc_entries
+                    .iter()
+                    .any(|old| old.dest == rec.dest && old.title == rec.title && old.level == rec.level)
+            });
+            if added_or_renamed || check_toc != self.toc_entries {
+                let upd = self.compile_cold(new_source, vfs);
+                for p in &self.pages {
+                    on_page_ready(p);
+                }
+                return upd;
+            }
+        }
+
         self.pages = updated_pages;
 
         let new_last_page = resumed_after_page + pages_recompiled;
@@ -1028,5 +1121,31 @@ pub(in crate::engine) fn shift_carryover_spans(co: &mut EngineCarryover, from: u
         .chain(p.pending_spanning_floats.iter_mut())
     {
         shift_vitem_spans(&mut f.vitems, from, byte_delta, line_delta);
+    }
+}
+
+/// Resolve each `TocEntry`'s exact 1-based printed page number (`ShippedPage.display_number`)
+/// from the shipped `Destination` anchors (`"sec:..."`) placed on section headings.
+pub(in crate::engine) fn resolve_toc_pages_from_shipped(
+    entries: &mut [TocEntry],
+    pages: &[ShippedPage],
+) {
+    if entries.is_empty() || pages.is_empty() {
+        return;
+    }
+    let mut dest_to_page: HashMap<&str, i32> = HashMap::new();
+    for page in pages {
+        for el in &page.elements {
+            if let LayoutElement::Destination { name, .. } = el {
+                if name.starts_with("sec:") {
+                    dest_to_page.entry(name.as_str()).or_insert(page.display_number);
+                }
+            }
+        }
+    }
+    for entry in entries.iter_mut() {
+        if let Some(&pg) = dest_to_page.get(entry.dest.as_str()) {
+            entry.page = pg;
+        }
     }
 }

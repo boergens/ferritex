@@ -14,4 +14,5 @@ mod references;
 mod registry;
 mod tables;
 mod text;
+mod toc_algo;
 mod verbatim;

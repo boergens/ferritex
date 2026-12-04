@@ -62,6 +62,8 @@ pub(in crate::engine) struct Pass1CpMeta {
     pub color_palette: Arc<ColorPalette>,
     pub graphics_paths: Vec<String>,
     pub hyperref_cfg: HyperrefConfig,
+    pub algo_cfg: AlgoPkgConfig,
+    pub has_chapters: bool,
     pub color_stacks: Vec<Vec<u32>>,
     pub glyph_to_unicode: Arc<HashMap<String, String>>,
     pub ximages: Vec<XImageRecord>,
@@ -136,6 +138,8 @@ impl Pass1MetaTracker {
             color_palette: Arc::clone(&self.color_palette),
             graphics_paths: vm.graphics_paths.clone(),
             hyperref_cfg: vm.hyperref_cfg.clone(),
+            algo_cfg: vm.algo_cfg.clone(),
+            has_chapters: vm.has_chapters,
             color_stacks: vm.color_stacks.clone(),
             glyph_to_unicode: Arc::clone(&self.glyph_to_unicode),
             ximages: vm.ximages.clone(),
@@ -159,6 +163,8 @@ struct VmSideState {
     color_palette: ColorPalette,
     graphics_paths: Vec<String>,
     hyperref_cfg: HyperrefConfig,
+    algo_cfg: AlgoPkgConfig,
+    has_chapters: bool,
     color_stacks: Vec<Vec<u32>>,
     glyph_to_unicode: HashMap<String, String>,
     ximages: Vec<XImageRecord>,
@@ -175,6 +181,8 @@ impl PartialEq for VmSideState {
             && self.color_palette == other.color_palette
             && self.graphics_paths == other.graphics_paths
             && self.hyperref_cfg == other.hyperref_cfg
+            && self.algo_cfg == other.algo_cfg
+            && self.has_chapters == other.has_chapters
             && self.color_stacks == other.color_stacks
             && self.glyph_to_unicode == other.glyph_to_unicode
             && self.ximages == other.ximages
@@ -196,6 +204,8 @@ impl VmSideState {
             color_palette: vm.color_palette.clone(),
             graphics_paths: vm.graphics_paths.clone(),
             hyperref_cfg: vm.hyperref_cfg.clone(),
+            algo_cfg: vm.algo_cfg.clone(),
+            has_chapters: vm.has_chapters,
             color_stacks: vm.color_stacks.clone(),
             glyph_to_unicode: vm.glyph_to_unicode.clone(),
             ximages: vm.ximages.clone(),
@@ -212,6 +222,8 @@ impl VmSideState {
             color_palette: (*meta.color_palette).clone(),
             graphics_paths: meta.graphics_paths.clone(),
             hyperref_cfg: meta.hyperref_cfg.clone(),
+            algo_cfg: meta.algo_cfg.clone(),
+            has_chapters: meta.has_chapters,
             color_stacks: meta.color_stacks.clone(),
             glyph_to_unicode: (*meta.glyph_to_unicode).clone(),
             ximages: meta.ximages.clone(),
@@ -229,6 +241,8 @@ impl VmSideState {
         vm.color_palette = self.color_palette.clone();
         vm.graphics_paths = self.graphics_paths.clone();
         vm.hyperref_cfg = self.hyperref_cfg.clone();
+        vm.algo_cfg = self.algo_cfg.clone();
+        vm.has_chapters = self.has_chapters;
         vm.color_stacks = self.color_stacks.clone();
         vm.glyph_to_unicode = self.glyph_to_unicode.clone();
         vm.ximages = self.ximages.clone();
@@ -706,6 +720,9 @@ struct SharedPass2Ctx<'a> {
     label_pages: &'a HashMap<String, i32>,
     citations: &'a HashMap<String, usize>,
     citation_labels: &'a HashMap<String, String>,
+    toc_entries: &'a [TocEntry],
+    has_table_of_contents: bool,
+    has_chapters: bool,
     label_history: &'a [(String, String)],
     kind_history: &'a [(String, String)],
     pass1_cps: &'a [Checkpoint<EngineCarryover>],
@@ -790,6 +807,9 @@ fn run_shard_worker(
     };
     vm.citations = ctx.citations.clone();
     vm.citation_labels = ctx.citation_labels.clone();
+    vm.toc_entries = ctx.toc_entries.to_vec();
+    vm.has_table_of_contents = ctx.has_table_of_contents;
+    vm.has_chapters = ctx.has_chapters;
 
     let mut in_document_now = false;
     let mut start_approx_count = 0usize;
@@ -1271,6 +1291,9 @@ impl IncrementalEngine {
             label_pages: &self.label_pages,
             citations: &self.citations,
             citation_labels: &self.citation_labels,
+            toc_entries: &self.toc_entries,
+            has_table_of_contents: self.has_table_of_contents,
+            has_chapters: self.has_chapters,
             label_history,
             kind_history,
             pass1_cps,
@@ -1567,6 +1590,8 @@ impl IncrementalEngine {
             vm.label_pages = cur_label_pages.clone();
             vm.citations = cur_citations.clone();
             vm.citation_labels = cur_citation_labels.clone();
+            vm.toc_entries = self.toc_entries.clone();
+            vm.has_table_of_contents = self.has_table_of_contents;
             if resume_cp.carryover.base_font_pt_sp > 0 {
                 vm.base_font_pt = (resume_cp.carryover.base_font_pt_sp as f64) / 65536.0;
             }
@@ -1827,6 +1852,18 @@ impl IncrementalEngine {
             }
         }
 
+        if self.has_table_of_contents {
+            let mut resolved_p2_toc = self.toc_entries.clone();
+            crate::engine::incremental::resolve_toc_pages_from_shipped(
+                &mut resolved_p2_toc,
+                &final_pages,
+            );
+            if resolved_p2_toc != self.toc_entries {
+                self.toc_entries = resolved_p2_toc;
+                return None;
+            }
+        }
+
         self.interner = cur_interner;
         self.macros = cur_macros;
         self.fonts = cur_fonts;
@@ -1839,6 +1876,8 @@ impl IncrementalEngine {
         self.color_palette = cur_side.color_palette;
         self.graphics_paths = cur_side.graphics_paths;
         self.hyperref_cfg = cur_side.hyperref_cfg;
+        self.algo_cfg = cur_side.algo_cfg;
+        self.has_chapters = cur_side.has_chapters;
         self.timeline = final_timeline;
         self.pages = final_pages;
 

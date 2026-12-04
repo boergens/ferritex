@@ -1047,8 +1047,10 @@ impl<'a> TexVm<'a> {
             "part" | "chapter" | "subparagraph" => {
                 self.in_hmode_hint = false;
                 let star = self.consume_optional_star();
-                let _ = self.try_read_bracket_tokens();
-                let title = self.read_braced_or_word_text();
+                let opt_short = self.try_read_bracket_tokens();
+                let title_toks = self.read_macro_arg();
+                let title_exp = self.expand_token_vec(title_toks.clone());
+                let title = self.tokens_to_plain_text(&title_exp);
                 let (level, number) = if name == "subparagraph" {
                     (3, None)
                 } else if star {
@@ -1067,6 +1069,21 @@ impl<'a> TexVm<'a> {
                     };
                     (1, Some(s))
                 };
+                if !star {
+                    let toc_lvl: i8 = match name.as_str() {
+                        "part" => -1,
+                        "chapter" => 0,
+                        _ => 5,
+                    };
+                    self.record_section_toc_entry(
+                        toc_lvl,
+                        number.as_deref(),
+                        opt_short,
+                        title_toks,
+                        &title,
+                        span,
+                    );
+                }
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::SectionHeading {
                     level,

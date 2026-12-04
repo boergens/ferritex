@@ -111,7 +111,6 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
-                self.emit_destination(sec_dest);
                 self.typeset_standalone_block(
                     &heading_str,
                     FontKey::styled(h_style, Scaled::from_pt_f64(normal_pt)),
@@ -122,6 +121,7 @@ impl StomachBuilder {
                     hyphen,
                     span,
                 );
+                self.emit_destination(sec_dest);
                 self.carryover.pending_vitems.push(VItem::Penalty(10_000));
                 self.push_vertical_glue(post_glue, false, span);
                 self.carryover.suppress_next_indent = cls_kind != 1;
@@ -165,7 +165,6 @@ impl StomachBuilder {
                         ),
                         span,
                     );
-                    self.emit_destination(sec_dest);
                     self.typeset_standalone_block(
                         &bm_title,
                         FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)),
@@ -176,6 +175,7 @@ impl StomachBuilder {
                         hyphen,
                         span,
                     );
+                    self.emit_destination(sec_dest);
                     self.carryover.pending_vitems.push(VItem::Penalty(10_000));
                     self.push_vertical_glue(
                         GlueSpec::fixed(Scaled::from_pt_f64(0.5 * bls)),
@@ -316,7 +316,6 @@ impl StomachBuilder {
                     Some(n) => format!("{n}\u{2003}{title}"),
                     None => title,
                 };
-                self.emit_destination(sec_dest);
                 self.typeset_standalone_block(
                     &heading_str,
                     FontKey::styled(FontStyle::Bold, pt(pt_sz)),
@@ -327,6 +326,7 @@ impl StomachBuilder {
                     hyphen,
                     span,
                 );
+                self.emit_destination(sec_dest);
                 self.carryover.pending_vitems.push(VItem::Penalty(10_000));
                 self.push_vertical_glue(post_glue, false, span);
                 self.carryover.suppress_next_indent = true;
@@ -378,7 +378,6 @@ impl StomachBuilder {
                 Some(n) => format!("{n}\u{2003}{title}"),
                 None => title,
             };
-            self.emit_destination(sec_dest);
             self.typeset_standalone_block(
                 &heading_str,
                 FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size)),
@@ -389,6 +388,7 @@ impl StomachBuilder {
                 hyphen,
                 span,
             );
+            self.emit_destination(sec_dest);
             self.carryover.pending_vitems.push(VItem::Penalty(10_000));
             self.push_vertical_glue(post_glue, false, span);
             self.carryover.suppress_next_indent = true;
@@ -642,6 +642,1047 @@ impl StomachBuilder {
                 width: labelsep,
                 explicit: true,
             });
+        }
+    }
+
+    /// Layout `\tableofcontents` matching LaTeX's `article.cls` / `report.cls` (`l@part`,
+    /// `l@chapter`, `l@section`, `\@dottedtocline` with grid-aligned `\leaders` dots and
+    /// `\@pnumwidth` right-aligned page numbers).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn layout_table_of_contents(
+        &mut self,
+        heading: String,
+        entries: &[ferritex_vm::TocEntry],
+        has_chapters: bool,
+        hyperref_enabled: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        self.layout_section_heading(1, None, heading, false, eqtb, fonts, hyphen, span);
+        if entries.is_empty() {
+            return;
+        }
+
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+        let (large_pt, large_bls) = latex_size_pt(class_pt, LatexSize::Large);
+        let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt));
+        let em = fonts.em_quad(rm_fk);
+        let em_f = |f: f64| Scaled::from_sp((em.sp() as f64 * f).round() as i32);
+
+        let pnum_w = em_f(1.55); // \@pnumwidth = 1.55em
+        let tocrmarg = em_f(2.55); // \@tocrmarg = 2.55em
+
+        // Leader dot box: `\hbox{$\m@th\mkern \@dotsep mu\hbox{.}\mkern \@dotsep mu$}` (\@dotsep = 4.5)
+        let sym_fk = FontKey::styled(FontStyle::MathSymbol, Scaled::from_pt_f64(normal_pt));
+        let mu_quad = fonts.em_quad(sym_fk);
+        let dot_kern = Scaled::round_xn_over_d(mu_quad.sp(), 45, 180);
+        let dot_glyph = fonts.glyph(rm_fk, b'.');
+        let lead_w = (dot_kern + dot_glyph.width + dot_kern).max(Scaled::from_pt_int(4));
+
+        let avail_w = (eqtb.dimen(DimenReg::HSIZE)
+            - self.carryover.left_margin_extra
+            - self.carryover.right_margin_extra)
+            .max(Scaled::from_pt_int(100));
+        let color = eqtb.color_rgba();
+
+        for entry in entries {
+            let (is_major_bold, use_addvspace, vspace_above, left_indent, num_box_w, pt_sz, bls_sz) =
+                if entry.level <= -1 {
+                    (
+                        true,
+                        true,
+                        GlueSpec::new(em_f(2.25), Scaled::ONE_PT, Scaled::ZERO),
+                        Scaled::ZERO,
+                        em_f(3.0),
+                        large_pt,
+                        large_bls,
+                    )
+                } else if has_chapters {
+                    match entry.level {
+                        0 => (
+                            true,
+                            false,
+                            GlueSpec::new(em_f(1.0), Scaled::ONE_PT, Scaled::ZERO),
+                            Scaled::ZERO,
+                            em_f(1.5),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        1 => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(1.5),
+                            em_f(2.3),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        2 => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(3.8),
+                            em_f(3.2),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        _ => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(7.0),
+                            em_f(4.1),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                    }
+                } else {
+                    match entry.level {
+                        l if l <= 1 => (
+                            true,
+                            true,
+                            GlueSpec::new(em_f(1.0), Scaled::ONE_PT, Scaled::ZERO),
+                            Scaled::ZERO,
+                            em_f(1.5),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        2 => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(1.5),
+                            em_f(2.3),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        3 => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(3.8),
+                            em_f(3.2),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        4 => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(7.0),
+                            em_f(4.1),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                        _ => (
+                            false,
+                            false,
+                            GlueSpec::new(Scaled::ZERO, Scaled::from_pt_f64(0.2), Scaled::ZERO),
+                            em_f(10.0),
+                            em_f(5.0),
+                            normal_pt,
+                            normal_bls,
+                        ),
+                    }
+                };
+
+            if use_addvspace {
+                self.addvspace(vspace_above, span);
+            } else if vspace_above.width.sp() != 0 || vspace_above.stretch.sp() != 0 {
+                self.push_vertical_glue(vspace_above, true, span);
+            }
+
+            let entry_style = if is_major_bold {
+                FontStyle::Bold
+            } else {
+                FontStyle::Roman
+            };
+            let entry_fk = FontKey::styled(entry_style, Scaled::from_pt_f64(pt_sz));
+            let pnum_fk = if is_major_bold {
+                entry_fk
+            } else {
+                FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt))
+            };
+
+            let num_box_opt = entry
+                .number
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|n_str| self.text_box(n_str, entry_fk, color, span, fonts));
+            let eff_num_w = if let Some(ref nb) = num_box_opt {
+                num_box_w.max(nb.width + Scaled::from_pt_f64(4.0))
+            } else {
+                Scaled::ZERO
+            };
+            let title_left = left_indent + eff_num_w;
+            let right_marg = if is_major_bold { pnum_w } else { tocrmarg };
+
+            let saved_hlist = core::mem::take(&mut self.hlist);
+            let saved_run = core::mem::take(&mut self.char_run);
+            let saved_run_font = self.char_run_font;
+            if !entry.rich_title.is_empty() {
+                self.push_rich_inlines_to_current_hlist(
+                    &entry.rich_title,
+                    entry_fk,
+                    false,
+                    false,
+                    avail_w,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.flush_char_run(fonts);
+            } else {
+                typeset_text_hitems(
+                    &mut self.hlist,
+                    &entry.title,
+                    entry_fk,
+                    color,
+                    span,
+                    fonts,
+                    true,
+                    Some(&*eqtb),
+                );
+            }
+            let title_hitems = core::mem::take(&mut self.hlist);
+            self.hlist = saved_hlist;
+            self.char_run = saved_run;
+            self.char_run_font = saved_run_font;
+
+            let par_params = ParagraphParams {
+                hsize: avail_w,
+                left_margin: title_left,
+                right_margin: right_marg.min((avail_w - title_left - Scaled::from_pt_int(24)).max(Scaled::ZERO)),
+                first_line_indent: Scaled::ZERO,
+                pretolerance: 200,
+                tolerance: 1000,
+                emergency_stretch: Scaled::from_pt_int(20),
+                line_penalty: 10,
+                hyphen_penalty: 500,
+                left_hyphen_min: 2,
+                right_hyphen_min: 3,
+                centered: false,
+                ..ParagraphParams::default()
+            };
+            let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+            eqtb.set_skip(
+                SkipReg::BASELINESKIP,
+                GlueSpec::fixed(Scaled::from_pt_f64(bls_sz)),
+                false,
+            );
+            let mut broken = break_paragraph_with_eqtb(
+                &title_hitems,
+                &par_params,
+                Some(hyphen),
+                Some(fonts),
+                Some(eqtb),
+            );
+            for bl in &mut broken {
+                let lo = bl.left_offset;
+                if lo.sp() != 0 {
+                    for el in &mut bl.elements {
+                        Self::shift_el_x(el, lo);
+                    }
+                }
+                bl.left_offset = self.carryover.left_margin_extra;
+            }
+            if broken.is_empty() {
+                broken.push(BrokenLine {
+                    width: avail_w,
+                    height: Scaled::from_pt_f64(pt_sz * 0.7),
+                    depth: Scaled::from_pt_f64(pt_sz * 0.2),
+                    left_offset: self.carryover.left_margin_extra,
+                    elements: Vec::new(),
+                    vadjusts: Vec::new(),
+                    footnotes: Vec::new(),
+                    span,
+                });
+            }
+
+            if let Some(ref nb) = num_box_opt {
+                let mut prefix_els = Vec::with_capacity(nb.elements.len() + broken[0].elements.len());
+                blit_box(&mut prefix_els, nb, left_indent, Scaled::ZERO);
+                prefix_els.append(&mut broken[0].elements);
+                broken[0].elements = prefix_els;
+                broken[0].height = broken[0].height.max(nb.height);
+                broken[0].depth = broken[0].depth.max(nb.depth);
+            }
+
+            let last_idx = broken.len() - 1;
+            let title_end_x = broken[last_idx]
+                .elements
+                .iter()
+                .map(|el| match el {
+                    LayoutElement::GlyphRun { x, width, .. }
+                    | LayoutElement::Rule { x, width, .. }
+                    | LayoutElement::Image { x, width, .. }
+                    | LayoutElement::VectorGraphic { x, width, .. } => *x + *width,
+                    _ => title_left,
+                })
+                .max()
+                .unwrap_or(title_left);
+
+            if !is_major_bold {
+                let leader_start = title_end_x;
+                let leader_end = avail_w - pnum_w;
+                if leader_end > leader_start {
+                    let lw = lead_w.sp();
+                    let k_first = (leader_start.sp() + lw - 1).div_euclid(lw);
+                    let k_last = leader_end.sp().div_euclid(lw) - 1;
+                    for k in k_first..=k_last {
+                        let dot_x = Scaled::from_sp(k * lw) + dot_kern;
+                        broken[last_idx].elements.push(LayoutElement::GlyphRun {
+                            x: dot_x,
+                            baseline_y: Scaled::ZERO,
+                            text: String::from("."),
+                            font: rm_fk,
+                            width: dot_glyph.width,
+                            color_rgba: color,
+                            span,
+                        });
+                    }
+                }
+            }
+
+            let pg_s = entry.page.to_string();
+            let pg_box = self.text_box(&pg_s, pnum_fk, color, span, fonts);
+            let pg_x = (avail_w - pg_box.width).max(title_end_x + Scaled::from_pt_f64(4.0));
+            blit_box(&mut broken[last_idx].elements, &pg_box, pg_x, Scaled::ZERO);
+            broken[last_idx].height = broken[last_idx].height.max(pg_box.height);
+            broken[last_idx].depth = broken[last_idx].depth.max(pg_box.depth);
+
+            if hyperref_enabled {
+                for (li, bl) in broken.iter_mut().enumerate() {
+                    let lx = if li == 0 { left_indent } else { title_left };
+                    let rx = if li == last_idx {
+                        title_end_x
+                    } else {
+                        avail_w - right_marg
+                    };
+                    let lw = (rx - lx).max(Scaled::from_pt_int(6));
+                    bl.elements.push(LayoutElement::LinkAnnotation {
+                        x: lx,
+                        top_y: -bl.height,
+                        width: lw,
+                        height: bl.height + bl.depth,
+                        target: LinkTarget::InternalDest(entry.dest.clone()),
+                        border_rgba: None,
+                        span,
+                    });
+                }
+            }
+
+            for mut bl in broken {
+                bl.left_offset = self.carryover.left_margin_extra;
+                self.append_line_to_vlist(bl, eqtb);
+            }
+            eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+            self.try_ship_pages(eqtb, fonts, false);
+        }
+        self.carryover.suppress_next_indent = true;
+    }
+
+    /// Layout `algorithm2e`, `algpseudocode`, and `algorithmic` blocks with Knuth–Plass line
+    /// wrapping, customizable headers (`\algorithmicrequire`), `algorithm2e` ruled/boxed/vlined
+    /// rules, right-aligned comments, and embedded display equations.
+    pub(in crate::engine) fn layout_algorithmic_block(
+        &mut self,
+        lines: &[ferritex_vm::AlgorithmicLine],
+        meta: Option<&ferritex_vm::AlgoBlockMeta>,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        use ferritex_vm::{Algo2eStyle, AlgoDisplayRow};
+        self.flush_paragraph(eqtb, fonts, hyphen);
+
+        let avail_w = (eqtb.dimen(DimenReg::HSIZE)
+            - self.carryover.left_margin_extra
+            - self.carryover.right_margin_extra)
+            .max(Scaled::from_pt_int(80));
+        let color = eqtb.color_rgba();
+
+        let is_algo2e = meta.is_some_and(|m| m.is_algo2e);
+        let algo2e_style = meta.map_or(Algo2eStyle::Plain, |m| m.style);
+        let is_boxed = is_algo2e && matches!(algo2e_style, Algo2eStyle::Boxed | Algo2eStyle::BoxRuled);
+        let box_pad = if is_boxed {
+            Scaled::from_pt_f64(4.0)
+        } else {
+            Scaled::ZERO
+        };
+        let inner_w = (avail_w - box_pad - box_pad).max(Scaled::from_pt_int(60));
+
+        if let Some(m) = meta {
+            for dest in &m.destinations {
+                self.emit_destination(dest.clone());
+            }
+        }
+
+        let is_empty_state = |l: &ferritex_vm::AlgorithmicLine| {
+            l.line_number.is_some()
+                && l.keyword_prefix.is_none()
+                && l.keyword_suffix.is_none()
+                && l.rich_comment.is_empty()
+                && l.comment.is_none()
+                && l.display_math.is_none()
+                && l.rich_body.is_empty()
+                && l.body.segments.iter().all(|s| match s {
+                    TableCellSegment::Text { text, .. } => text.trim().is_empty(),
+                    _ => false,
+                })
+        };
+
+        let mut filtered_lines = Vec::with_capacity(lines.len());
+        let mut seq_num = 0u32;
+        for (idx, l) in lines.iter().enumerate() {
+            if is_empty_state(l)
+                && lines
+                    .get(idx + 1)
+                    .is_some_and(|nx| nx.line_number.is_some() && nx.keyword_prefix.is_some())
+            {
+                continue;
+            }
+            let mut cloned = l.clone();
+            if cloned.line_number.is_some() {
+                seq_num += 1;
+                cloned.line_number = Some(seq_num);
+            }
+            filtered_lines.push(cloned);
+        }
+
+        let body_sz = eqtb.font().size_sp.max(Scaled::from_pt_f64(7.0));
+        let body_bls = Scaled::from_sp((body_sz.sp() as f64 * 1.22).round() as i32);
+        let rm_fk = FontKey::styled(FontStyle::Roman, body_sz);
+        let kw_fk = FontKey::styled(FontStyle::Bold, body_sz);
+        let em = fonts.em_quad(rm_fk);
+
+        let has_numbers = filtered_lines.iter().any(|l| l.line_number.is_some());
+        let gutter_w = if has_numbers {
+            if is_algo2e {
+                Scaled::from_pt_f64(17.0)
+            } else {
+                Scaled::from_sp((em.sp() as f64 * 1.7).round() as i32)
+            }
+        } else {
+            Scaled::ZERO
+        };
+
+        let indent_step = if is_algo2e {
+            Scaled::from_sp((em.sp() as f64 * 1.536).round() as i32)
+        } else {
+            meta.and_then(|m| m.indent_step_sp)
+                .unwrap_or_else(|| Scaled::from_sp((em.sp() as f64 * 1.5).round() as i32))
+        };
+        let vline_offset = Scaled::from_sp(em.sp() / 2); // 0.5em (`\skiprule` in algorithm2e)
+
+        let num_sz = Scaled::round_xn_over_d(body_sz.sp(), if is_algo2e { 750 } else { 800 }, 1000);
+        let num_fk = FontKey::styled(
+            if is_algo2e { FontStyle::Bold } else { FontStyle::Roman },
+            num_sz,
+        );
+        let cmt_sz = if is_algo2e {
+            Scaled::round_xn_over_d(body_sz.sp(), 850, 1000)
+        } else {
+            body_sz
+        };
+        let cmt_fk = FontKey::styled(
+            if is_algo2e { FontStyle::Typewriter } else { FontStyle::Roman },
+            cmt_sz,
+        );
+
+        let emit_hrule = |sb: &mut Self, h: Scaled, eqtb: &Eqtb| {
+            sb.carryover.pending_vitems.push(VItem::Rule {
+                width: avail_w,
+                height: h,
+                left_offset: sb.carryover.left_margin_extra,
+                color_rgba: eqtb.color_rgba(),
+                span,
+            });
+            sb.carryover.natural_height += h;
+            sb.carryover.has_boxes_on_page = true;
+            sb.carryover.prev_depth = IGNORE_DEPTH;
+        };
+
+        let emit_algo2e_caption = |sb: &mut Self, m: &ferritex_vm::AlgoBlockMeta, eqtb: &mut Eqtb| {
+            if m.caption_prefix.is_none() && m.caption_body.is_empty() {
+                return;
+            }
+            let class_pt = eqtb.count(CountReg::CLASS_PT);
+            let (cap_pt, cap_bls) = latex_size_pt(class_pt, LatexSize::Normal);
+            let cap_rm = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
+            let cap_bf = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt));
+
+            let saved_hlist = core::mem::take(&mut sb.hlist);
+            let saved_run = core::mem::take(&mut sb.char_run);
+            let saved_run_font = sb.char_run_font;
+            if let Some(ref pre) = m.caption_prefix {
+                typeset_text_hitems(
+                    &mut sb.hlist,
+                    pre,
+                    cap_bf,
+                    color,
+                    span,
+                    fonts,
+                    true,
+                    Some(&*eqtb),
+                );
+                if !m.caption_body.is_empty() {
+                    sb.hlist.push(HItem::Glue {
+                        spec: fonts.space_glue(cap_rm),
+                        span,
+                    });
+                }
+            }
+            if !m.caption_body.is_empty() {
+                sb.push_rich_inlines_to_current_hlist(
+                    &m.caption_body,
+                    cap_rm,
+                    false,
+                    false,
+                    inner_w,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                sb.flush_char_run(fonts);
+            }
+            let cap_items = core::mem::take(&mut sb.hlist);
+            sb.hlist = saved_hlist;
+            sb.char_run = saved_run;
+            sb.char_run_font = saved_run_font;
+
+            let cap_params = ParagraphParams {
+                hsize: inner_w,
+                left_margin: Scaled::ZERO,
+                right_margin: Scaled::ZERO,
+                first_line_indent: Scaled::ZERO,
+                pretolerance: 100,
+                tolerance: 600,
+                emergency_stretch: Scaled::from_pt_int(16),
+                line_penalty: 10,
+                hyphen_penalty: 50,
+                left_hyphen_min: 2,
+                right_hyphen_min: 3,
+                centered: false,
+                ..ParagraphParams::default()
+            };
+            let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+            eqtb.set_skip(
+                SkipReg::BASELINESKIP,
+                GlueSpec::fixed(Scaled::from_pt_f64(cap_bls)),
+                false,
+            );
+            let cap_lines = break_paragraph_with_eqtb(
+                &cap_items,
+                &cap_params,
+                Some(hyphen),
+                Some(fonts),
+                Some(eqtb),
+            );
+            for mut cl in cap_lines {
+                if box_pad.sp() > 0 {
+                    for el in &mut cl.elements {
+                        Self::shift_el_x(el, box_pad);
+                    }
+                }
+                cl.width = avail_w;
+                cl.left_offset = sb.carryover.left_margin_extra;
+                sb.append_line_to_vlist(cl, eqtb);
+            }
+            eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+        };
+
+        let box_start_vitem = self.carryover.pending_vitems.len();
+
+        if is_algo2e {
+            match algo2e_style {
+                Algo2eStyle::Ruled => {
+                    emit_hrule(self, Scaled::from_pt_f64(0.8), eqtb);
+                    if let Some(m) = meta {
+                        if m.caption_prefix.is_some() || !m.caption_body.is_empty() {
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                                false,
+                                span,
+                            );
+                            emit_algo2e_caption(self, m, eqtb);
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                                false,
+                                span,
+                            );
+                            emit_hrule(self, Scaled::from_pt_f64(0.8), eqtb);
+                        }
+                    }
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(2.5)), false, span);
+                }
+                Algo2eStyle::BoxRuled => {
+                    emit_hrule(self, Scaled::from_pt_f64(0.4), eqtb);
+                    if let Some(m) = meta {
+                        if m.caption_prefix.is_some() || !m.caption_body.is_empty() {
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                                false,
+                                span,
+                            );
+                            emit_algo2e_caption(self, m, eqtb);
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                                false,
+                                span,
+                            );
+                            emit_hrule(self, Scaled::from_pt_f64(0.4), eqtb);
+                        }
+                    }
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), false, span);
+                }
+                Algo2eStyle::Boxed => {
+                    emit_hrule(self, Scaled::from_pt_f64(0.4), eqtb);
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), false, span);
+                }
+                Algo2eStyle::Plain => {}
+            }
+        } else {
+            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(1.5)), false, span);
+        }
+
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(body_bls), false);
+
+        for alg_ln in &filtered_lines {
+            if alg_ln.extra_vspace_before.sp() > 0 {
+                self.push_vertical_glue(GlueSpec::fixed(alg_ln.extra_vspace_before), false, span);
+            }
+
+            let cur_x = if alg_ln.flush_left_header {
+                box_pad
+            } else {
+                box_pad + gutter_w + Scaled::from_sp(indent_step.sp() * (alg_ln.indent_level as i32))
+            };
+
+            let saved_hlist = core::mem::take(&mut self.hlist);
+            let saved_run = core::mem::take(&mut self.char_run);
+            let saved_run_font = self.char_run_font;
+
+            let mut kw_hang_extra = Scaled::ZERO;
+            if let Some(ref pre_kw) = alg_ln.keyword_prefix {
+                let trimmed_pre = pre_kw.trim_end();
+                let kb = self.text_box(trimmed_pre, kw_fk, color, span, fonts);
+                let space_tail = if pre_kw.ends_with(' ') {
+                    fonts.space_glue(rm_fk).width
+                } else {
+                    Scaled::ZERO
+                };
+                if alg_ln.flush_left_header {
+                    kw_hang_extra = kb.width + space_tail;
+                }
+                self.hlist.push(HItem::Box(kb));
+                if space_tail.sp() > 0 {
+                    self.hlist.push(HItem::Glue {
+                        spec: GlueSpec::fixed(space_tail),
+                        span,
+                    });
+                }
+            }
+
+            if !alg_ln.rich_body.is_empty() {
+                self.push_rich_inlines_to_current_hlist(
+                    &alg_ln.rich_body,
+                    rm_fk,
+                    false,
+                    false,
+                    inner_w,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.flush_char_run(fonts);
+            } else if !alg_ln.body.segments.is_empty() {
+                let bb = self.measure_table_cell(&alg_ln.body, body_sz, color, fonts, span);
+                self.hlist.push(HItem::Box(bb));
+            }
+
+            if let Some(ref suf_kw) = alg_ln.keyword_suffix {
+                if suf_kw.starts_with(' ') {
+                    self.hlist.push(HItem::Glue {
+                        spec: fonts.space_glue(rm_fk),
+                        span,
+                    });
+                }
+                let kb = self.text_box(suf_kw.trim_start(), kw_fk, color, span, fonts);
+                self.hlist.push(HItem::Box(kb));
+            }
+
+            let stmt_hitems = core::mem::take(&mut self.hlist);
+            self.hlist = saved_hlist;
+            self.char_run = saved_run;
+            self.char_run_font = saved_run_font;
+
+            let hang_left = (cur_x + kw_hang_extra)
+                .min((avail_w - box_pad - Scaled::from_pt_int(28)).max(cur_x));
+            let first_ind = cur_x - hang_left;
+
+            let mut stmt_lines = if stmt_hitems.is_empty() {
+                Vec::new()
+            } else {
+                let l_params = ParagraphParams {
+                    hsize: avail_w - box_pad,
+                    left_margin: hang_left,
+                    right_margin: Scaled::ZERO,
+                    first_line_indent: first_ind,
+                    pretolerance: 200,
+                    tolerance: 1200,
+                    emergency_stretch: Scaled::from_pt_int(24),
+                    line_penalty: 10,
+                    hyphen_penalty: 50,
+                    left_hyphen_min: 2,
+                    right_hyphen_min: 3,
+                    centered: false,
+                    ..ParagraphParams::default()
+                };
+                let mut brk = break_paragraph_with_eqtb(
+                    &stmt_hitems,
+                    &l_params,
+                    Some(hyphen),
+                    Some(fonts),
+                    Some(eqtb),
+                );
+                for bl in &mut brk {
+                    let lo = bl.left_offset;
+                    if lo.sp() != 0 {
+                        for el in &mut bl.elements {
+                            Self::shift_el_x(el, lo);
+                        }
+                    }
+                    bl.left_offset = self.carryover.left_margin_extra;
+                }
+                brk
+            };
+
+            if stmt_lines.is_empty() && alg_ln.display_math.is_none() && !alg_ln.rich_comment.is_empty() {
+                stmt_lines.push(BrokenLine {
+                    width: avail_w,
+                    height: Scaled::from_sp((body_sz.sp() as f64 * 0.72).round() as i32),
+                    depth: Scaled::from_sp((body_sz.sp() as f64 * 0.22).round() as i32),
+                    left_offset: self.carryover.left_margin_extra,
+                    elements: Vec::new(),
+                    vadjusts: Vec::new(),
+                    footnotes: Vec::new(),
+                    span,
+                });
+            }
+
+            if let Some(n) = alg_ln.line_number {
+                if !stmt_lines.is_empty() {
+                    let ns = if is_algo2e {
+                        format!("{n}")
+                    } else {
+                        format!("{n}:")
+                    };
+                    let nb = self.text_box(&ns, num_fk, color, span, fonts);
+                    let gap = if is_algo2e {
+                        Scaled::from_pt_f64(5.5)
+                    } else {
+                        Scaled::from_pt_f64(5.0)
+                    };
+                    let nx = (box_pad + gutter_w - gap - nb.width).max(box_pad);
+                    let mut prefix_els =
+                        Vec::with_capacity(nb.elements.len() + stmt_lines[0].elements.len());
+                    blit_box(&mut prefix_els, &nb, nx, Scaled::ZERO);
+                    prefix_els.append(&mut stmt_lines[0].elements);
+                    stmt_lines[0].elements = prefix_els;
+                }
+            }
+
+            if !alg_ln.rich_comment.is_empty() && !stmt_lines.is_empty() {
+                let saved_hlist = core::mem::take(&mut self.hlist);
+                let saved_run = core::mem::take(&mut self.char_run);
+                let saved_run_font = self.char_run_font;
+                let marker = if alg_ln.slash_comment {
+                    self.text_box("// ", cmt_fk, color, span, fonts)
+                } else {
+                    self.make_marker_box("\u{25b7} ", cmt_fk, color, span, fonts)
+                };
+                self.hlist.push(HItem::Box(marker));
+                self.push_rich_inlines_to_current_hlist(
+                    &alg_ln.rich_comment,
+                    cmt_fk,
+                    false,
+                    true,
+                    inner_w,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.flush_char_run(fonts);
+                let cmt_items = core::mem::take(&mut self.hlist);
+                self.hlist = saved_hlist;
+                self.char_run = saved_run;
+                self.char_run_font = saved_run_font;
+
+                let cmt_box = pack_hitems_natural(cmt_items, span);
+                let last_li = stmt_lines.len() - 1;
+                let code_end_x = stmt_lines[last_li]
+                    .elements
+                    .iter()
+                    .fold(cur_x, |acc, el| match el {
+                        LayoutElement::GlyphRun { x, width, .. }
+                        | LayoutElement::Rule { x, width, .. } => acc.max(*x + *width),
+                        _ => acc,
+                    });
+                let target_cmt_x = avail_w - box_pad - cmt_box.width;
+                if target_cmt_x >= code_end_x + Scaled::from_pt_f64(6.0) {
+                    blit_box(
+                        &mut stmt_lines[last_li].elements,
+                        &cmt_box,
+                        target_cmt_x,
+                        Scaled::ZERO,
+                    );
+                } else {
+                    let mut cmt_line = BrokenLine {
+                        width: avail_w,
+                        height: cmt_box.height.max(Scaled::from_pt_f64(7.0)),
+                        depth: cmt_box.depth.max(Scaled::from_pt_f64(2.2)),
+                        left_offset: self.carryover.left_margin_extra,
+                        elements: Vec::new(),
+                        vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
+                        span,
+                    };
+                    let cx = target_cmt_x.max(cur_x);
+                    blit_box(&mut cmt_line.elements, &cmt_box, cx, Scaled::ZERO);
+                    stmt_lines.push(cmt_line);
+                }
+            }
+
+            let has_dm = alg_ln.display_math.is_some();
+            let n_stmt = stmt_lines.len();
+            for (s_idx, mut sl) in stmt_lines.into_iter().enumerate() {
+                sl.width = avail_w;
+                sl.height = sl.height.max(Scaled::from_sp((body_sz.sp() as f64 * 0.72).round() as i32));
+                sl.depth = sl.depth.max(Scaled::from_sp((body_sz.sp() as f64 * 0.25).round() as i32));
+                let is_very_last_of_line = (s_idx + 1 == n_stmt) && !has_dm;
+                Self::draw_algo_vlines_and_frame(
+                    &mut sl,
+                    &alg_ln.vline_levels,
+                    if is_very_last_of_line {
+                        &alg_ln.vline_end_ticks
+                    } else {
+                        &[]
+                    },
+                    box_pad,
+                    gutter_w,
+                    indent_step,
+                    vline_offset,
+                    is_boxed,
+                    avail_w,
+                    body_bls,
+                    color,
+                    span,
+                );
+                sl.left_offset = self.carryover.left_margin_extra;
+                self.append_line_to_vlist(sl, eqtb);
+            }
+
+            if let Some(AlgoDisplayRow::Math {
+                ref rows,
+                kind,
+                ref env,
+                color_rgba: dm_col,
+                span: dm_span,
+            }) = alg_ln.display_math
+            {
+                let disp_w = (avail_w - box_pad - cur_x).max(Scaled::from_pt_int(40));
+                let dc = DisplayContext {
+                    pre_display_size: -Scaled::MAX_DIMEN,
+                    display_width: disp_w,
+                    display_indent: cur_x,
+                    above_skip: GlueSpec::ZERO,
+                    below_skip: GlueSpec::ZERO,
+                    above_short_skip: GlueSpec::ZERO,
+                    below_short_skip: GlueSpec::ZERO,
+                    baselineskip: body_bls,
+                    pre_display_penalty: 0,
+                    post_display_penalty: 0,
+                    tag_font: rm_fk,
+                };
+                let pieces = layout_display(rows, kind, env, &dc, dm_col, fonts, dm_span);
+                let math_lines: Vec<(Vec<LayoutElement>, Scaled, Scaled)> = pieces
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        DisplayPiece::Line {
+                            elements,
+                            height,
+                            depth,
+                            ..
+                        } => Some((elements, height, depth)),
+                        _ => None,
+                    })
+                    .collect();
+                let n_mb = math_lines.len();
+                for (m_idx, (elements, mh, md)) in math_lines.into_iter().enumerate() {
+                    let mut mline = BrokenLine {
+                        width: avail_w,
+                        height: mh + Scaled::from_pt_f64(2.5),
+                        depth: md + Scaled::from_pt_f64(2.5),
+                        left_offset: self.carryover.left_margin_extra,
+                        elements,
+                        vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
+                        span: dm_span,
+                    };
+                    Self::draw_algo_vlines_and_frame(
+                        &mut mline,
+                        &alg_ln.vline_levels,
+                        if m_idx + 1 == n_mb {
+                            &alg_ln.vline_end_ticks
+                        } else {
+                            &[]
+                        },
+                        box_pad,
+                        gutter_w,
+                        indent_step,
+                        vline_offset,
+                        is_boxed,
+                        avail_w,
+                        body_bls,
+                        color,
+                        dm_span,
+                    );
+                    self.append_line_to_vlist(mline, eqtb);
+                }
+            }
+        }
+
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+
+        if is_algo2e {
+            match algo2e_style {
+                Algo2eStyle::Ruled => {
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(2.5)), false, span);
+                    emit_hrule(self, Scaled::from_pt_f64(0.8), eqtb);
+                }
+                Algo2eStyle::Boxed => {
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), false, span);
+                    emit_hrule(self, Scaled::from_pt_f64(0.4), eqtb);
+                    if let Some(m) = meta {
+                        if m.caption_prefix.is_some() || !m.caption_body.is_empty() {
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(4.0)),
+                                false,
+                                span,
+                            );
+                            emit_algo2e_caption(self, m, eqtb);
+                        }
+                    }
+                }
+                Algo2eStyle::BoxRuled => {
+                    self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(3.0)), false, span);
+                    emit_hrule(self, Scaled::from_pt_f64(0.4), eqtb);
+                }
+                Algo2eStyle::Plain => {
+                    if let Some(m) = meta {
+                        if m.caption_prefix.is_some() || !m.caption_body.is_empty() {
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(4.0)),
+                                false,
+                                span,
+                            );
+                            emit_algo2e_caption(self, m, eqtb);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(1.5)), false, span);
+        }
+
+        let _ = box_start_vitem;
+        self.carryover.suppress_next_indent = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_algo_vlines_and_frame(
+        line: &mut BrokenLine,
+        vline_levels: &[u8],
+        vline_end_ticks: &[u8],
+        box_pad: Scaled,
+        gutter_w: Scaled,
+        indent_step: Scaled,
+        vline_offset: Scaled,
+        is_boxed: bool,
+        avail_w: Scaled,
+        body_bls: Scaled,
+        color_rgba: u32,
+        span: SourceSpan,
+    ) {
+        let top_ext = line.height.max(Scaled::from_sp((body_bls.sp() * 3) / 4)) + Scaled::from_pt_f64(1.2);
+        let bot_ext = line.depth.max(Scaled::from_sp(body_bls.sp() / 4)) + Scaled::from_pt_f64(1.2);
+        let rule_th = Scaled::from_pt_f64(0.4);
+        let tick_w = Scaled::from_pt_f64(3.8);
+
+        for &lvl in vline_levels {
+            let gx = box_pad
+                + gutter_w
+                + Scaled::from_sp(indent_step.sp() * (lvl as i32))
+                + vline_offset;
+            let has_tick = vline_end_ticks.contains(&lvl);
+            let r_bot = if has_tick { line.depth } else { bot_ext };
+            line.elements.push(LayoutElement::Rule {
+                x: gx,
+                top_y: -top_ext,
+                width: rule_th,
+                height: top_ext + r_bot,
+                color_rgba,
+                span,
+            });
+            if has_tick {
+                line.elements.push(LayoutElement::Rule {
+                    x: gx,
+                    top_y: line.depth - rule_th,
+                    width: tick_w,
+                    height: rule_th,
+                    color_rgba,
+                    span,
+                });
+            }
+        }
+
+        if is_boxed {
+            line.elements.push(LayoutElement::Rule {
+                x: Scaled::ZERO,
+                top_y: -top_ext - Scaled::from_pt_f64(2.0),
+                width: rule_th,
+                height: top_ext + bot_ext + Scaled::from_pt_f64(4.0),
+                color_rgba,
+                span,
+            });
+            line.elements.push(LayoutElement::Rule {
+                x: avail_w - rule_th,
+                top_y: -top_ext - Scaled::from_pt_f64(2.0),
+                width: rule_th,
+                height: top_ext + bot_ext + Scaled::from_pt_f64(4.0),
+                color_rgba,
+                span,
+            });
+        }
+    }
+    fn shift_el_x(el: &mut LayoutElement, dx: Scaled) {
+        match el {
+            LayoutElement::GlyphRun { x, .. }
+            | LayoutElement::Rule { x, .. }
+            | LayoutElement::Image { x, .. }
+            | LayoutElement::VectorGraphic { x, .. }
+            | LayoutElement::LinkAnnotation { x, .. }
+            | LayoutElement::Destination { x, .. } => *x += dx,
         }
     }
 

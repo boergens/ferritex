@@ -16,9 +16,10 @@ pub use md5::md5_uppercase_hex;
 pub use tikz::{compile_tikzpicture, CompiledTikzDiagram, TikzAnchor, TikzLabelSpec};
 pub use transcript::{Selector, Transcript, MAX_PRINT_LINE};
 pub use vm::{
-    is_known_primitive, max_primitive_id, AlgorithmicLine, BoxContext, BoxKind, BoxSpec,
+    is_known_primitive, max_primitive_id, Algo2eEndMode, Algo2eLineMode, Algo2eStyle,
+    AlgoBlockMeta, AlgoDisplayRow, AlgoPkgConfig, AlgorithmicLine, BoxContext, BoxKind, BoxSpec,
     BoxTransformSpec, ColAlign, ColBoundarySpec, ColKind, ColSpec, HyperrefConfig, JobDate,
     MultiRowSpec, MultiRowWidth, PartialRule, PrimId, Severity, StomachCommand, TableCell,
     TableCellMeta, TableCellSegment, TableRow, TableSpec, TableTargetWidth, TableVAlign, TexVm,
-    TheoremEnvSpec, VmDiagnostic, XImageRecord,
+    TheoremEnvSpec, TocEntry, VmDiagnostic, XImageRecord,
 };

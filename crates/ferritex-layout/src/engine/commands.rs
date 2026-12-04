@@ -840,7 +840,11 @@ impl StomachBuilder {
             StomachCommand::StartCaption { prefix, span } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
                 let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-                let is_algo = prefix.starts_with("Algorithm ");
+                let is_algo = prefix.starts_with("Algorithm ")
+                    || (!self.float_stack.is_empty()
+                        && !prefix.starts_with("Figure ")
+                        && !prefix.starts_with("Table ")
+                        && !prefix.starts_with('('));
                 let above_pt = if is_algo {
                     3.0
                 } else if self.carryover.has_boxes_on_page {
@@ -1442,169 +1446,29 @@ impl StomachBuilder {
                     self.try_ship_pages(eqtb, fonts, false);
                 }
             }
-            StomachCommand::AlgorithmicBlock { lines, span, .. } => {
-                self.flush_paragraph(eqtb, fonts, hyphen);
-                let avail_w = (eqtb.dimen(DimenReg::HSIZE)
-                    - self.carryover.left_margin_extra
-                    - self.carryover.right_margin_extra)
-                    .max(Scaled::from_pt_int(80));
-                // In algpseudocode.sty, `\State \Return expr` is one numbered line (`\Return` is inline);
-                // drop empty `\State` placeholders immediately preceding `\Return` (or another inline keyword)
-                // and renumber sequentially.
-                let is_empty_state = |l: &ferritex_vm::AlgorithmicLine| {
-                    l.line_number.is_some()
-                        && l.keyword_prefix.is_none()
-                        && l.keyword_suffix.is_none()
-                        && l.comment.is_none()
-                        && l.body.segments.iter().all(|s| match s {
-                            TableCellSegment::Text { text, .. } => text.trim().is_empty(),
-                            TableCellSegment::CellMeta(_) => true,
-                            _ => false,
-                        })
-                };
-                let mut filtered_lines = Vec::with_capacity(lines.len());
-                let mut seq_num = 0u32;
-                for (idx, l) in lines.iter().enumerate() {
-                    if is_empty_state(l)
-                        && lines
-                            .get(idx + 1)
-                            .is_some_and(|nx| nx.line_number.is_some() && nx.keyword_prefix.is_some())
-                    {
-                        continue;
-                    }
-                    let mut cloned = l.clone();
-                    if cloned.line_number.is_some() {
-                        seq_num += 1;
-                        cloned.line_number = Some(seq_num);
-                    }
-                    filtered_lines.push(cloned);
-                }
-                let has_numbers = filtered_lines.iter().any(|l| l.line_number.is_some());
-                let gutter_w = if has_numbers {
-                    Scaled::from_pt_f64(16.0)
-                } else {
-                    Scaled::from_pt_f64(2.0)
-                };
-                let body_sz = Scaled::from_pt_f64(9.0);
-                let num_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(7.8));
-                let kw_fk = FontKey::styled(FontStyle::Bold, body_sz);
-                let cmt_sz = Scaled::from_pt_f64(8.2);
-
-                for alg_ln in &filtered_lines {
-                    let mut elems = Vec::new();
-                    if let Some(n) = alg_ln.line_number {
-                        let ns = format!("{n}:");
-                        let nb = self.text_box(&ns, num_fk, 0x4755_69ff, span, fonts);
-                        let nx = (gutter_w - Scaled::from_pt_f64(3.5) - nb.width).max(Scaled::ZERO);
-                        blit_box(&mut elems, &nb, nx, Scaled::ZERO);
-                    }
-
-                    // Draw subtle scope indentation guides (`1..=indent_level`)
-                    for lvl in 0..(alg_ln.indent_level as i32) {
-                        let gx = gutter_w
-                            + Scaled::from_sp(Scaled::from_pt_f64(11.0).sp() * lvl)
-                            + Scaled::from_pt_f64(2.5);
-                        elems.push(LayoutElement::Rule {
-                            x: gx,
-                            top_y: -Scaled::from_pt_f64(8.2),
-                            width: Scaled::from_pt_f64(0.4),
-                            height: Scaled::from_pt_f64(11.2),
-                            color_rgba: 0xcbd5_e1ff,
-                            span,
-                        });
-                    }
-
-                    let mut cur_x = gutter_w
-                        + Scaled::from_sp(
-                            Scaled::from_pt_f64(11.0).sp() * (alg_ln.indent_level as i32),
-                        );
-                    let mut row_h = Scaled::from_pt_f64(8.0);
-                    let mut row_d = Scaled::from_pt_f64(2.8);
-
-                    if let Some(ref pre_kw) = alg_ln.keyword_prefix {
-                        let trimmed_pre = pre_kw.trim_end();
-                        let kb =
-                            self.text_box(trimmed_pre, kw_fk, eqtb.color_rgba(), span, fonts);
-                        let space_tail = if pre_kw.ends_with(' ') {
-                            fonts.space_glue(kw_fk).width
-                        } else {
-                            Scaled::ZERO
-                        };
-                        blit_box(&mut elems, &kb, cur_x, Scaled::ZERO);
-                        cur_x += kb.width + space_tail;
-                        row_h = row_h.max(kb.height);
-                    }
-
-                    if !alg_ln.body.segments.is_empty() {
-                        let bb = self.measure_table_cell(
-                            &alg_ln.body,
-                            body_sz,
-                            eqtb.color_rgba(),
-                            fonts,
-                            span,
-                        );
-                        row_h = row_h.max(bb.height);
-                        row_d = row_d.max(bb.depth);
-                        blit_box(&mut elems, &bb, cur_x, Scaled::ZERO);
-                        cur_x += bb.width;
-                    }
-
-                    if let Some(ref suf_kw) = alg_ln.keyword_suffix {
-                        let space_lead = if suf_kw.starts_with(' ') {
-                            fonts.space_glue(kw_fk).width
-                        } else {
-                            Scaled::ZERO
-                        };
-                        cur_x += space_lead;
-                        let kb = self.text_box(
-                            suf_kw.trim_start(),
-                            kw_fk,
-                            eqtb.color_rgba(),
-                            span,
-                            fonts,
-                        );
-                        blit_box(&mut elems, &kb, cur_x, Scaled::ZERO);
-                        cur_x += kb.width;
-                    }
-
-                    if let Some(ref cmt_cell) = alg_ln.comment {
-                        let tri = self.make_marker_box(
-                            "\u{25b7} ",
-                            FontKey::styled(FontStyle::Roman, cmt_sz),
-                            0x4755_69ff,
-                            span,
-                            fonts,
-                        );
-                        let cb =
-                            self.measure_table_cell(cmt_cell, cmt_sz, 0x4755_69ff, fonts, span);
-                        let cmt_total = tri.width + Scaled::from_pt_f64(2.0) + cb.width;
-                        let cmt_x = (avail_w - cmt_total).max(cur_x + Scaled::from_pt_f64(6.0));
-                        if cmt_x + cmt_total <= avail_w + Scaled::from_pt_f64(4.0) {
-                            blit_box(&mut elems, &tri, cmt_x, Scaled::ZERO);
-                            blit_box(
-                                &mut elems,
-                                &cb,
-                                cmt_x + tri.width + Scaled::from_pt_f64(2.0),
-                                Scaled::ZERO,
-                            );
-                        }
-                    }
-
-                    self.append_line_to_vlist(
-                        BrokenLine {
-                            width: avail_w,
-                            height: row_h,
-                            depth: row_d,
-                            left_offset: self.carryover.left_margin_extra,
-                            elements: elems,
-                            vadjusts: Vec::new(),
-                            footnotes: Vec::new(),
-                            span,
-                        },
-                        eqtb,
-                    );
-                }
-                self.carryover.suppress_next_indent = true;
+            StomachCommand::AlgorithmicBlock {
+                lines, meta, span, ..
+            } => {
+                self.layout_algorithmic_block(&lines, meta.as_ref(), eqtb, fonts, hyphen, span);
+            }
+            StomachCommand::TableOfContents {
+                heading,
+                entries,
+                has_chapters,
+                hyperref_enabled,
+                span,
+                ..
+            } => {
+                self.layout_table_of_contents(
+                    heading,
+                    &entries,
+                    has_chapters,
+                    hyperref_enabled,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
             }
             StomachCommand::BeginSubfigure { width, .. } => {
                 let target_w = if width.sp() > 0 {

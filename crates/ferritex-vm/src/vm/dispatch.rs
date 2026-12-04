@@ -399,14 +399,20 @@ impl<'a> TexVm<'a> {
                     })
                 }
             }
-            PrimId::Hfil | PrimId::Hss => Some(StomachCommand::HSkip {
-                glue: GlueSpec::hfil(),
-                span,
-            }),
-            PrimId::Hfill => Some(StomachCommand::HSkip {
-                glue: GlueSpec::hfill(),
-                span,
-            }),
+            PrimId::Hfil | PrimId::Hss => {
+                self.in_hmode_hint = true;
+                Some(StomachCommand::HSkip {
+                    glue: GlueSpec::hfil(),
+                    span,
+                })
+            }
+            PrimId::Hfill => {
+                self.in_hmode_hint = true;
+                Some(StomachCommand::HSkip {
+                    glue: GlueSpec::hfill(),
+                    span,
+                })
+            }
             PrimId::Quad => {
                 let q = self.fonts.em_quad(self.eqtb.font());
                 Some(StomachCommand::HSkip {
@@ -1876,31 +1882,50 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::AlgCall => {
-                let fn_name = self.read_braced_or_word_text();
+                let fn_toks = self.read_macro_arg();
+                let fn_exp = self.expand_token_vec(fn_toks);
+                let fn_name = self.tokens_to_plain_text(&fn_exp);
                 let args_toks = self.read_macro_arg();
+                let has_args = args_toks.iter().any(|t| {
+                    !matches!(
+                        t.kind,
+                        TokenKind::Char {
+                            cat: CatCode::Space,
+                            ..
+                        }
+                    )
+                });
                 let mut seq = Self::str_to_other_tokens(fn_name.trim(), span);
-                seq.push(Token::new(
-                    TokenKind::Char {
-                        ch: '(',
-                        cat: CatCode::Other,
-                    },
-                    span,
-                ));
-                seq.extend(args_toks);
-                seq.push(Token::new(
-                    TokenKind::Char {
-                        ch: ')',
-                        cat: CatCode::Other,
-                    },
-                    span,
-                ));
+                if has_args {
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '(',
+                            cat: CatCode::Other,
+                        },
+                        span,
+                    ));
+                    seq.extend(args_toks);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: ')',
+                            cat: CatCode::Other,
+                        },
+                        span,
+                    ));
+                }
                 self.push_tokens(seq);
                 None
             }
             PrimId::TextSc => {
-                let txt = self.read_braced_or_word_text();
-                self.approximate(span, "\\textsc: uppercase instead of small capitals");
-                self.push_tokens(Self::str_to_other_tokens(&txt.to_ascii_uppercase(), span));
+                let raw = self.read_macro_arg();
+                let exp = self.expand_token_vec(raw);
+                let txt = self.tokens_to_plain_text(&exp);
+                if self.bound_prim_name(cs_id) == "MakeUppercase" {
+                    self.push_tokens(Self::str_to_other_tokens(&txt.to_ascii_uppercase(), span));
+                } else {
+                    self.approximate(span, "\\textsc: uppercase instead of small capitals");
+                    self.push_smallcaps_str(&txt, span);
+                }
                 None
             }
             PrimId::PhysicsMathMacro => {
@@ -2093,19 +2118,24 @@ impl<'a> TexVm<'a> {
                         self.in_hmode_hint = true;
                         return None;
                     }
+                    "tableofcontents" => {
+                        return self.handle_tableofcontents(span);
+                    }
                     _ => {}
+                }
+                if self.handle_algo2e_global_style_cmd(name) {
+                    return None;
                 }
                 // The rest have no visible effect here (defaults, IEEEtran/ulem switches) or are
                 // approximations:
                 let approx = match name {
-                    "tableofcontents" | "listoffigures" | "listoftables" => "list not generated",
+                    "listoffigures" | "listoftables" => "list not generated",
                     "doublespacing" | "onehalfspacing" => "line spacing not changed",
                     "linenumbers" => "line numbers not printed",
                     "balance" | "flushend" => "last-page columns not balanced",
                     "frontmatter" | "mainmatter" | "backmatter" => "page numbering/clearing ignored",
                     "restoregeometry" => "ignored",
                     "ContinuedFloat" => "float counter still stepped",
-                    "LinesNumbered" | "SetAlgoLined" => "algorithm2e style ignored",
                     _ => "",
                 };
                 if !approx.is_empty() {
@@ -2140,6 +2170,10 @@ impl<'a> TexVm<'a> {
                     let toks = self.read_macro_arg();
                     arg = self.tokens_to_plain_text(&toks).trim().to_string();
                 }
+                if name == "RestyleAlgo" {
+                    self.apply_restyle_algo(&arg);
+                    return None;
+                }
                 // Legitimately invisible: \nocite (the .bbl lists the entries),
                 // \DeclareGraphicsExtensions, TikZ/pgfplots style sets (pictures are approximated
                 // where drawn), \selectlanguage{english}.
@@ -2154,7 +2188,7 @@ impl<'a> TexVm<'a> {
                     "todo" => "note dropped",
                     "allowdisplaybreaks" | "displaybreak" => "display page breaks not allowed",
                     "enlargethispage" => "page not enlarged",
-                    "floatstyle" | "restylefloat" | "RestyleAlgo" => "float style ignored",
+                    "floatstyle" | "restylefloat" => "float style ignored",
                     "urlstyle" => "URL font not changed",
                     "mathtoolsset" => "settings ignored",
                     "selectlanguage" if !arg.contains("english") => "language not switched",
@@ -2185,9 +2219,12 @@ impl<'a> TexVm<'a> {
                     }
                     return None;
                 }
+                if name == "addcontentsline" {
+                    return self.handle_addcontentsline(first, second, span);
+                }
                 if matches!(
                     name.as_str(),
-                    "DeclareGraphicsRule" | "addcontentsline" | "newfloat" | "crefname" | "Crefname"
+                    "DeclareGraphicsRule" | "newfloat" | "crefname" | "Crefname"
                 ) {
                     let _ = self.read_macro_arg();
                     if name == "newfloat" {
@@ -2387,7 +2424,12 @@ impl<'a> TexVm<'a> {
                 match name.as_str() {
                     "algnewcommand" | "algrenewcommand" => {
                         let _ = self.try_read_bracket_tokens();
-                        let newcmd_id = self.interner.intern("providecommand");
+                        let target_prim = if name == "algrenewcommand" {
+                            "renewcommand"
+                        } else {
+                            "providecommand"
+                        };
+                        let newcmd_id = self.interner.intern(target_prim);
                         return self.dispatch_primitive(PrimId::NewCommand, newcmd_id, span);
                     }
                     "algrenewcomment" => {
@@ -2398,9 +2440,25 @@ impl<'a> TexVm<'a> {
                         self.push_tex_snippet("\\par\\noindent ", span);
                     }
                     "floatname" => {
-                        let _ = self.read_braced_or_word_text();
-                        let _ = self.read_braced_or_word_text();
-                        self.approximate(span, "\\floatname: float name ignored");
+                        let ftype = self.read_braced_or_word_text();
+                        let fname = self.read_braced_or_word_text();
+                        let clean_type = ftype.trim();
+                        if !clean_type.is_empty() {
+                            let macro_cs = self.interner.intern(&format!("fname@{clean_type}"));
+                            let mid = self.macros.alloc(MacroDef {
+                                name: macro_cs,
+                                param_count: 0,
+                                prefix_tokens: Vec::new(),
+                                param_delimiters: Vec::new(),
+                                optional_default: None,
+                                long: false,
+                                outer: false,
+                                protected: false,
+                                body: Self::str_to_other_tokens(fname.trim(), span),
+                            });
+                            // Local (`false`) matching `float.sty`'s `\@namedef{fname@#1}{#2}`!
+                            self.eqtb.set_cs(macro_cs, CsBinding::Macro(mid), false);
+                        }
                     }
                     _ => {}
                 }

@@ -250,14 +250,95 @@ pub enum TableRow {
     SectionMark(LongtableSection),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlgoDisplayRow {
+    Math {
+        rows: Vec<DisplayRow>,
+        kind: DisplayKind,
+        env: Box<MathEnv>,
+        color_rgba: u32,
+        span: SourceSpan,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Algo2eStyle {
+    #[default]
+    Plain,
+    Ruled,
+    Boxed,
+    BoxRuled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Algo2eLineMode {
+    #[default]
+    NoLine,
+    Lined,
+    Vlined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Algo2eEndMode {
+    #[default]
+    ShortEnd,
+    LongEnd,
+    NoEnd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AlgoPkgConfig {
+    pub algo2e_loaded: bool,
+    pub algo2e_env_only: bool,
+    pub algo2e_style: Algo2eStyle,
+    pub algo2e_line_mode: Algo2eLineMode,
+    pub algo2e_end_mode: Algo2eEndMode,
+    pub algo2e_lines_numbered: bool,
+    pub algo2e_print_semicolon: bool,
+    pub alg_noend: bool,
+    pub alg_suppressed_ends: Vec<String>,
+    pub alg_custom_texts: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AlgoBlockMeta {
+    pub is_algo2e: bool,
+    pub style: Algo2eStyle,
+    pub caption_prefix: Option<String>,
+    pub caption_body: Vec<TitleInline>,
+    pub indent_step_sp: Option<Scaled>,
+    pub destinations: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TocEntry {
+    /// -1 = part, 0 = chapter, 1 = section, 2 = subsection, 3 = subsubsection, 4 = paragraph, 5 = subparagraph
+    pub level: i8,
+    pub number: Option<String>,
+    pub title: String,
+    pub rich_title: Vec<TitleInline>,
+    pub page: i32,
+    pub dest: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlgorithmicLine {
     pub line_number: Option<u32>,
     pub indent_level: u8,
+    pub vline_levels: Vec<u8>,
+    pub vline_end_ticks: Vec<u8>,
+    pub flush_left_header: bool,
     pub keyword_prefix: Option<String>,
+    pub rich_prefix: Vec<TitleInline>,
     pub body: TableCell,
+    pub rich_body: Vec<TitleInline>,
     pub keyword_suffix: Option<String>,
     pub comment: Option<TableCell>,
+    pub rich_comment: Vec<TitleInline>,
+    pub slash_comment: bool,
+    pub display_math: Option<AlgoDisplayRow>,
+    pub extra_vspace_before: Scaled,
+    pub labels: Vec<String>,
 }
 
 /// Font style of a rich inline text span inside `\title`, `\author`, or `\date`.
@@ -610,6 +691,16 @@ pub enum StomachCommand {
     },
     AlgorithmicBlock {
         lines: Vec<AlgorithmicLine>,
+        meta: Option<AlgoBlockMeta>,
+        span: SourceSpan,
+        safe_offset: u32,
+        line: u32,
+    },
+    TableOfContents {
+        heading: String,
+        entries: Vec<TocEntry>,
+        has_chapters: bool,
+        hyperref_enabled: bool,
         span: SourceSpan,
         safe_offset: u32,
         line: u32,

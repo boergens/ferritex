@@ -67,6 +67,7 @@ impl<'a> TexVm<'a> {
 
             let handled_geom =
                 self.apply_package_geometry(&pkg_lower, geom_opt_s, &mut switched_twocol, span);
+            self.apply_algo_package_options(&pkg_lower, opts.as_deref());
 
             if !handled_geom
                 && !Self::is_emulated_package(single_pkg)

@@ -1422,15 +1422,15 @@ impl<'a> TexVm<'a> {
                 self.title_text = self.read_braced_or_word_text();
             }
             "algrenewtext" => {
-                let _kw = self.read_macro_arg();
-                let _ = self.try_read_bracket_tokens();
-                let _txt = self.read_macro_arg();
-                self.approximate(span, "\\algrenewtext: algorithmic text customization ignored");
+                self.handle_algrenewtext();
             }
             "algnotext" => {
                 let _ = self.try_read_bracket_tokens();
-                let _kw = self.read_macro_arg();
-                self.approximate(span, "\\algnotext: algorithmic text customization ignored");
+                let kw = self.read_braced_or_word_text();
+                let clean = kw.trim().trim_start_matches('\\').to_ascii_lowercase();
+                if !clean.is_empty() && !self.algo_cfg.alg_suppressed_ends.contains(&clean) {
+                    self.algo_cfg.alg_suppressed_ends.push(clean);
+                }
             }
             "savesymbol" => {
                 let sname = self.read_braced_or_word_text();
@@ -2244,12 +2244,7 @@ impl<'a> TexVm<'a> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "algtext" => {
-                let star = self.consume_optional_star();
-                let _kw = self.read_macro_arg();
-                if !star && self.peek_is_begin_group() {
-                    let _ = self.read_macro_arg();
-                }
-                self.approximate(span, "\\algtext: algorithmic text customization ignored");
+                self.handle_algtext();
             }
             "nllabel" => {
                 let lbl_id = self.interner.intern("label");

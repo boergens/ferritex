@@ -7,8 +7,10 @@ impl<'a> TexVm<'a> {
     pub(in crate::vm) fn prim_section(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
         self.in_hmode_hint = false;
         let star = self.consume_optional_star();
-        let _ = self.try_read_bracket_tokens();
-        let title = self.read_braced_or_word_text();
+        let opt_short = self.try_read_bracket_tokens();
+        let title_toks = self.read_macro_arg();
+        let title_exp = self.expand_token_vec(title_toks.clone());
+        let title = self.tokens_to_plain_text(&title_exp);
         let in_appendix = self.eqtb.count(CountReg::APPENDIX_MODE) > 0;
         let fmt_sec_no = |n: i32| -> String {
             if in_appendix && n >= 1 {
@@ -77,6 +79,22 @@ impl<'a> TexVm<'a> {
             }
             _ => (3, None),
         };
+        if !star {
+            let toc_lvl: i8 = match prim {
+                PrimId::Section => 1,
+                PrimId::Subsection => 2,
+                PrimId::Subsubsection => 3,
+                _ => 4,
+            };
+            self.record_section_toc_entry(
+                toc_lvl,
+                number.as_deref(),
+                opt_short,
+                title_toks,
+                &title,
+                span,
+            );
+        }
         let (safe_offset, line) = self.current_safe_main_cursor();
         Some(StomachCommand::SectionHeading {
             level,
@@ -116,8 +134,13 @@ impl<'a> TexVm<'a> {
             self.eqtb.set_count(CountReg::ALGORITHM_NO, n, true);
             let s = self.format_counter_with_section("algorithm", n);
             self.last_ref_value = s.clone();
-            self.last_ref_kind = String::from("Algorithm");
-            format!("Algorithm {s}:")
+            let alg_name = self
+                .eval_macro_plain_if_defined("fname@algorithm")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| String::from("Algorithm"));
+            let clean_name = alg_name.trim();
+            self.last_ref_kind = clean_name.to_string();
+            format!("{clean_name} {s}:")
         } else if in_table {
             let n = self.eqtb.count(CountReg::TABLE_NO) + 1;
             self.eqtb.set_count(CountReg::TABLE_NO, n, true);

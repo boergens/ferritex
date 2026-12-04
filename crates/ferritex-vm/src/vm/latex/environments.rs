@@ -803,6 +803,14 @@ impl<'a> TexVm<'a> {
                         }
                     });
                 let spanning = env.ends_with('*');
+                if self.should_try_algo2e_env(&env) {
+                    if let Some(cmd) =
+                        self.try_parse_algo2e_float_env(&env, &placement_spec, spanning, span)
+                    {
+                        self.in_hmode_hint = false;
+                        return Some(cmd);
+                    }
+                }
                 if self.in_hmode_hint && !placement_spec.contains('H') {
                     self.env_stack.push(String::from("__ftx_float_hmode"));
                 }
@@ -822,10 +830,11 @@ impl<'a> TexVm<'a> {
                     .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<i32>().ok())
                     .map_or(false, |n| n > 0);
                 self.in_hmode_hint = false;
-                let lines = self.parse_algorithmic_env(numbered);
+                let (lines, meta) = self.parse_algorithmic_block(numbered, span);
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::AlgorithmicBlock {
                     lines,
+                    meta: Some(meta),
                     span,
                     safe_offset,
                     line,
