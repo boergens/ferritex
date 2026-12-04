@@ -172,6 +172,7 @@ pub(in crate::engine) fn hpack(items: Vec<HItem>, spec: BoxSpec, span: SourceSpa
         },
         is_vbox: false,
         text,
+        content: BoxContent::None,
     }
 }
 
@@ -253,6 +254,7 @@ pub(in crate::engine) fn vpack(mut vitems: Vec<VItem>, spec: BoxSpec, vtop: bool
         },
         is_vbox: true,
         text,
+        content: BoxContent::None,
     }
 }
 

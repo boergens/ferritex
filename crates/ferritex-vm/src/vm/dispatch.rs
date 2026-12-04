@@ -390,7 +390,7 @@ impl<'a> TexVm<'a> {
                 let p = self.read_integer();
                 if self.in_hmode_hint {
                     Some(StomachCommand::HPenalty { penalty: p })
-                } else if p <= -10_000 {
+                } else if p <= -10_000 && self.eqtb.count(CountReg::TEX_OUTPUT_ROUTINE) == 0 {
                     let (safe_offset, line) = self.current_safe_main_cursor();
                     Some(StomachCommand::NewPage {
                         clear_page: false,
@@ -684,7 +684,14 @@ impl<'a> TexVm<'a> {
                     span,
                 })
             }
-            PrimId::Shipout => self.scan_box(BoxContext::Discard, span),
+            PrimId::Shipout => {
+                let ctx = if self.eqtb.count(CountReg::TEX_OUTPUT_ROUTINE) != 0 {
+                    BoxContext::ShipOut
+                } else {
+                    BoxContext::Discard
+                };
+                self.scan_box(ctx, span)
+            }
             PrimId::Patterns => {
                 let grp = self.read_general_box_group();
                 let txt = self.tokens_to_plain_text(&grp);

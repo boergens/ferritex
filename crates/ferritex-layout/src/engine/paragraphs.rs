@@ -553,9 +553,11 @@ impl StomachBuilder {
     pub(in crate::engine) fn append_line_to_vlist(&mut self, line: BrokenLine, eqtb: &mut Eqtb) {
         // A line on the vertical list ends the paragraph a display resumed.
         self.carryover.resumed_after_display = false;
-        if self.carryover.prev_depth == IGNORE_DEPTH {
+        if self.carryover.prev_depth <= IGNORE_DEPTH {
             // tex.web §679: no interline glue after a rule (or at the start of a vbox).
-        } else if self.carryover.has_boxes_on_page {
+        } else if self.carryover.has_boxes_on_page || self.tex_mode {
+            // In TeX mode interline glue depends on \prevdepth only (§679); \topskip is the
+            // page builder's business (§1001).
             let bs = eqtb.skip(SkipReg::BASELINESKIP);
             let lineskip_limit = eqtb.dimen(DimenReg::LINESKIP_LIMIT);
             let gap = bs.width - self.carryover.prev_depth - line.height;
@@ -582,7 +584,8 @@ impl StomachBuilder {
     }
 
     pub(in crate::engine) fn push_vertical_glue(&mut self, spec: GlueSpec, discardable: bool, span: SourceSpan) {
-        if !self.carryover.has_boxes_on_page && discardable {
+        // In TeX mode the page builder discards glue at the top of a page (§1000).
+        if !self.carryover.has_boxes_on_page && discardable && !self.tex_mode {
             return;
         }
         self.carryover.natural_height += spec.width;
@@ -619,7 +622,8 @@ impl StomachBuilder {
         self.carryover.natural_height = Scaled::ZERO;
         self.carryover.total_stretch = Scaled::ZERO;
         self.carryover.total_shrink = Scaled::ZERO;
-        self.carryover.prev_depth = Scaled::ZERO;
+        // §1083: a new vertical list starts with prev_depth = ignore_depth (TeX mode).
+        self.carryover.prev_depth = if self.tex_mode { IGNORE_DEPTH } else { Scaled::ZERO };
         self.carryover.has_boxes_on_page = false;
         self.carryover.centering = false;
         self.carryover.suppress_next_indent = true;

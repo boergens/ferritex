@@ -206,6 +206,8 @@ impl IncrementalEngine {
             .cloned()
             .unwrap_or_else(Eqtb::new);
         let has_preloaded_format = self.base_eqtb.is_some();
+        // TeX mode: no checkpoint-sharded Pass 2 yet (it re-runs the native page builder).
+        let allow_parallel_pass2 = allow_parallel_pass2 && eqtb.count(CountReg::TEX_OUTPUT_ROUTINE) == 0;
 
         let job = (
             self.jobname.clone(),
@@ -267,6 +269,7 @@ impl IncrementalEngine {
                 &mut self.box_memo,
             );
             stomach.check_memory(&mut vm);
+            let is_end = drive_tex_output(&mut stomach, &mut vm, is_end, &mut self.box_memo);
 
             if first_page_us == 0 && !stomach.shipped_pages.is_empty() {
                 first_page_us = total_clock.elapsed_us();
@@ -516,6 +519,7 @@ impl IncrementalEngine {
                 &mut self.box_memo,
             );
             stomach.check_memory(&mut vm);
+            let is_end = drive_tex_output(&mut stomach, &mut vm, is_end, &mut self.box_memo);
             if first_page_us == 0 && !stomach.shipped_pages.is_empty() {
                 first_page_us = outer_clock.elapsed_us();
             }
@@ -638,7 +642,9 @@ impl IncrementalEngine {
     where
         F: FnMut(&ShippedPage),
     {
-        if self.pages.is_empty() || self.timeline.checkpoints().is_empty() {
+        let tex_mode = self.base_eqtb.as_ref().is_some_and(|e| e.count(CountReg::TEX_OUTPUT_ROUTINE) != 0);
+        if tex_mode || self.pages.is_empty() || self.timeline.checkpoints().is_empty() {
+            // TeX mode has no incremental path yet (its page state lives in the output routine).
             let upd = self.compile_cold(new_source, vfs);
             for p in &self.pages {
                 on_page_ready(p);
@@ -771,6 +777,7 @@ impl IncrementalEngine {
                 &mut self.box_memo,
             );
             stomach.check_memory(&mut vm);
+            let is_end = drive_tex_output(&mut stomach, &mut vm, is_end, &mut self.box_memo);
 
             while streamed_local_idx < stomach.shipped_pages.len() {
                 if first_page_ready_us == 0 {
@@ -977,6 +984,35 @@ impl IncrementalEngine {
     ) -> IncrementalUpdate {
         self.compile_incremental_with_callback(new_source, vfs, |_| {})
     }
+}
+
+/// TeX mode (`engine/tex_output.rs`): start the output routine when the page builder asked
+/// for it (tex.web §1025), and at `\end` go on until the page and the contribution list are
+/// empty (§1054). Returns whether the job ends with this command.
+pub(in crate::engine) fn drive_tex_output(
+    stomach: &mut StomachBuilder,
+    vm: &mut TexVm<'_>,
+    is_end: bool,
+    box_memo: &mut HashMap<u128, LayoutBox>,
+) -> bool {
+    if !stomach.tex_mode || vm.run_stop().is_some() {
+        return is_end;
+    }
+    if is_end && !stomach.carryover.tex_page.output_active {
+        if stomach.tex_its_all_over(&mut vm.eqtb) {
+            return true;
+        }
+        // §1054: back_input(\end) comes before build_page fires the output routine, so the
+        // output routine is read first.
+        vm.back_input_end(SourceSpan::default());
+    }
+    if stomach.take_output_request() {
+        match vm.begin_output_routine(SourceSpan::default()) {
+            Some(cmd) => stomach.process_command(cmd, &mut vm.eqtb, vm.fonts, vm.hyphenation, box_memo),
+            None => stomach.carryover.tex_page.output_active = false,
+        }
+    }
+    false
 }
 
 pub(in crate::engine) fn load_hyphen_tex_patterns(dict: &mut HyphenationDict, bytes: &[u8]) {

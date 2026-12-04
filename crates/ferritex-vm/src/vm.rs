@@ -85,6 +85,9 @@ enum OuterRecovery {
 
 /// Name of TeX's `frozen_fi` (inserted by check_outer_validity); prints as `\fi`.
 const FROZEN_FI: &str = "\x01frozen_fi";
+/// `\end` as TeX's primitive whatever the name `\end` means now (LaTeX redefines it), for
+/// putting `\end` back while the page builder empties the lists (tex.web §1054).
+const FROZEN_END: &str = "\x01frozen_end";
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ScanStatus {
@@ -605,6 +608,9 @@ impl<'a> TexVm<'a> {
         format_source: Arc<[u8]>,
         max_stomach_steps: usize,
     ) -> FormatSnapshot {
+        if Self::is_pure_format_name(format_name) {
+            self.reset_parameters_to_initex();
+        }
         self.mount_main_source(format_source, 0, 1);
         let mut steps = 0usize;
         while steps < max_stomach_steps {
@@ -641,6 +647,9 @@ impl<'a> TexVm<'a> {
             if !Self::is_pure_format_name(format_name) {
                 self.register_latex_layer();
             }
+        }
+        if Self::is_pure_format_name(format_name) {
+            self.eqtb.set_count(CountReg::TEX_OUTPUT_ROUTINE, 1, true);
         }
 
         let mut snap = FormatSnapshot {
@@ -795,6 +804,80 @@ impl<'a> TexVm<'a> {
 
     /// Whether the VM is in outer vertical mode (not in a paragraph, box or formula), where
     /// a checkpoint can capture everything: a resumed run starts in exactly this mode.
+    /// tex.web §1025: start the output routine. `\output` (kept in braces, §1226) is read
+    /// with `scan_left_brace` into an `output_group` in internal vertical mode, with
+    /// `normal_paragraph` (§1070). Returns the `BeginBox` that opens the group's list.
+    pub fn begin_output_routine(&mut self, span: SourceSpan) -> Option<StomachCommand> {
+        let toks = self.eqtb.toks(ToksReg::OUTPUT).cloned()?;
+        self.push_tokens((*toks).clone());
+        let tok = self.next_raw_token()?;
+        if !self.is_begin_group_token(&tok) {
+            self.report(Severity::Error, tok.span, "Missing { inserted");
+            self.back_input(tok);
+        }
+        self.open_group();
+        // §1070 normal_paragraph (local to the output group).
+        self.eqtb.set_count(CountReg::LOOSENESS, 0, false);
+        self.eqtb.set_dimen(DimenReg::HANG_INDENT, Scaled::ZERO, false);
+        self.eqtb.set_count(CountReg::HANG_AFTER, 1, false);
+        let outer_hmode = self.in_hmode_hint;
+        self.box_nest.push(OpenBox {
+            level: self.eqtb.group_level(),
+            kind: BoxKind::V,
+            context: BoxContext::Output,
+            outer_hmode,
+            span,
+        });
+        self.in_hmode_hint = false;
+        Some(StomachCommand::BeginBox { kind: BoxKind::V, spec: BoxSpec::Natural, span })
+    }
+
+    /// TeX's INITEX values of every integer, dimension and glue parameter (tex.web §240,
+    /// §250, §228 and pdfTeX's additions, checked with `pdftex -ini`), replacing the native
+    /// layer's page geometry defaults from `Eqtb::new` for a pure format.
+    fn reset_parameters_to_initex(&mut self) {
+        for &(name, reg) in COUNT_PARAMS {
+            if name.starts_with("last") || matches!(name, "time" | "day" | "month" | "year") {
+                continue;
+            }
+            let v = match name {
+                "tolerance" => 10_000,
+                "mag" => 1000,
+                "maxdeadcycles" => 25,
+                "hangafter" => 1,
+                "escapechar" => 92,
+                "endlinechar" => 13,
+                "pdfcompresslevel" => 9,
+                "pdfdecimaldigits" => 3,
+                "pdfminorversion" => 4,
+                _ => 0,
+            };
+            self.eqtb.set_count(reg, v, true);
+        }
+        for &(name, reg) in DIMEN_PARAMS {
+            let v = match name {
+                "pdfhorigin" | "pdfvorigin" => Scaled::from_pt_f64(72.27),
+                "pdfpxdimen" => Scaled::from_pt_f64(1.00375),
+                "pdfeachlineheight" | "pdfeachlinedepth" | "pdffirstlineheight" | "pdflastlinedepth" => {
+                    Scaled::from_pt_int(-1000)
+                }
+                _ => Scaled::ZERO,
+            };
+            self.eqtb.set_dimen(reg, v, true);
+        }
+        for &(_, reg) in SKIP_PARAMS {
+            self.eqtb.set_skip(reg, GlueSpec::ZERO, true);
+        }
+    }
+
+    /// Put TeX's `\end` back into the input (tex.web §1054: `back_input` while the page
+    /// builder still has material, so `\end` is read again after the output routine).
+    pub fn back_input_end(&mut self, span: SourceSpan) {
+        let id = self.interner.intern(FROZEN_END);
+        self.eqtb.set_cs(id, CsBinding::Primitive(PrimId::EndJob as u16), true);
+        self.back_input(Token::new(TokenKind::ControlSeq(id), span));
+    }
+
     pub fn in_outer_vertical_mode(&self) -> bool {
         !self.in_hmode_hint && !self.in_math && self.box_nest.is_empty()
     }

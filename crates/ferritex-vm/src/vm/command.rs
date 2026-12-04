@@ -508,6 +508,10 @@ impl JobDate {
 /// Typed layout instruction emitted by `TexVm` (Mouth + Expander) into `ferritex-layout` (Stomach).
 #[derive(Clone, Debug)]
 pub enum StomachCommand {
+    /// `\prevdepth := depth` for the current vertical list (tex.web §1242).
+    SetPrevDepth {
+        depth: Scaled,
+    },
     BeginDocument {
         safe_offset: u32,
         line: u32,
@@ -824,6 +828,12 @@ pub enum BoxContext {
     MoveRight(Scaled),
     /// Built and dropped (`\shipout`, which the page builder handles itself).
     Discard,
+    /// `\shipout` with TeX's own output routine (`CountReg::TEX_OUTPUT_ROUTINE`): the box
+    /// becomes a page (tex.web §638 `ship_out`).
+    ShipOut,
+    /// The output routine's group (tex.web §1025 `output_group`): its vertical list goes back
+    /// to the contribution list when the group ends (§1100).
+    Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

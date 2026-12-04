@@ -18,8 +18,8 @@ use ferritex_vm::{
 };
 
 use crate::boxes::{
-    BrokenLine, DeferredFloat, FloatPlacement, HItem, LayoutBox, LayoutElement, PageCarryover,
-    ShippedPage, VItem,
+    BoxContent, BrokenLine, DeferredFloat, FloatPlacement, HItem, LayoutBox, LayoutElement,
+    PageCarryover, ShippedPage, StoredBox, TexPage, VItem,
 };
 use crate::ligkern;
 use crate::linebreak::{break_paragraph_with_eqtb, ParagraphParams};
@@ -37,11 +37,13 @@ mod pages;
 mod parallel;
 mod paragraphs;
 mod tables;
+mod tex_output;
 use geometry::*;
 use latex_blocks::*;
 use pack::*;
 use pages::*;
 use paragraphs::*;
+use tex_output::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PerfClock(std::time::Instant);
@@ -214,6 +216,8 @@ struct StomachBuilder {
     deferred_teaser_vitems: Vec<VItem>,
     /// Boxes being built (`\hbox{...}` etc.), innermost last.
     box_stack: Vec<OpenLayoutBox>,
+    /// TeX's own page builder and output routine are in charge (`CountReg::TEX_OUTPUT_ROUTINE`).
+    tex_mode: bool,
 }
 
 /// A box whose contents are being collected (TeX's semantic nest entry for a box).
@@ -240,6 +244,8 @@ struct BuiltBox {
     layout: LayoutBox,
     is_vbox: bool,
     text: String,
+    /// The list the box was packed from (kept in TeX mode for `\unhbox`/`\unvbox`).
+    content: BoxContent,
 }
 
 /// TeX's `ignore_depth` (tex.web §212): no interline glue before the next box.
@@ -358,6 +364,45 @@ converges rapidly under bounded stretch ratios and exact scaled-point arithmetic
         for (i, (a, b)) in inc.pages().iter().zip(cold.pages()).enumerate() {
             assert_eq!(a.content_hash, b.content_hash, "page {} diverged", i + 1);
         }
+    }
+
+    /// `ferritex initex --pure` (TeX mode): plain.tex's own `\output` makes the pages through
+    /// TeX's page builder. Positions are pdftex's (`pdftex` with pdftexconfig + plain.tex,
+    /// 2026-12-04): first baseline at `\pdfvorigin` + `\topskip`, first word at
+    /// `\pdfhorigin` + `\parindent`, and `\nointerlineskip` before `\pagebody` honoured.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pure_plain_format_ships_pages_through_its_own_output_routine() {
+        use ferritex_vfs::native::NativeVfs;
+
+        let vfs = NativeVfs::new(".");
+        let ini = b"\\input pdftexconfig\n\\input plain\n\\dump\n";
+        let (snap, diags) = IncrementalEngine::dump_initex_format("ptx+pure", ini, &vfs).unwrap();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        let mut engine = IncrementalEngine::from_format(snap, &vfs);
+        let mut doc = String::new();
+        for i in 0..60 {
+            doc.push_str(&format!("Paragraph {i} has some words to fill a few lines of text, so that the page builder must break pages more than once.\n\n"));
+        }
+        doc.push_str("\\bye\n");
+        let upd = engine.compile_cold(doc.as_bytes(), &vfs);
+        assert!(upd.diagnostics.is_empty(), "diags: {:?}", upd.diagnostics);
+        let pages = engine.pages();
+        assert!(pages.len() >= 2, "expected several pages, got {}", pages.len());
+        let first = pages[0]
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::GlyphRun { x, baseline_y, .. } => Some((*baseline_y, *x)),
+                _ => None,
+            })
+            .min()
+            .unwrap();
+        // \pdfvorigin = 1 true in = 4736286sp, \topskip = 10pt; \pdfhorigin + \parindent 20pt.
+        assert_eq!(first, (Scaled::from_sp(4_736_286 + 655_360), Scaled::from_sp(4_736_286 + 1_310_720)));
+        // A4 from pdftexconfig.tex, and plain's footline page number on every page.
+        assert_eq!(pages[0].page_width, Scaled::from_sp(39_158_276));
+        assert_eq!(pages[1].display_number, 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

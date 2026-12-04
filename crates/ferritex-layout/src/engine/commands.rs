@@ -49,6 +49,7 @@ impl StomachBuilder {
             deferred_abstract_vitems: Vec::new(),
             deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
+            tex_mode: false,
         }
     }
 
@@ -76,6 +77,7 @@ impl StomachBuilder {
             deferred_abstract_vitems: Vec::new(),
             deferred_teaser_vitems: Vec::new(),
             box_stack: Vec::new(),
+            tex_mode: false,
         }
     }
 
@@ -92,6 +94,12 @@ impl StomachBuilder {
         hyphen: &HyphenationDict,
         box_memo: &mut HashMap<u128, LayoutBox>,
     ) {
+        self.tex_mode = eqtb.count(CountReg::TEX_OUTPUT_ROUTINE) != 0;
+        if self.tex_mode && !self.carryover.tex_page.initialized {
+            // §215: the main vertical list starts with prev_depth = ignore_depth.
+            self.carryover.tex_page.initialized = true;
+            self.carryover.prev_depth = IGNORE_DEPTH;
+        }
         // Anything but a character ends the ligature/kern run (tex.web §1038).
         if !matches!(cmd, StomachCommand::Char { .. }) {
             self.flush_char_run(fonts);
@@ -333,7 +341,7 @@ impl StomachBuilder {
                     });
                     self.carryover.natural_height += height;
                     self.carryover.has_boxes_on_page = true;
-                    if !self.box_stack.is_empty() || (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) != 0 {
+                    if self.tex_mode || !self.box_stack.is_empty() || (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) != 0 {
                         // tex.web §1056: `prev_depth := ignore_depth` after a rule.
                         self.carryover.prev_depth = IGNORE_DEPTH;
                     }
@@ -2294,6 +2302,12 @@ impl StomachBuilder {
             StomachCommand::ResetCentering => {
                 self.carryover.centering = false;
             }
+            StomachCommand::SetPrevDepth { depth } => {
+                // Native mode keeps its own spacing model; TeX mode follows \prevdepth.
+                if self.tex_mode {
+                    self.carryover.prev_depth = depth;
+                }
+            }
             StomachCommand::BeginBox { kind, spec, .. } => {
                 // tex.web §1083 `begin_box`: `push_nest` with an empty list (and, for an
                 // \hbox, space factor 1000).
@@ -2326,7 +2340,9 @@ impl StomachBuilder {
                 outer_hmode,
                 span,
             } => {
-                if let Some(b) = self.finish_open_box(eqtb, fonts, hyphen, span) {
+                if context == BoxContext::Output {
+                    self.tex_end_output(eqtb, fonts, hyphen);
+                } else if let Some(b) = self.finish_open_box(eqtb, fonts, hyphen, span) {
                     self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
                 }
             }
@@ -2334,16 +2350,29 @@ impl StomachBuilder {
                 data,
                 context,
                 outer_hmode,
+                unwrap,
                 span,
-                ..
             } => {
+                let stored = data.material.as_ref().and_then(|m| m.list.downcast_ref::<StoredBox>());
+                // tex.web §1110 `unpackage`: \unvbox / \unhbox append the box's list itself.
+                if unwrap {
+                    match stored.map(|s| &s.content) {
+                        Some(BoxContent::V(items)) if self.hlist.is_empty() && !self.in_hbox() => {
+                            self.carryover.pending_vitems.extend(items.iter().cloned());
+                            self.recompute_carryover_totals();
+                            self.try_ship_pages(eqtb, fonts, false);
+                            return;
+                        }
+                        Some(BoxContent::H(items)) if outer_hmode || self.in_hbox() || !self.hlist.is_empty() => {
+                            self.hlist.extend(items.iter().cloned());
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // The register's dimensions win (`\wd0=0pt` before `\box0` is common).
-                let elements = data
-                    .material
-                    .as_ref()
-                    .and_then(|m| m.list.downcast_ref::<LayoutBox>())
-                    .map(|lb| lb.elements.clone())
-                    .unwrap_or_default();
+                let elements = stored.map(|s| s.layout.elements.clone()).unwrap_or_default();
+                let content = stored.map(|s| s.content.clone()).unwrap_or_default();
                 let b = BuiltBox {
                     layout: LayoutBox {
                         width: data.width,
@@ -2354,6 +2383,7 @@ impl StomachBuilder {
                     },
                     is_vbox: data.is_vbox,
                     text: data.plain_text.clone(),
+                    content,
                 };
                 self.dispose_box(b, context, outer_hmode, eqtb, fonts, span);
             }
@@ -2393,16 +2423,25 @@ impl StomachBuilder {
         Some(match frame.saved_vlist {
             None => {
                 let items = core::mem::replace(&mut self.hlist, frame.saved_hlist);
+                let kept = if self.tex_mode { BoxContent::H(items.clone()) } else { BoxContent::None };
                 let mut b = hpack(items, frame.spec, span);
                 if let BoxSpec::Transform(tspec) = frame.spec {
                     scale_layout_box(&mut b.layout, tspec, fonts);
                 }
+                b.content = kept;
                 b
             }
             Some(saved) => {
                 let vitems = core::mem::take(&mut self.carryover.pending_vitems);
                 self.restore_vlist_context(saved);
-                vpack(vitems, frame.spec, frame.kind == BoxKind::Vtop, span)
+                if self.tex_mode {
+                    // TeX's vpack keeps trailing glue and sets glue by order (§668).
+                    let vtop = frame.kind == BoxKind::Vtop;
+                    let layout = tex_vpack(&vitems, frame.spec, eqtb.dimen(DimenReg::BOX_MAX_DEPTH), vtop, span);
+                    BuiltBox { layout, is_vbox: true, text: String::new(), content: BoxContent::V(vitems) }
+                } else {
+                    vpack(vitems, frame.spec, frame.kind == BoxKind::Vtop, span)
+                }
             }
         })
     }
@@ -2433,23 +2472,28 @@ impl StomachBuilder {
     ) {
         let (down, right) = match context {
             BoxContext::SetBox { reg, global } => {
-                let fingerprint = det_hash128(&b.layout);
+                let stored = StoredBox { layout: b.layout, content: b.content };
+                let fingerprint = det_hash128(&stored);
                 let data = BoxRegData {
                     is_vbox: b.is_vbox,
-                    width: b.layout.width,
-                    height: b.layout.height,
-                    depth: b.layout.depth,
+                    width: stored.layout.width,
+                    height: stored.layout.height,
+                    depth: stored.layout.depth,
                     tokens: Vec::new(),
                     plain_text: b.text,
                     material: Some(BoxMaterial {
                         fingerprint,
-                        list: Arc::new(b.layout),
+                        list: Arc::new(stored),
                     }),
                 };
                 eqtb.set_box_reg(reg as usize, Some(Arc::new(data)), global);
                 return;
             }
-            BoxContext::Discard => return,
+            BoxContext::Discard | BoxContext::Output => return,
+            BoxContext::ShipOut => {
+                self.tex_ship_out(b.layout, eqtb);
+                return;
+            }
             BoxContext::Append => (Scaled::ZERO, Scaled::ZERO),
             BoxContext::Shift(s) => (s, Scaled::ZERO),
             BoxContext::MoveRight(s) => (Scaled::ZERO, s),

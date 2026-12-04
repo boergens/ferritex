@@ -1331,7 +1331,14 @@ impl<'a> TexVm<'a> {
     fn set_register(&mut self, level: Level, slot: usize, v: GlueSpec, global: bool) {
         match level {
             Level::Int => self.eqtb.set_count(slot, v.width.0, global),
-            Level::Dimen => self.eqtb.set_dimen(slot, v.width, global),
+            Level::Dimen => {
+                self.eqtb.set_dimen(slot, v.width, global);
+                if slot == DimenReg::PREV_DEPTH {
+                    // §1242 alter_aux: \prevdepth belongs to the current list (the layout
+                    // engine's), not to the group.
+                    self.pending_box_ends.push(StomachCommand::SetPrevDepth { depth: v.width });
+                }
+            }
             Level::Glue => self.eqtb.set_skip(slot, v, global),
             _ => self.eqtb.set_muskip(slot, v, global),
         }
@@ -1455,7 +1462,14 @@ impl<'a> TexVm<'a> {
             self.back_input(tok);
         }
         // §473 scan_toks(false, false): the balanced text, unexpanded
-        let body = self.read_balanced_group_already_opened();
+        let mut body = self.read_balanced_group_already_opened();
+        if slot == ToksReg::OUTPUT && !body.is_empty() {
+            // §1226: the output routine is enclosed in braces, so firing it (§1025) can
+            // `scan_left_brace` into the output group.
+            let span = body[0].span;
+            body.insert(0, Token::new(TokenKind::Char { ch: '{', cat: CatCode::BeginGroup }, span));
+            body.push(Token::new(TokenKind::Char { ch: '}', cat: CatCode::EndGroup }, span));
+        }
         let v = if body.is_empty() { None } else { Some(Arc::new(body)) };
         self.eqtb.set_toks(slot, v, global);
         self.flush_after_assignment();

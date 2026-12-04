@@ -214,6 +214,49 @@ pub struct PageCarryover {
     pub maketitle_seen: bool,
     /// Author affiliation/address lines deferred to `\end{document}` (`amsart.cls` `\enddoc@text`).
     pub deferred_end_addresses: Vec<String>,
+    /// TeX's current page while TeX's own page builder is used (`engine/tex_output.rs`).
+    pub tex_page: TexPage,
+}
+
+/// The current page of TeX's page builder (tex.web §980-987) and the output routine's state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct TexPage {
+    /// The main vertical list has been set up for TeX mode (`\prevdepth` = ignore_depth).
+    pub initialized: bool,
+    /// The page so far (`page_head` list).
+    pub items: Vec<VItem>,
+    /// `page_contents`: 0 empty, 1 inserts only, 2 box there.
+    pub contents: u8,
+    pub goal: Scaled,
+    pub max_depth: Scaled,
+    pub total: Scaled,
+    pub depth: Scaled,
+    /// `page_so_far` stretch by order (normal, fil, fill, filll) and shrink.
+    pub stretch: [Scaled; 4],
+    pub shrink: Scaled,
+    /// Index into `items` of the best break so far (`best_page_break`).
+    pub best_break: Option<usize>,
+    pub least_cost: i64,
+    pub best_size: Scaled,
+    /// `\box255` is ready and the driver must start `\output` (tex.web §1025).
+    pub output_request: bool,
+    pub output_active: bool,
+}
+
+/// The list a box was made from, kept so `\unhbox`/`\unvbox` can unpack it (tex.web §1110).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BoxContent {
+    #[default]
+    None,
+    H(Vec<HItem>),
+    V(Vec<VItem>),
+}
+
+/// What a box register holds (`BoxMaterial::list`): the packed box and, in TeX mode, its list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StoredBox {
+    pub layout: LayoutBox,
+    pub content: BoxContent,
 }
 
 /// Shipped-out typeset page with exact `Scaled` geometry, PDF links/bookmarks, and SyncTeX spans.

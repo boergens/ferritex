@@ -539,6 +539,9 @@ impl CountReg {
     pub const NEXT_ALLOC_MUSKIP: usize = 4287;
     pub const NEXT_ALLOC_TOKS: usize = 4288;
     pub const NEXT_ALLOC_BOX: usize = 4289;
+    /// Nonzero in a format dumped with `ferritex initex --pure`: pages are made by TeX's own
+    /// page builder and `\output` (tex.web §980-1028) and `\shipout` ships real pages.
+    pub const TEX_OUTPUT_ROUTINE: usize = 4290;
     // Native `\newcount` allocator pool (`4428..4608`), above `CUSTOM_COUNTER_BASE..CUSTOM_COUNTER_LIMIT`
     pub const ALLOC_BASE: usize = 4428;
     pub const ALLOC_LIMIT: usize = 4608;

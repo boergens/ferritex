@@ -625,6 +625,10 @@ impl StomachBuilder {
     }
 
     pub(in crate::engine) fn try_ship_pages(&mut self, eqtb: &mut Eqtb, fonts: &FontSystem, force_break: bool) {
+        if self.tex_mode {
+            self.tex_build_page(eqtb);
+            return;
+        }
         if !self.subfig_stack.is_empty()
             || !self.float_stack.is_empty()
             || self.in_spanning_header
@@ -1093,6 +1097,11 @@ impl StomachBuilder {
         hyphen: &HyphenationDict,
     ) {
         self.abandon_open_boxes();
+        if self.tex_mode {
+            // TeX mode: `\end` already emptied the lists through the output routine
+            // (tex.web §1054); after a fatal error nothing more is typeset.
+            return;
+        }
         self.flush_paragraph(eqtb, fonts, hyphen);
         if !self.carryover.deferred_end_addresses.is_empty() {
             let addrs = core::mem::take(&mut self.carryover.deferred_end_addresses);
