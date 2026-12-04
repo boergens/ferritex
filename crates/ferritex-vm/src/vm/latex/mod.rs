@@ -3,6 +3,7 @@
 
 mod algorithms;
 pub(in crate::vm) mod classes;
+pub(in crate::vm) mod conf_styles;
 mod document;
 mod environments;
 mod floats;

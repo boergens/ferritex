@@ -2,6 +2,15 @@
 
 use super::*;
 
+const CONF_CLS_NEURIPS: i32 = 20;
+const CONF_CLS_ARXIV_STY: i32 = 21;
+const CONF_CLS_INTERSPEECH: i32 = 22;
+const CONF_CLS_SPCONF: i32 = 23;
+const CONF_CLS_ACL: i32 = 24;
+const CONF_CLS_ICML: i32 = 25;
+const CONF_FLAG_PREPRINT: i32 = 1 << 20;
+const CONF_FLAG_LOCATA_HDR: i32 = 1 << 21;
+
 impl StomachBuilder {
     #[allow(clippy::too_many_arguments)]
     /// `\section` & co. as article.cls's `\@startsection` (`outline`: add a bookmark).
@@ -333,6 +342,12 @@ impl StomachBuilder {
                 self.try_ship_pages(eqtb, fonts, false);
                 return;
             }
+            if (CONF_CLS_NEURIPS..=CONF_CLS_ICML).contains(&cls_kind) {
+                self.layout_conf_style_section_heading(
+                    cls_kind, level, number, title, outline, eqtb, fonts, hyphen, span,
+                );
+                return;
+            }
             // article.cls: \section is \@startsection with -3.5ex plus -1ex minus -.2ex
             // before, 2.3ex plus .2ex after, \Large\bfseries; \subsection and below use
             // -3.25ex ... and 1.5ex plus .2ex, \large and \normalsize. The ex is the text
@@ -575,21 +590,42 @@ impl StomachBuilder {
         let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         // Measured from pdflatex: REVTeX (`cls_kind == 2`) and IEEEtran (`cls_kind == 1`) use
-        // `\itemsep = 0pt` in `thebibliography`; 12pt standard article uses `10pt` `\topsep` and
-        // `8pt` `\itemsep + \parsep`; compact 10pt/11pt lists use `3pt`.
-        let vgap_pt = if is_bib_item && matches!(cls_kind, 1 | 2) {
-            0.0
-        } else if !is_bib_item && std_12pt {
-            if self.carryover.left_margin_extra.sp() == 0 {
+        // `\itemsep = 0pt` in `thebibliography`; `NeurIPS`/`arxiv.sty`/`ICML` already contribute
+        // `\parskip = 5.5pt..6pt` per item; `ACL` (`\@normalsize` in `acl2016.sty`) uses `~8.5pt`
+        // (`itemsep + parsep`); `INTERSPEECH`/`spconf` use a compact `2.5pt` item gap; 12pt
+        // standard article lists use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
+        let bib_glue_opt = if is_bib_item {
+            match cls_kind {
+                1 | 2 => None,
+                CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY | CONF_CLS_ICML => Some(GlueSpec::new(
+                    Scaled::from_pt_f64(3.5),
+                    Scaled::from_pt_f64(2.0),
+                    Scaled::from_pt_f64(1.5),
+                )),
+                CONF_CLS_ACL => Some(GlueSpec::new(
+                    Scaled::from_pt_f64(6.0),
+                    Scaled::from_pt_f64(3.0),
+                    Scaled::from_pt_f64(2.0),
+                )),
+                CONF_CLS_INTERSPEECH | CONF_CLS_SPCONF => Some(GlueSpec::new(
+                    Scaled::from_pt_f64(2.5),
+                    Scaled::from_pt_f64(1.5),
+                    Scaled::from_pt_f64(1.0),
+                )),
+                _ => Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0))),
+            }
+        } else if std_12pt {
+            let pt = if self.carryover.left_margin_extra.sp() == 0 {
                 10.0
             } else {
                 8.0
-            }
+            };
+            Some(GlueSpec::fixed(Scaled::from_pt_f64(pt)))
         } else {
-            3.0
+            Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0)))
         };
-        if vgap_pt > 0.0 {
-            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(vgap_pt)), true, span);
+        if let Some(g) = bib_glue_opt {
+            self.push_vertical_glue(g, true, span);
         }
         if let Some(dname) = dest {
             self.emit_destination(dname);
@@ -2549,6 +2585,21 @@ impl StomachBuilder {
             self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
             return;
         }
+        if (CONF_CLS_NEURIPS..=CONF_CLS_ICML).contains(&cls_kind) {
+            self.layout_conf_style_maketitle(
+                cls_flags,
+                cls_kind,
+                rich_title,
+                rich_author,
+                rich_date,
+                fn_hsize,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+            return;
+        }
         let (normal_pt, normal_bls) = latex_size_pt(class_pt, LatexSize::Normal);
         let (large_pt, large_bls) = if cls_kind == 1 {
             (11.0, 13.2)
@@ -2735,6 +2786,886 @@ impl StomachBuilder {
             self.push_vertical_glue(GlueSpec::fixed(pt(12.0)), false, span);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_conf_style_section_heading(
+        &mut self,
+        cls_kind: i32,
+        level: u8,
+        number: Option<String>,
+        title: String,
+        outline: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let pt = Scaled::from_pt_f64;
+        let class_pt = eqtb.count(CountReg::CLASS_PT);
+        let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
+
+        match cls_kind {
+            CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY | CONF_CLS_ACL => {
+                // `neurips_2020.sty` / `nips12submit_e.sty` / `arxiv.sty` / `acl2016.sty`:
+                // `\section`: `-2.0ex + -0.5ex - 0.2ex` before, `1.5ex + 0.3ex - 0.2ex` after, `\large\bf\raggedright` (`12/14`).
+                // `\subsection`: `-1.8ex + -0.5ex - 0.2ex` before, `0.8ex + 0.2ex` after, `\normalsize\bf\raggedright`.
+                // `\subsubsection`: `-1.5ex + -0.5ex - 0.2ex` before, `0.5ex + 0.2ex` after, `\normalsize\bf\raggedright`.
+                let (normal_pt, normal_bls) = if cls_kind == CONF_CLS_ACL {
+                    (10.95, 13.6)
+                } else {
+                    let bls_cur = eqtb.skip(SkipReg::LATEX_NORMALBASELINESKIP).width.to_pt_f64();
+                    (10.0, if bls_cur > 9.0 { bls_cur } else { 10.95 })
+                };
+                let ex = fonts.ex_height(FontKey::styled(FontStyle::Roman, pt(normal_pt)));
+                let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
+                let (pre_glue, post_glue, pt_sz, h_bls) = match level {
+                    1 => (
+                        GlueSpec::new(ex_f(2.0), ex_f(0.5), ex_f(0.2)),
+                        GlueSpec::new(ex_f(1.5), ex_f(0.3), ex_f(0.2)),
+                        12.0,
+                        14.0,
+                    ),
+                    2 => (
+                        GlueSpec::new(ex_f(1.8), ex_f(0.5), ex_f(0.2)),
+                        GlueSpec::new(ex_f(0.8), ex_f(0.2), Scaled::ZERO),
+                        normal_pt,
+                        normal_bls,
+                    ),
+                    _ => (
+                        GlueSpec::new(ex_f(1.5), ex_f(0.5), ex_f(0.2)),
+                        GlueSpec::new(ex_f(0.5), ex_f(0.2), Scaled::ZERO),
+                        normal_pt,
+                        normal_bls,
+                    ),
+                };
+                let bm_title = match number {
+                    Some(ref n) => format!("{n} {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: bm_title,
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                let heading_str = match number {
+                    Some(n) => format!("{n}\u{2003}{title}"),
+                    None => title,
+                };
+                self.addvspace(pre_glue, span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(FontStyle::Bold, pt(pt_sz)),
+                    pt(h_bls),
+                    false,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+            }
+            CONF_CLS_INTERSPEECH => {
+                // `INTERSPEECH2018.sty`: `-\baselineskip` before, `0.5\baselineskip` after,
+                // `\the#1.\hskip 0.6em`, level 1 `\large\bf\centering` (`12/13.3`), level 2 `9pt` Bold, level 3+ `9pt` Italic.
+                let bls = 10.44997;
+                let (pre_glue, post_glue) = if level == 1 {
+                    (
+                        GlueSpec::new(pt(0.75 * bls), pt(2.0), pt(1.5)),
+                        GlueSpec::fixed(pt(0.35 * bls)),
+                    )
+                } else {
+                    (
+                        GlueSpec::new(pt(0.65 * bls), pt(1.5), pt(1.5)),
+                        GlueSpec::fixed(pt(0.28 * bls)),
+                    )
+                };
+                let (pt_sz, h_bls, style, centered) = match level {
+                    1 => (12.0, 13.3, FontStyle::Bold, true),
+                    2 => (9.0, bls, FontStyle::Bold, false),
+                    _ => (9.0, bls, FontStyle::Italic, false),
+                };
+                let heading_str = match number {
+                    Some(ref n) => format!("{n}.  {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: heading_str.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                self.addvspace(pre_glue, span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(style, pt(pt_sz)),
+                    pt(h_bls),
+                    centered,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+            }
+            CONF_CLS_SPCONF => {
+                // `spconf.sty` / `locata.sty`: `-\baselineskip` before, `0.5\baselineskip` after,
+                // level 1 centered Bold UPPERCASE (`1.  INTRODUCTION`), level 2 flush-left Bold (`2.1.  Subsec`),
+                // level 3+ flush-left Italic.
+                let (normal_pt, bls) = if class_pt == 9 {
+                    (9.0, 10.44997)
+                } else {
+                    (10.0, 12.0)
+                };
+                let pre_glue = GlueSpec::new(pt(bls), pt(2.0), pt(1.0));
+                let post_glue = GlueSpec::fixed(pt(0.5 * bls));
+                let shown_title = if level == 1 {
+                    title.to_uppercase()
+                } else {
+                    title.clone()
+                };
+                let heading_str = match number {
+                    Some(ref n) => format!("{n}.  {shown_title}"),
+                    None => shown_title,
+                };
+                let (style, centered) = match level {
+                    1 => (FontStyle::Bold, true),
+                    2 => (FontStyle::Bold, false),
+                    _ => (FontStyle::Italic, false),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: heading_str.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                self.addvspace(pre_glue, span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(style, pt(normal_pt)),
+                    pt(bls),
+                    centered,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(post_glue, false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+            }
+            _ => {
+                // `CONF_CLS_ICML` (`25`): compact `12pt` / `10pt` bold flush-left numbered with period.
+                let (pre_pt, post_pt, pt_sz, h_bls) = match level {
+                    1 => (10.0, 4.0, 12.0, 14.0),
+                    2 => (8.0, 3.0, 10.0, 12.0),
+                    _ => (6.0, 2.0, 10.0, 12.0),
+                };
+                let heading_str = match number {
+                    Some(ref n) => format!("{n}. {title}"),
+                    None => title.clone(),
+                };
+                if outline && level <= 2 {
+                    self.pending_outlines.push(OutlineEntry {
+                        level,
+                        title: heading_str.clone(),
+                        dest: sec_dest.clone(),
+                        page_index: 0,
+                    });
+                }
+                self.addvspace(GlueSpec::new(pt(pre_pt), pt(2.0), pt(1.0)), span);
+                self.emit_destination(sec_dest);
+                self.typeset_standalone_block(
+                    &heading_str,
+                    FontKey::styled(FontStyle::Bold, pt(pt_sz)),
+                    pt(h_bls),
+                    false,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.carryover.pending_vitems.push(VItem::Penalty(10_000));
+                self.push_vertical_glue(GlueSpec::fixed(pt(post_pt)), false, span);
+                self.carryover.suppress_next_indent = true;
+                self.try_ship_pages(eqtb, fonts, false);
+            }
+        }
+    }
+
+    fn push_maketitle_rule(&mut self, height: Scaled, eqtb: &mut Eqtb, span: SourceSpan) {
+        let w = eqtb.dimen(DimenReg::HSIZE)
+            - self.carryover.left_margin_extra
+            - self.carryover.right_margin_extra;
+        self.carryover.pending_vitems.push(VItem::Rule {
+            width: w,
+            height,
+            left_offset: self.carryover.left_margin_extra,
+            color_rgba: eqtb.color_rgba(),
+            span,
+        });
+        self.carryover.natural_height += height;
+        self.carryover.has_boxes_on_page = true;
+        self.carryover.prev_depth = IGNORE_DEPTH;
+        eqtb.set_dimen(DimenReg::PREV_DEPTH, IGNORE_DEPTH, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_conf_author_grid(
+        &mut self,
+        rich_author: &ferritex_vm::vm::AuthorBlock,
+        author_pt: f64,
+        author_bls: f64,
+        row0_strut_h: Scaled,
+        row_gap_pt: f64,
+        equal_outer_fil: bool,
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let pt = Scaled::from_pt_f64;
+        let base_fk = FontKey::styled(FontStyle::Roman, pt(author_pt));
+        let strut_h = pt(author_bls * 0.7);
+        let strut_d = pt(author_bls * 0.3);
+        let tabcolsep = pt(6.0);
+        let avail = eqtb.dimen(DimenReg::HSIZE)
+            - self.carryover.left_margin_extra
+            - self.carryover.right_margin_extra;
+        let min_gap = pt(12.0);
+
+        enum GridCol {
+            RowBreak,
+            Col(Scaled, Vec<(LayoutBox, Scaled, Scaled)>),
+        }
+
+        let mut items: Vec<GridCol> = Vec::new();
+        for col in &rich_author.columns {
+            if col.len() == 1 && col[0].plain_text == "\x1C" {
+                items.push(GridCol::RowBreak);
+                continue;
+            }
+            let mut rows = Vec::new();
+            let mut w = Scaled::ZERO;
+            for (ri, row) in col.iter().enumerate() {
+                if row.plain_text.starts_with('\x1B') {
+                    continue;
+                }
+                let b = self.rich_inline_hbox(&row.items, base_fk, fn_hsize, eqtb, fonts, hyphen, span);
+                w = w.max(b.width);
+                let target_h = if ri == 0 {
+                    strut_h.max(row0_strut_h)
+                } else {
+                    strut_h
+                };
+                let (h, d) = (b.height.max(target_h), b.depth.max(strut_d));
+                rows.push((b, h, d));
+            }
+            if !rows.is_empty() && rows.iter().any(|r| r.0.width.sp() > 0) {
+                items.push(GridCol::Col(w + tabcolsep + tabcolsep, rows));
+            }
+        }
+
+        let mut lines: Vec<Vec<(Scaled, Vec<(LayoutBox, Scaled, Scaled)>)>> = vec![Vec::new()];
+        let mut used = Scaled::ZERO;
+        for item in items {
+            match item {
+                GridCol::RowBreak => {
+                    if !lines.last().unwrap().is_empty() {
+                        lines.push(Vec::new());
+                        used = Scaled::ZERO;
+                    }
+                }
+                GridCol::Col(w, rows) => {
+                    let cur = lines.last_mut().unwrap();
+                    let need = if cur.is_empty() { w } else { used + min_gap + w };
+                    if !cur.is_empty() && need > avail {
+                        lines.push(vec![(w, rows)]);
+                        used = w;
+                    } else {
+                        cur.push((w, rows));
+                        used = need;
+                    }
+                }
+            }
+        }
+        lines.retain(|l| !l.is_empty());
+        if lines.is_empty() {
+            return;
+        }
+
+        let saved_bs = eqtb.skip(SkipReg::BASELINESKIP);
+        let saved_ls = eqtb.skip(SkipReg::LINESKIP);
+        eqtb.set_skip(SkipReg::BASELINESKIP, GlueSpec::fixed(pt(author_bls)), false);
+        eqtb.set_skip(SkipReg::LINESKIP, GlueSpec::fixed(pt(2.0)), false);
+
+        for (li, line) in lines.into_iter().enumerate() {
+            if li > 0 && row_gap_pt > 0.0 {
+                self.push_vertical_glue(GlueSpec::fixed(pt(row_gap_pt)), false, span);
+            }
+            let k = line.len() as i32;
+            let natural_cols: Scaled = line.iter().fold(Scaled::ZERO, |a, (w, _)| a + *w);
+            let rem = (avail - natural_cols).max(Scaled::ZERO).sp() as f64;
+            let (side, between) = if k <= 1 {
+                (Scaled::from_sp((rem * 0.5).round() as i32), Scaled::ZERO)
+            } else if equal_outer_fil {
+                // `acl2016.sty`: `2fil` outer margins and `2fil` (`+ 1in` natural) between columns.
+                let unit = rem / ((k + 1) as f64);
+                let s = Scaled::from_sp(unit.round() as i32);
+                (s, s)
+            } else {
+                // `neurips` / `nips` / `arxiv.sty`: `1fil` outer margins and `2fil` (`\hfil\linebreak[0]\hfil`) between columns!
+                let unit = rem / ((2 * k) as f64);
+                (
+                    Scaled::from_sp(unit.round() as i32),
+                    Scaled::from_sp((2.0 * unit).round() as i32),
+                )
+            };
+
+            let mut elements = Vec::new();
+            let mut x = side;
+            let mut height = Scaled::ZERO;
+            let mut depth = Scaled::ZERO;
+            for (ci, (w, rows)) in line.iter().enumerate() {
+                if ci > 0 {
+                    x += between;
+                }
+                let mut y = Scaled::ZERO;
+                for (r, (b, h, _)) in rows.iter().enumerate() {
+                    if r > 0 {
+                        y += rows[r - 1].2 + *h;
+                    }
+                    let bx = x + Scaled::from_sp((w.sp() - b.width.sp()) / 2);
+                    blit_box(&mut elements, b, bx, y);
+                }
+                height = height.max(rows[0].1);
+                depth = depth.max(y + rows.last().unwrap().2);
+                x += *w;
+            }
+            self.append_line_to_vlist(
+                BrokenLine {
+                    width: avail,
+                    height,
+                    depth,
+                    left_offset: self.carryover.left_margin_extra,
+                    elements,
+                    vadjusts: Vec::new(),
+                    footnotes: Vec::new(),
+                    span,
+                },
+                eqtb,
+            );
+        }
+
+        eqtb.set_skip(SkipReg::BASELINESKIP, saved_bs, false);
+        eqtb.set_skip(SkipReg::LINESKIP, saved_ls, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_conf_style_maketitle(
+        &mut self,
+        cls_flags: i32,
+        cls_kind: i32,
+        rich_title: &[ferritex_vm::vm::TitleInline],
+        rich_author: &ferritex_vm::vm::AuthorBlock,
+        rich_date: &[ferritex_vm::vm::TitleInline],
+        fn_hsize: Scaled,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        let pt = Scaled::from_pt_f64;
+        if !self.carryover.has_boxes_on_page {
+            if !self.in_spanning_header {
+                let top = eqtb.skip(SkipReg::TOPSKIP).width;
+                self.push_vertical_glue(GlueSpec::fixed(top), false, span);
+            }
+            self.carryover.has_boxes_on_page = true;
+            self.carryover.prev_depth = Scaled::ZERO;
+            eqtb.set_dimen(DimenReg::PREV_DEPTH, Scaled::ZERO, false);
+        }
+
+        // Suppress ambient `\parskip` (`5.5pt`..`6pt` in NeurIPS / `arxiv.sty` / ICML) inside `\@maketitle`
+        // so all vertical rules and inter-block skips match TeX's `\@toptitlebar` / `\@bottomtitlebar`.
+        let saved_parskip = eqtb.skip(SkipReg::PARSKIP);
+        eqtb.set_skip(SkipReg::PARSKIP, GlueSpec::ZERO, false);
+
+        match cls_kind {
+            CONF_CLS_NEURIPS => {
+                // `neurips_2020.sty` / `nips12submit_e.sty`:
+                // `0.1in` (`7.23pt`) -> `4pt` rule -> `0.25in` (`18.07pt`) -> `17.28/20` Bold centered title
+                // -> `0.29in - 5.5pt` (`15.46pt`) -> `1pt` rule -> `0.09in` (`6.5pt`) + `24pt` row-0 strut -> `0.3in` (`21.68pt`).
+                self.push_vertical_glue(GlueSpec::fixed(pt(7.23)), false, span);
+                self.push_maketitle_rule(pt(4.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(18.07)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Bold, pt(17.28)),
+                        pt(20.0),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(15.46)), false, span);
+                self.push_maketitle_rule(pt(1.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(6.5)), false, span);
+                self.layout_conf_author_grid(
+                    rich_author,
+                    10.0,
+                    11.0,
+                    pt(24.0),
+                    0.0,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.push_vertical_glue(GlueSpec::fixed(pt(21.68)), false, span);
+
+                if (cls_flags & CONF_FLAG_PREPRINT) != 0 {
+                    let fk = FontKey::styled(FontStyle::Roman, pt(9.0));
+                    let mbox = self.text_box(
+                        "Preprint. Under review.",
+                        fk,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                    );
+                    let line = BrokenLine {
+                        width: fn_hsize,
+                        height: mbox.height.max(pt(7.0)),
+                        depth: mbox.depth.max(pt(2.0)),
+                        left_offset: Scaled::ZERO,
+                        elements: mbox.elements,
+                        vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
+                        span,
+                    };
+                    let vitems = vec![
+                        VItem::Glue {
+                            spec: GlueSpec::fixed(pt(6.0)),
+                            discardable: false,
+                            span,
+                        },
+                        VItem::Line(line),
+                    ];
+                    self.enqueue_or_place_float("b", false, vitems, pt(16.0), eqtb);
+                }
+            }
+            CONF_CLS_ARXIV_STY => {
+                // `arxiv.sty`: `2pt` top rule -> `17.28/20` small-caps Roman centered title -> `2pt` bottom rule
+                // -> `0.1in + 0.09in` (`13.73pt`) + `24pt` row-0 strut -> `0.4in` (`28.9pt`) -> `10pt` `\today` -> `0.2in` (`14.45pt`).
+                self.push_vertical_glue(GlueSpec::fixed(pt(7.23)), false, span);
+                self.push_maketitle_rule(pt(2.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(18.07)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Roman, pt(17.28)),
+                        pt(20.0),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(15.46)), false, span);
+                self.push_maketitle_rule(pt(2.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(13.73)), false, span);
+                self.layout_conf_author_grid(
+                    rich_author,
+                    10.0,
+                    11.0,
+                    pt(24.0),
+                    0.0,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                if !rich_date.is_empty() {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(24.0)), false, span);
+                    self.typeset_rich_standalone_block(
+                        rich_date,
+                        FontKey::styled(FontStyle::Roman, pt(10.0)),
+                        pt(11.0),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                    self.push_vertical_glue(GlueSpec::fixed(pt(14.45)), false, span);
+                } else {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(21.68)), false, span);
+                }
+            }
+            CONF_CLS_INTERSPEECH => {
+                // `INTERSPEECH2018.sty`: `9pt` -> `14.4/17` Bold centered title -> `14pt` -> `12/13.3` Italic `\name`
+                // -> `11pt` -> `12/13.3` Roman `\address` -> `3pt` -> `9/10.45` Typewriter `\email` -> `15pt`.
+                self.push_vertical_glue(GlueSpec::fixed(pt(9.0)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Bold, pt(14.4)),
+                        pt(17.1),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+                let mut name_rows = Vec::new();
+                let mut addr_rows = Vec::new();
+                let mut email_rows = Vec::new();
+                for col in &rich_author.columns {
+                    for row in col {
+                        if row.items.is_empty() {
+                            continue;
+                        }
+                        if row.plain_text.starts_with('\x1B') {
+                            email_rows.push(&row.items);
+                        } else if row.is_affiliation {
+                            addr_rows.push(&row.items);
+                        } else {
+                            name_rows.push(&row.items);
+                        }
+                    }
+                }
+                if !name_rows.is_empty() {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(14.0)), false, span);
+                    for items in name_rows {
+                        self.typeset_rich_standalone_block(
+                            items,
+                            FontKey::styled(FontStyle::Roman, pt(12.0)),
+                            pt(13.3),
+                            true,
+                            false,
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    }
+                }
+                if !addr_rows.is_empty() {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(11.0)), false, span);
+                    for items in addr_rows {
+                        self.typeset_rich_standalone_block(
+                            items,
+                            FontKey::styled(FontStyle::Roman, pt(12.0)),
+                            pt(13.3),
+                            true,
+                            false,
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    }
+                }
+                if !email_rows.is_empty() {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(3.0)), false, span);
+                    for items in email_rows {
+                        self.typeset_rich_standalone_block(
+                            items,
+                            FontKey::styled(FontStyle::Roman, pt(12.0)),
+                            pt(10.5),
+                            true,
+                            false,
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    }
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(9.0)), false, span);
+            }
+            CONF_CLS_SPCONF => {
+                // `spconf.sty` / `locata.sty`: optional workshop header -> `12/13.3` Bold UPPERCASE centered title
+                // -> `15pt` -> side-by-side equal-width (`avail / k`) author columns (`\twoauthors`, `\threeauthors`)
+                // or full-width centered `\name` + `\address` -> `16pt`.
+                let avail = eqtb.dimen(DimenReg::HSIZE)
+                    - self.carryover.left_margin_extra
+                    - self.carryover.right_margin_extra;
+                if (cls_flags & CONF_FLAG_LOCATA_HDR) != 0 {
+                    let hdr_fk = FontKey::styled(FontStyle::Roman, pt(8.0));
+                    let col = eqtb.color_rgba();
+                    let mut lbox = self.text_box(
+                        "LOCATA Challenge Workshop, a satellite event of IWAENC 2018",
+                        hdr_fk,
+                        col,
+                        span,
+                        fonts,
+                    );
+                    let mut rbox = self.text_box(
+                        "September 17-20, 2018, Tokyo, Japan",
+                        hdr_fk,
+                        col,
+                        span,
+                        fonts,
+                    );
+                    let raise_y = -pt(26.0);
+                    let mut hdr_els = Vec::new();
+                    for el in &mut lbox.elements {
+                        if let LayoutElement::GlyphRun { baseline_y, .. } = el {
+                            *baseline_y += raise_y;
+                        }
+                    }
+                    let rx = (avail - rbox.width).max(Scaled::ZERO);
+                    for el in &mut rbox.elements {
+                        if let LayoutElement::GlyphRun { x, baseline_y, .. } = el {
+                            *x += rx;
+                            *baseline_y += raise_y;
+                        }
+                    }
+                    hdr_els.extend(lbox.elements);
+                    hdr_els.extend(rbox.elements);
+                    self.carryover.pending_vitems.push(VItem::Line(BrokenLine {
+                        width: avail,
+                        height: Scaled::ZERO,
+                        depth: Scaled::ZERO,
+                        left_offset: self.carryover.left_margin_extra,
+                        elements: hdr_els,
+                        vadjusts: Vec::new(),
+                        footnotes: Vec::new(),
+                        span,
+                    }));
+                }
+
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Bold, pt(12.0)),
+                        pt(13.8),
+                        true,
+                        true,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+
+                let non_email_cols: Vec<&Vec<ferritex_vm::vm::AuthorRow>> = rich_author
+                    .columns
+                    .iter()
+                    .filter(|c| c.iter().any(|r| !r.plain_text.starts_with('\x1B') && !r.items.is_empty()))
+                    .collect();
+
+                if non_email_cols.len() >= 2 {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(15.0)), false, span);
+                    let k = non_email_cols.len() as i32;
+                    let col_slot_w = Scaled::from_sp(avail.sp() / k);
+                    let base_fk = FontKey::styled(FontStyle::Roman, pt(12.0));
+                    let strut_h = pt(9.3);
+                    let strut_d = pt(4.0);
+                    let mut elements = Vec::new();
+                    let mut max_h = Scaled::ZERO;
+                    let mut max_d = Scaled::ZERO;
+
+                    for (ci, col) in non_email_cols.iter().enumerate() {
+                        let slot_x = Scaled::from_sp(col_slot_w.sp() * (ci as i32));
+                        let mut y = Scaled::ZERO;
+                        let mut saw_affil = false;
+                        let mut prev_d = Scaled::ZERO;
+                        let mut first_h = Scaled::ZERO;
+                        for (ri, row) in col.iter().enumerate() {
+                            if row.plain_text.starts_with('\x1B') || row.items.is_empty() {
+                                continue;
+                            }
+                            let b = self.rich_inline_hbox(
+                                &row.items,
+                                base_fk,
+                                fn_hsize,
+                                eqtb,
+                                fonts,
+                                hyphen,
+                                span,
+                            );
+                            let h = b.height.max(strut_h);
+                            let d = b.depth.max(strut_d);
+                            if ri == 0 {
+                                first_h = h;
+                            } else {
+                                y += prev_d + h;
+                                if row.is_affiliation && !saw_affil {
+                                    saw_affil = true;
+                                    y += pt(10.0);
+                                }
+                            }
+                            let bx = slot_x + Scaled::from_sp((col_slot_w.sp() - b.width.sp()) / 2);
+                            blit_box(&mut elements, &b, bx, y);
+                            prev_d = d;
+                        }
+                        max_h = max_h.max(first_h);
+                        max_d = max_d.max(y + prev_d);
+                    }
+                    self.append_line_to_vlist(
+                        BrokenLine {
+                            width: avail,
+                            height: max_h,
+                            depth: max_d,
+                            left_offset: self.carryover.left_margin_extra,
+                            elements,
+                            vadjusts: Vec::new(),
+                            footnotes: Vec::new(),
+                            span,
+                        },
+                        eqtb,
+                    );
+                } else if let Some(col) = non_email_cols.first() {
+                    self.push_vertical_glue(GlueSpec::fixed(pt(15.0)), false, span);
+                    let mut saw_affil = false;
+                    for row in *col {
+                        if row.plain_text.starts_with('\x1B') || row.items.is_empty() {
+                            continue;
+                        }
+                        if row.is_affiliation && !saw_affil {
+                            saw_affil = true;
+                            self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                        }
+                        self.typeset_rich_standalone_block(
+                            &row.items,
+                            FontKey::styled(FontStyle::Roman, pt(12.0)),
+                            pt(13.3),
+                            true,
+                            false,
+                            fn_hsize,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                    }
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(16.0)), false, span);
+            }
+            CONF_CLS_ACL => {
+                // `acl2016.sty`: `\vbox to \titlebox` (`5cm = 142.26pt` default, adjusted by `\addtolength\titlebox{...}`).
+                let tb_half_pt = (cls_flags >> 22) & 0x1FF;
+                let target_tb = pt(if tb_half_pt > 0 {
+                    (tb_half_pt as f64) * 0.5
+                } else {
+                    142.26
+                });
+                let start_h = vlist_natural_height(&self.carryover.pending_vitems);
+                self.push_vertical_glue(GlueSpec::fixed(pt(4.5)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Bold, pt(14.4)),
+                        pt(16.0),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                self.layout_conf_author_grid(
+                    rich_author,
+                    12.0,
+                    14.0,
+                    pt(9.8),
+                    12.0,
+                    true,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                let used_h = vlist_natural_height(&self.carryover.pending_vitems) - start_h;
+                let rem_post = (target_tb - used_h).max(pt(14.0));
+                self.push_vertical_glue(GlueSpec::fixed(rem_post), false, span);
+            }
+            _ => {
+                // `CONF_CLS_ICML` (`25`): `1pt` top rule -> `14.4/16.5` Bold centered title -> `1pt` bottom rule -> authors.
+                self.push_vertical_glue(GlueSpec::fixed(pt(6.0)), false, span);
+                self.push_maketitle_rule(pt(1.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                if !rich_title.is_empty() {
+                    self.typeset_rich_standalone_block(
+                        rich_title,
+                        FontKey::styled(FontStyle::Bold, pt(14.4)),
+                        pt(16.5),
+                        true,
+                        false,
+                        fn_hsize,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
+                }
+                self.push_vertical_glue(GlueSpec::fixed(pt(10.0)), false, span);
+                self.push_maketitle_rule(pt(1.0), eqtb, span);
+                self.push_vertical_glue(GlueSpec::fixed(pt(8.0)), false, span);
+                self.layout_conf_author_grid(
+                    rich_author,
+                    10.0,
+                    12.0,
+                    pt(16.0),
+                    6.0,
+                    false,
+                    fn_hsize,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
+                self.push_vertical_glue(GlueSpec::fixed(pt(14.0)), false, span);
+            }
+        }
+
+        eqtb.set_skip(SkipReg::PARSKIP, saved_parskip, false);
+    }
 }
 
 /// `\topsep + \partopsep` at normal size and in `\small`'s first-level lists
@@ -2784,6 +3715,13 @@ pub(in crate::engine) fn class_float_seps(cls_kind: i32, class_pt: i32) -> (Glue
     match cls_kind {
         1 => (g(10.2, 2.4, 2.4), g(18.6, 2.4, 4.8), g(10.2, 2.4, 2.4)),
         3 => (g(12.0, 6.0, 4.0), g(15.0, 8.0, 5.0), g(12.0, 6.0, 4.0)),
+        CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY => {
+            (g(10.0, 2.0, 2.0), g(14.0, 2.0, 4.0), g(10.0, 2.0, 2.0))
+        }
+        CONF_CLS_INTERSPEECH => (g(6.0, 2.0, 2.0), g(8.0, 2.0, 4.0), g(6.0, 2.0, 2.0)),
+        CONF_CLS_SPCONF | CONF_CLS_ICML => {
+            (g(8.0, 2.0, 2.0), g(10.0, 2.0, 4.0), g(8.0, 2.0, 2.0))
+        }
         _ if class_pt == 12 => (g(12.0, 2.0, 4.0), g(20.0, 2.0, 4.0), g(14.0, 4.0, 4.0)),
         _ => (g(12.0, 2.0, 2.0), g(20.0, 2.0, 4.0), g(12.0, 2.0, 2.0)),
     }

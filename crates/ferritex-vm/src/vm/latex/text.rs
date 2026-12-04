@@ -335,11 +335,15 @@ impl<'a> TexVm<'a> {
                 }
             }
             "ninept" => {
-                self.apply_nfss_size_and_bls(
-                    Scaled::from_pt_f64(9.0),
-                    Scaled::from_pt_f64(11.0),
-                    false,
-                );
+                if matches!(self.conf_cls_kind(), 22 | 23) {
+                    self.apply_conf_ninept(span);
+                } else {
+                    self.apply_nfss_size_and_bls(
+                        Scaled::from_pt_f64(9.0),
+                        Scaled::from_pt_f64(11.0),
+                        false,
+                    );
+                }
             }
             "usefont" => {
                 let _enc = self.read_braced_or_word_text();
@@ -768,11 +772,15 @@ impl<'a> TexVm<'a> {
         let name = self.bound_prim_name(cs_id).to_string();
         match name.as_str() {
             "eightpt" => {
-                self.apply_nfss_size_and_bls(
-                    Scaled::from_pt_f64(8.0),
-                    Scaled::from_pt_f64(9.5),
-                    false,
-                );
+                if matches!(self.conf_cls_kind(), 22 | 23) {
+                    self.apply_conf_eightpt();
+                } else {
+                    self.apply_nfss_size_and_bls(
+                        Scaled::from_pt_f64(8.0),
+                        Scaled::from_pt_f64(9.5),
+                        false,
+                    );
+                }
             }
             "tenpt" => {
                 self.apply_nfss_size_and_bls(

@@ -1607,6 +1607,54 @@ fn resolve_pdf_page_bbox(
     }
 }
 
+fn resolve_pdf_page_rotate(
+    objs: &std::collections::HashMap<u32, IndexedPdfObj<'_>>,
+    page_id: u32,
+) -> i32 {
+    let mut cur_id = Some(page_id);
+    for _ in 0..8 {
+        let Some(cid) = cur_id else { break };
+        let Some(obj) = objs.get(&cid) else { break };
+        let dict = obj.dict_or_body();
+        if let Some(raw_rot) = extract_pdf_scan_dict_entry(dict, b"/Rotate") {
+            let s = core::str::from_utf8(trim_pdf_ws_slice(raw_rot)).unwrap_or("");
+            let tok = s.split_ascii_whitespace().next().unwrap_or("");
+            if let Ok(deg) = tok.parse::<i32>() {
+                return deg.rem_euclid(360);
+            }
+        }
+        cur_id = extract_pdf_scan_dict_entry(dict, b"/Parent")
+            .map(trim_pdf_ws_slice)
+            .and_then(parse_pdf_indirect_ref);
+    }
+    0
+}
+
+fn apply_pdf_page_rotation(
+    bbox_bp: [f64; 4],
+    content_stream: Vec<u8>,
+    rot_deg: i32,
+) -> ([f64; 4], Vec<u8>) {
+    let rot = rot_deg.rem_euclid(360);
+    if !matches!(rot, 90 | 180 | 270) {
+        return (bbox_bp, content_stream);
+    }
+    let [x0, y0, x1, y1] = bbox_bp;
+    let w = (x1 - x0).abs().max(1.0);
+    let h = (y1 - y0).abs().max(1.0);
+    let (new_bbox, prefix) = match rot {
+        90 => ([0.0, 0.0, h, w], format!("q 0 -1 1 0 {:.4} {:.4} cm\n", -y0, x1)),
+        180 => ([0.0, 0.0, w, h], format!("q -1 0 0 -1 {:.4} {:.4} cm\n", x1, y1)),
+        270 => ([0.0, 0.0, h, w], format!("q 0 1 -1 0 {:.4} {:.4} cm\n", y1, -x0)),
+        _ => unreachable!(),
+    };
+    let mut wrapped = Vec::with_capacity(prefix.len() + content_stream.len() + 4);
+    wrapped.extend_from_slice(prefix.as_bytes());
+    wrapped.extend_from_slice(&content_stream);
+    wrapped.extend_from_slice(b"\nQ");
+    (new_bbox, wrapped)
+}
+
 fn parse_pdf_metadata(bytes: &[u8], page_num: u32) -> Option<GraphicMetadata> {
     let objs = index_pdf_objects_borrowed(bytes);
     let leaves = collect_pdf_leaf_pages(&objs);
@@ -1623,8 +1671,14 @@ fn parse_pdf_metadata(bytes: &[u8], page_num: u32) -> Option<GraphicMetadata> {
         .or_else(|| parse_pdf_box_bytes(bytes, b"/MediaBox"))
         .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
-    let w_bp = (bbox[2] - bbox[0]).abs().max(1.0);
-    let h_bp = (bbox[3] - bbox[1]).abs().max(1.0);
+    let rot = target_page.map_or(0, |pid| resolve_pdf_page_rotate(&objs, pid));
+    let raw_w_bp = (bbox[2] - bbox[0]).abs().max(1.0);
+    let raw_h_bp = (bbox[3] - bbox[1]).abs().max(1.0);
+    let (w_bp, h_bp) = if matches!(rot, 90 | 270) {
+        (raw_h_bp, raw_w_bp)
+    } else {
+        (raw_w_bp, raw_h_bp)
+    };
     // 1 PDF bp = 72.27 / 72.0 TeX pt
     let w_pt = w_bp * (72.27 / 72.0);
     let h_pt = h_bp * (72.27 / 72.0);
@@ -1704,6 +1758,8 @@ pub fn extract_pdf_page_form_num(bytes: &[u8], page_num: u32) -> Option<Extracte
         .or_else(|| parse_pdf_box_bytes(bytes, b"/BBox"))
         .unwrap_or([0.0, 0.0, 432.0, 288.0]);
 
+    let rot = target_page.map_or(0, |pid| resolve_pdf_page_rotate(&objs, pid));
+
     if let Some(pid) = target_page {
         if let Some(page_obj) = objs.get(&pid) {
             if let Some(contents_raw) =
@@ -1730,9 +1786,10 @@ pub fn extract_pdf_page_form_num(bytes: &[u8], page_num: u32) -> Option<Extracte
                             combined.extend_from_slice(&part);
                         }
                     }
+                    let (eff_bbox, eff_stream) = apply_pdf_page_rotation(bbox_bp, combined, rot);
                     return Some(ExtractedPdfForm {
-                        bbox_bp,
-                        content_stream: combined,
+                        bbox_bp: eff_bbox,
+                        content_stream: eff_stream,
                         page_obj_id: Some(pid),
                     });
                 }
@@ -1755,9 +1812,10 @@ pub fn extract_pdf_page_form_num(bytes: &[u8], page_num: u32) -> Option<Extracte
                 continue;
             }
             if let Some(decoded) = decode_pdf_stream_obj(dict, data) {
+                let (eff_bbox, eff_stream) = apply_pdf_page_rotation(bbox_bp, decoded, rot);
                 return Some(ExtractedPdfForm {
-                    bbox_bp,
-                    content_stream: decoded,
+                    bbox_bp: eff_bbox,
+                    content_stream: eff_stream,
                     page_obj_id: target_page,
                 });
             }

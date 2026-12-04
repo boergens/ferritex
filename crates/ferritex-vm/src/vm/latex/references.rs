@@ -88,7 +88,7 @@ impl<'a> TexVm<'a> {
             return false;
         }
         let cls_kind = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        matches!(cls_kind, 1 | 2 | 3 | 6 | 7 | 8 | 9)
+        matches!(cls_kind, 1 | 2 | 3 | 6 | 7 | 8 | 9 | 20 | 21 | 22 | 23)
     }
 
     fn cite_delims(&self, authoryear: bool) -> (char, char) {
@@ -757,8 +757,35 @@ impl<'a> TexVm<'a> {
                             from_authoryear_macro: true,
                         };
                     }
+                    "citename" | "Citename" => {
+                        i += 1;
+                        let raw_a = Self::collapse_bib_ws(&self.take_bib_group_text(
+                            slice,
+                            &mut i,
+                            drop_natexlab,
+                        ));
+                        let short_a = raw_a.trim_end_matches([',', ' ']).trim().to_string();
+                        let raw_y =
+                            Self::collapse_bib_ws(&self.bib_tokens_to_text(&slice[i..], drop_natexlab));
+                        let yr = raw_y
+                            .trim()
+                            .trim_start_matches('(')
+                            .trim_end_matches(')')
+                            .trim()
+                            .to_string();
+                        if !short_a.is_empty() && Self::has_valid_natbib_year(&yr, false) {
+                            return ParsedBibLabel::Natbib {
+                                short_author: short_a.clone(),
+                                year: yr,
+                                full_author: short_a,
+                                from_authoryear_macro: true,
+                            };
+                        }
+                        saw_natbib_cs = true;
+                        continue;
+                    }
                     "citenamefont" | "bibnamefont" | "bibfnamefont" | "natexlab" | "latin"
-                    | "citename" | "harvardand" | "BBA" | "BBAA" | "BOthers"
+                    | "harvardand" | "BBA" | "BBAA" | "BOthers"
                     | "BOthersPeriod" => {
                         saw_natbib_cs = true;
                     }

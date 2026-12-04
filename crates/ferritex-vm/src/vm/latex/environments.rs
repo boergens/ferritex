@@ -85,6 +85,9 @@ impl<'a> TexVm<'a> {
                     self.push_tokens(reopen.drain(..).collect());
                     return Some(self.make_title_command(span));
                 }
+                if let Some(conf_res) = self.try_begin_conf_style_abstract(span) {
+                    return conf_res;
+                }
                 self.open_group();
                 self.env_stack.push(env.clone());
                 self.push_env_hook(&format!("__ftx_env_beg_{env}"));
@@ -691,7 +694,10 @@ impl<'a> TexVm<'a> {
                     env.as_str(),
                     "keyword" | "keywords" | "IEEEkeywords" | "AMS" | "IAENGkeywords"
                 ) {
-                    self.push_scantokens_str("\\par\\noindent\\textbf{Keywords: }", span);
+                    let kw_prefix = self
+                        .conf_style_keywords_env_prefix()
+                        .unwrap_or("\\par\\noindent\\textbf{Keywords: }");
+                    self.push_scantokens_str(kw_prefix, span);
                 }
                 self.push_env_hook(&format!("__ftx_env_beg_{env}"));
                 return None;
@@ -1045,6 +1051,9 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 self.rebind_at_empty_non_long();
                 self.env_stack.push(env);
+                if let Some(conf_cmd) = self.try_begin_conf_style_bibliography(span) {
+                    return Some(conf_cmd);
+                }
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 return Some(StomachCommand::SectionHeading {
                     level: 1,
@@ -1145,6 +1154,9 @@ impl<'a> TexVm<'a> {
         }
         self.push_env_hook(&format!("__ftx_env_end_{env}"));
         if env == "abstract" {
+            if let Some(conf_res) = self.try_end_conf_style_abstract(span) {
+                return conf_res;
+            }
             // latex.ltx \end: the environment's end code (\endquotation's \par) runs
             // inside the group; the \endgroup follows.
             let eg = self.interner.intern("__ferritex_endgroup");

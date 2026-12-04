@@ -46,10 +46,20 @@ impl<'a> TexVm<'a> {
             // metadata strings (`pdftitle={...}`) keep `tokens_to_plain_text` semantics.
             let needs_geom_opts = matches!(
                 pkg_lower.as_str(),
-                "geometry" | "fullpage" | "setspace"
+                "geometry" | "fullpage" | "setspace" | "arxiv" | "spconf" | "locata"
             ) || pkg_lower.starts_with("neurips")
                 || pkg_lower.starts_with("nips")
-                || pkg_lower.starts_with("corl");
+                || pkg_lower.starts_with("corl")
+                || pkg_lower.starts_with("interspeech")
+                || pkg_lower.starts_with("icassp")
+                || pkg_lower.starts_with("waspaa")
+                || pkg_lower.starts_with("odyssey")
+                || pkg_lower.starts_with("acl")
+                || pkg_lower.starts_with("emnlp")
+                || pkg_lower.starts_with("naacl")
+                || pkg_lower.starts_with("eacl")
+                || pkg_lower.starts_with("coling")
+                || pkg_lower.starts_with("icml");
             let geom_opt_s = if needs_geom_opts {
                 if cached_expanded_opts.is_none() {
                     let s = if let Some(ref opt_toks) = opts {
@@ -64,9 +74,26 @@ impl<'a> TexVm<'a> {
             } else {
                 ""
             };
+            let cls_opts_s = self.get_internal_str("__ftx_class_opts").unwrap_or_default();
+            let combined_conf_opts = match (cls_opts_s.is_empty(), geom_opt_s.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => cls_opts_s,
+                (true, false) => geom_opt_s.to_string(),
+                (false, false) => format!("{cls_opts_s},{geom_opt_s}"),
+            };
 
-            let handled_geom =
-                self.apply_package_geometry(&pkg_lower, geom_opt_s, &mut switched_twocol, span);
+            let handled_geom = self.try_apply_conf_style_package(
+                base_pkg,
+                &pkg_lower,
+                &combined_conf_opts,
+                &mut switched_twocol,
+                span,
+            ) || self.apply_package_geometry(
+                &pkg_lower,
+                geom_opt_s,
+                &mut switched_twocol,
+                span,
+            );
             self.apply_algo_package_options(&pkg_lower, opts.as_deref());
 
             if !handled_geom
@@ -723,7 +750,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let body = self.read_macro_arg();
                 if name != "endnote" && self.in_maketitle_eval() {
-                    return self.emit_thanks_in_eval(body, span);
+                    return self.emit_thanks_in_eval(body, false, span);
                 }
                 let txt = self.tokens_to_plain_text(&body);
                 if self.in_document && !txt.trim().is_empty() {
@@ -1063,13 +1090,18 @@ impl<'a> TexVm<'a> {
         let cname = self.interner.resolve(cs_id).to_string();
         let opt = self.try_read_bracket_tokens();
         match cname.as_str() {
-            "ccsdesc" | "keywords" => {
+            "ccsdesc" => {
                 let _ = self.read_macro_arg();
+            }
+            "keywords" => {
+                let raw = self.read_macro_arg();
+                let _ = self.handle_conf_keywords_cmd(raw, span);
             }
             "thanks" => {
                 let body = self.read_macro_arg();
                 if self.in_maketitle_eval() {
-                    return self.emit_thanks_in_eval(body, span);
+                    let suppress_mark = matches!(self.conf_cls_kind(), 22 | 23);
+                    return self.emit_thanks_in_eval(body, suppress_mark, span);
                 }
                 if self.is_revtex_class()
                     && !self.in_local_pkg_or_cls()
@@ -1109,6 +1141,9 @@ impl<'a> TexVm<'a> {
             }
             "email" | "homepage" => {
                 let raw_url = self.read_verbatim_url_arg(false);
+                if cname == "email" && self.handle_conf_email(&raw_url, span) {
+                    return None;
+                }
                 if self.is_revtex_class()
                     && !self.in_local_pkg_or_cls()
                     && !self.revtex_maketitle_done()

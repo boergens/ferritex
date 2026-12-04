@@ -1470,7 +1470,7 @@ impl<'a> TexVm<'a> {
                     i += 1;
                     continue;
                 }
-                if cname == "__ferritex_and_col" {
+                if matches!(cname, "__ferritex_and_col" | "And" | "AND") {
                     filtered.push(Token::new(
                         TokenKind::ControlSeq(self.interner.intern("and")),
                         raw[i].span,
@@ -1676,6 +1676,7 @@ impl<'a> TexVm<'a> {
     pub(in crate::vm) fn emit_thanks_in_eval(
         &mut self,
         body: Vec<Token>,
+        suppress_marker: bool,
         span: SourceSpan,
     ) -> Option<StomachCommand> {
         let idx = self
@@ -1685,8 +1686,13 @@ impl<'a> TexVm<'a> {
             + 1;
         self.set_internal_str("__ftx_thanks_idx", &idx.to_string(), span);
         self.set_internal_toks(&format!("__ftx_thanks_body_{idx}"), body);
+        let prefix = if suppress_marker {
+            "\x01thanks_nomark:"
+        } else {
+            "\x01thanks:"
+        };
         Some(StomachCommand::Footnote {
-            marker: format!("\x01thanks:{idx}"),
+            marker: format!("{prefix}{idx}"),
             inline_superscript: true,
             text: String::new(),
             font_size: Scaled::ZERO,
@@ -1905,9 +1911,17 @@ impl<'a> TexVm<'a> {
                     text,
                     ..
                 } => {
-                    if let Some(idx_s) = marker.strip_prefix("\x01thanks:") {
+                    if let Some((idx_s, suppress_mark)) = marker
+                        .strip_prefix("\x01thanks:")
+                        .map(|s| (s, false))
+                        .or_else(|| marker.strip_prefix("\x01thanks_nomark:").map(|s| (s, true)))
+                    {
                         if let Ok(idx) = idx_s.parse::<usize>() {
-                            let sym = Self::fnsymbol_marker(idx);
+                            let sym = if suppress_mark {
+                                String::new()
+                            } else {
+                                Self::fnsymbol_marker(idx)
+                            };
                             let body = self
                                 .get_internal_toks(&format!("__ftx_thanks_body_{idx}"))
                                 .unwrap_or_default();
@@ -2015,10 +2029,40 @@ impl<'a> TexVm<'a> {
         let saved_pending_ends = core::mem::take(&mut self.pending_box_ends);
         let default_color = self.eqtb.color_rgba();
 
+        let cls_kind = self.conf_cls_kind();
+        let is_ruled_conf_grid = matches!(cls_kind, 20 | 21 | 24 | 25);
+        let is_speech_conf = matches!(cls_kind, 22 | 23);
+
         self.open_group();
         let roman_fk = FontKey::styled(FontStyle::Roman, author_size);
         let italic_fk = FontKey::styled(FontStyle::Italic, author_size);
-        self.eqtb.set_font(roman_fk, false);
+        let bold_fk = FontKey::styled(FontStyle::Bold, author_size);
+        let start_col_fk = if is_ruled_conf_grid {
+            bold_fk
+        } else if is_speech_conf {
+            italic_fk
+        } else {
+            roman_fk
+        };
+        if cls_kind == 24 {
+            // `acl2016.sty`: `\def\and{\unskip\enspace{\rm and}\enspace}` (same-line shared affiliation!).
+            let ig_cs = self.interner.intern("ignorespaces");
+            self.bind_conf_zero_arg_macro(
+                "and",
+                vec![
+                    Token::new(
+                        TokenKind::Char {
+                            ch: '\u{1A}',
+                            cat: CatCode::Other,
+                        },
+                        span,
+                    ),
+                    Token::new(TokenKind::ControlSeq(ig_cs), span),
+                ],
+                false,
+            );
+        }
+        self.eqtb.set_font(start_col_fk, false);
         let base_em = self.fonts.em_quad(roman_fk);
         self.in_hmode_hint = true;
         self.push_tokens(tokens);
@@ -2059,16 +2103,54 @@ impl<'a> TexVm<'a> {
                     color_rgba,
                     ..
                 } => {
+                    if ch == '\u{1A}' {
+                        while matches!(cur_items.last(), Some(TitleInline::Space { .. })) {
+                            cur_items.pop();
+                        }
+                        cur_items.push(TitleInline::HSkip {
+                            glue: GlueSpec::ZERO,
+                            em_permille: 500,
+                        });
+                        cur_items.push(TitleInline::Text {
+                            text: String::from("and"),
+                            style: RichStyleKind::Roman,
+                            scale_permille: 1000,
+                            color_rgba: None,
+                        });
+                        cur_items.push(TitleInline::HSkip {
+                            glue: GlueSpec::ZERO,
+                            em_permille: 500,
+                        });
+                        continue;
+                    }
+                    if ch == '\u{1C}' {
+                        flush_row(&mut columns, &mut cur_items, cur_is_affil);
+                        if !columns.last().unwrap().is_empty() {
+                            columns.push(Vec::new());
+                        }
+                        columns.last_mut().unwrap().push(AuthorRow {
+                            items: Vec::new(),
+                            is_affiliation: false,
+                            plain_text: String::from("\x1C"),
+                        });
+                        columns.push(Vec::new());
+                        cur_is_affil = false;
+                        self.eqtb.set_font(start_col_fk, false);
+                        continue;
+                    }
                     if ch == '\u{1D}' {
                         flush_row(&mut columns, &mut cur_items, cur_is_affil);
                         cur_is_affil = false;
-                        self.eqtb.set_font(roman_fk, false);
+                        self.eqtb.set_font(start_col_fk, false);
                         continue;
                     }
                     if ch == '\u{1E}' {
                         flush_row(&mut columns, &mut cur_items, cur_is_affil);
                         cur_is_affil = true;
-                        self.eqtb.set_font(italic_fk, false);
+                        self.eqtb.set_font(
+                            if is_speech_conf { roman_fk } else { italic_fk },
+                            false,
+                        );
                         continue;
                     }
                     if ch == '\u{1F}' {
@@ -2077,10 +2159,11 @@ impl<'a> TexVm<'a> {
                             columns.push(Vec::new());
                         }
                         cur_is_affil = false;
-                        self.eqtb.set_font(roman_fk, false);
+                        self.eqtb.set_font(start_col_fk, false);
                         continue;
                     }
-                    let (st, sc) = self.classify_rich_font(font, cur_is_affil, author_size);
+                    let default_it = cur_is_affil && !is_speech_conf && !is_ruled_conf_grid;
+                    let (st, sc) = self.classify_rich_font(font, default_it, author_size);
                     let col = (color_rgba != default_color).then_some(color_rgba);
                     Self::push_text_char_to_inlines(&mut cur_items, ch, st, sc, col);
                 }
@@ -2124,9 +2207,9 @@ impl<'a> TexVm<'a> {
                 }
                 StomachCommand::ForceLineBreak { .. } | StomachCommand::EndParagraph { .. } => {
                     flush_row(&mut columns, &mut cur_items, cur_is_affil);
-                    // A `\\` inside regular `\author{Alice \\ Dept}` stays non-italic unless marked
-                    // as affiliation; inside an affiliation block (`\address{Line1 \\ Line2}`) it
-                    // stays italic!
+                    if is_ruled_conf_grid && !cur_is_affil {
+                        self.eqtb.set_font(roman_fk, false);
+                    }
                 }
                 StomachCommand::InlineMath { formula, .. } => {
                     if !formula.list.is_empty() {
@@ -2164,9 +2247,17 @@ impl<'a> TexVm<'a> {
                     text,
                     ..
                 } => {
-                    if let Some(idx_s) = marker.strip_prefix("\x01thanks:") {
+                    if let Some((idx_s, suppress_mark)) = marker
+                        .strip_prefix("\x01thanks:")
+                        .map(|s| (s, false))
+                        .or_else(|| marker.strip_prefix("\x01thanks_nomark:").map(|s| (s, true)))
+                    {
                         if let Ok(idx) = idx_s.parse::<usize>() {
-                            let sym = Self::fnsymbol_marker(idx);
+                            let sym = if suppress_mark {
+                                String::new()
+                            } else {
+                                Self::fnsymbol_marker(idx)
+                            };
                             let body = self
                                 .get_internal_toks(&format!("__ftx_thanks_body_{idx}"))
                                 .unwrap_or_default();
@@ -3052,41 +3143,60 @@ impl<'a> TexVm<'a> {
         let cls_flags = self.eqtb.count(4238);
         let cls_kind = cls_flags & 0xFF;
         let revtex_preprint = (cls_flags & (1 << 10)) != 0 || class_pt == 12;
-        let title_pt = match cls_kind {
-            1 => 24.0,
-            2 => {
-                if revtex_preprint {
-                    14.4
-                } else {
-                    12.0
+        let conf_pts = Self::conf_style_title_author_pt(cls_kind, class_pt);
+        let title_pt = if let Some((tp, _)) = conf_pts {
+            tp
+        } else {
+            match cls_kind {
+                1 => 24.0,
+                2 => {
+                    if revtex_preprint {
+                        14.4
+                    } else {
+                        12.0
+                    }
                 }
+                5 => match class_pt {
+                    11 => 11.0,
+                    12 => 12.0,
+                    _ => 10.0,
+                },
+                6 => 14.4,
+                _ => latex_size_pt(class_pt, LatexSize::Large3).0,
             }
-            5 => match class_pt {
-                11 => 11.0,
-                12 => 12.0,
-                _ => 10.0,
-            },
-            6 => 14.4,
-            _ => latex_size_pt(class_pt, LatexSize::Large3).0,
         };
-        let author_pt = match cls_kind {
-            1 => 11.0,
-            2 => {
-                if revtex_preprint {
-                    12.0
-                } else {
-                    10.0
+        let author_pt = if let Some((_, ap)) = conf_pts {
+            ap
+        } else {
+            match cls_kind {
+                1 => 11.0,
+                2 => {
+                    if revtex_preprint {
+                        12.0
+                    } else {
+                        10.0
+                    }
                 }
+                5 => 8.0,
+                6 => 10.0,
+                _ => latex_size_pt(class_pt, LatexSize::Large).0,
             }
-            5 => 8.0,
-            6 => 10.0,
-            _ => latex_size_pt(class_pt, LatexSize::Large).0,
         };
         let date_pt = if cls_kind == 2 {
             if revtex_preprint { 10.95 } else { 9.0 }
+        } else if cls_kind == 21 {
+            10.0
         } else {
             latex_size_pt(class_pt, LatexSize::Large).0
         };
+
+        if cls_kind == 24 {
+            if let Some(tb_sp) = self.lookup_acl_titlebox_sp() {
+                let half_pt = (((tb_sp as f64) / 65536.0) * 2.0).round().clamp(1.0, 511.0) as i32;
+                let cur = self.eqtb.count(4238) & !(0x1FF << 22);
+                self.eqtb.set_count(4238, cur | (half_pt << 22), true);
+            }
+        }
 
         self.set_internal_str("__ftx_in_maketitle_eval", "1", span);
         self.set_internal_str("__ftx_thanks_idx", "0", span);
@@ -3094,17 +3204,22 @@ impl<'a> TexVm<'a> {
         let title_synced = self
             .get_internal_str("__ftx_title_sync")
             .is_some_and(|s| s == self.title_text);
-        let rich_title = if title_synced {
+        let raw_rich_title = if title_synced {
             let toks = self.get_internal_toks("__ftx_title_toks").unwrap_or_default();
             self.eval_tokens_to_inlines(toks, Scaled::from_pt_f64(title_pt), false, span)
         } else {
             Self::plain_str_to_inlines(self.title_text.trim())
         };
+        let rich_title = if cls_kind == 21 {
+            super::conf_styles::to_small_caps_inlines(&raw_rich_title)
+        } else {
+            raw_rich_title
+        };
 
         let author_synced = self
             .get_internal_str("__ftx_author_sync")
             .is_some_and(|s| s == self.author_text);
-        let (rich_author, evaluated_author_str) =
+        let (mut rich_author, evaluated_author_str) =
             if cls_kind == 2 && self.get_internal_usize("__ftx_rvx_n") > 0 {
                 let affil_pt = if revtex_preprint { 10.95 } else { 9.0 };
                 self.build_revtex_author_block(
@@ -3121,6 +3236,28 @@ impl<'a> TexVm<'a> {
                     self.author_text.clone(),
                 )
             };
+        if matches!(cls_kind, 22 | 23) {
+            if let Some(email) = self.get_internal_str("__ftx_conf_email") {
+                let em_trim = email.trim();
+                if !em_trim.is_empty() {
+                    let row = AuthorRow {
+                        items: vec![TitleInline::Text {
+                            text: em_trim.to_string(),
+                            style: RichStyleKind::Typewriter,
+                            scale_permille: 750,
+                            color_rgba: None,
+                        }],
+                        is_affiliation: true,
+                        plain_text: format!("\x1B{em_trim}"),
+                    };
+                    if let Some(last_col) = rich_author.columns.last_mut() {
+                        last_col.push(row);
+                    } else {
+                        rich_author.columns.push(vec![row]);
+                    }
+                }
+            }
+        }
         if !evaluated_author_str.is_empty() {
             self.author_text = evaluated_author_str.clone();
             self.set_internal_str("__ftx_author_sync", &evaluated_author_str, span);
@@ -3129,11 +3266,21 @@ impl<'a> TexVm<'a> {
         let date_synced = self
             .get_internal_str("__ftx_date_sync")
             .is_some_and(|s| s == self.date_text);
-        let rich_date = if date_synced {
+        let (eff_date_str, rich_date) = if date_synced {
             let toks = self.get_internal_toks("__ftx_date_toks").unwrap_or_default();
-            self.eval_tokens_to_inlines(toks, Scaled::from_pt_f64(date_pt), false, span)
+            (
+                self.date_text.clone(),
+                self.eval_tokens_to_inlines(toks, Scaled::from_pt_f64(date_pt), false, span),
+            )
+        } else if cls_kind == 21 && self.date_text.trim().is_empty() {
+            let td = self.job_date.latex_today();
+            let inlines = Self::plain_str_to_inlines(&td);
+            (td, inlines)
         } else {
-            Self::plain_str_to_inlines(self.date_text.trim())
+            (
+                self.date_text.clone(),
+                Self::plain_str_to_inlines(self.date_text.trim()),
+            )
         };
 
         self.set_internal_str("__ftx_in_maketitle_eval", "0", span);
@@ -3149,7 +3296,7 @@ impl<'a> TexVm<'a> {
         StomachCommand::MakeTitle {
             title: self.title_text.clone(),
             author: self.author_text.clone(),
-            date: self.date_text.clone(),
+            date: eff_date_str,
             rich_title,
             rich_author,
             rich_date,
