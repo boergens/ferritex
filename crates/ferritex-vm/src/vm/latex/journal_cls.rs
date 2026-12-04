@@ -200,12 +200,13 @@ impl<'a> TexVm<'a> {
                 self.set_internal_toks("__ftx_mn_pagerange_toks", Vec::new());
                 self.set_internal_str("__ftx_mn_pubyear", "0000", span);
                 self.set_internal_str("__ftx_mn_volume", "000", span);
-                self.set_eqtb_str_toks(TOKS_PUBYEAR, "0000", span);
+                self.set_eqtb_str_toks(TOKS_PUBYEAR, "0000\x1f000\x1f000--000", span);
 
                 self.bind_prim_global("pagerange", PrimId::AuthorMeta);
                 self.bind_prim_global("pubyear", PrimId::AuthorMeta);
                 self.bind_prim_global("volume", PrimId::AuthorMeta);
                 self.bind_prim_global("nokeywords", PrimId::AuthorMeta);
+                self.bind_prim_global("appendix", PrimId::Appendix);
                 self.bind_prim_global("ftxMnNewauthor", PrimId::Relax);
                 self.define_simple_macro("newauthor", 0, "\\ftxMnNewauthor", span);
                 if self.vfs.read_file("tcrm0800.tfm").is_some() {
@@ -711,9 +712,10 @@ impl<'a> TexVm<'a> {
             }
             ("mn2e" | "mnras", "pagerange") => {
                 let raw = self.read_macro_arg();
-                let plain = Self::normalize_ws_key(&self.tokens_to_plain_text(&raw));
+                let plain = self.resolve_mn2e_pagerange(&raw);
                 self.set_internal_str("__ftx_mn_pagerange", &plain, span);
                 self.set_internal_toks("__ftx_mn_pagerange_toks", raw);
+                self.sync_mn2e_footer_toks(span);
                 return Some(None);
             }
             ("mn2e" | "mnras", "pubyear") => {
@@ -721,7 +723,7 @@ impl<'a> TexVm<'a> {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     self.set_internal_str("__ftx_mn_pubyear", trimmed, span);
-                    self.set_eqtb_str_toks(TOKS_PUBYEAR, trimmed, span);
+                    self.sync_mn2e_footer_toks(span);
                 }
                 return Some(None);
             }
@@ -730,6 +732,7 @@ impl<'a> TexVm<'a> {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     self.set_internal_str("__ftx_mn_volume", trimmed, span);
+                    self.sync_mn2e_footer_toks(span);
                 }
                 return Some(None);
             }
@@ -742,7 +745,7 @@ impl<'a> TexVm<'a> {
                     let par_id = self.interner.intern("par");
                     let end_id = self.interner.intern("__ferritex_endspanhdr");
                     let mut seq = vec![Token::new(TokenKind::ControlSeq(par_id), span)];
-                    seq.extend(self.tokenize_tex_snippet("\\vspace{16pt}", span));
+                    seq.extend(self.tokenize_tex_snippet("\\vspace{37pt}", span));
                     seq.push(Token::new(TokenKind::ControlSeq(end_id), span));
                     self.push_tokens(seq);
                 }
@@ -1290,6 +1293,99 @@ impl<'a> TexVm<'a> {
         segments
     }
 
+    fn resolve_mn2e_pagerange(&self, raw: &[Token]) -> String {
+        if raw.is_empty() {
+            return String::from("1--1");
+        }
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            match raw[i].kind {
+                TokenKind::ControlSeq(cid) => {
+                    let cname = self.interner.resolve(cid);
+                    if cname == "pageref" || cname == "ref" {
+                        i += 1;
+                        while i < raw.len()
+                            && matches!(raw[i].kind, TokenKind::Char { cat: CatCode::Space, .. } | TokenKind::Char { ch: '*', .. })
+                        {
+                            i += 1;
+                        }
+                        let mut key = String::new();
+                        if i < raw.len()
+                            && matches!(raw[i].kind, TokenKind::Char { cat: CatCode::BeginGroup, .. })
+                        {
+                            let mut depth = 1i32;
+                            i += 1;
+                            while i < raw.len() && depth > 0 {
+                                match raw[i].kind {
+                                    TokenKind::Char { cat: CatCode::BeginGroup, .. } => depth += 1,
+                                    TokenKind::Char { cat: CatCode::EndGroup, .. } => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            i += 1;
+                                            break;
+                                        }
+                                    }
+                                    TokenKind::Char { ch, .. } => key.push(ch),
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                        }
+                        let kt = key.trim();
+                        if cname == "pageref" {
+                            let pg = self
+                                .label_pages
+                                .get(kt)
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| String::from("1"));
+                            out.push_str(&pg);
+                        } else {
+                            let rf = self
+                                .labels
+                                .get(kt)
+                                .cloned()
+                                .unwrap_or_else(|| String::from("1"));
+                            out.push_str(&rf);
+                        }
+                        continue;
+                    }
+                }
+                TokenKind::Char { ch, cat, .. } => {
+                    if !matches!(cat, CatCode::BeginGroup | CatCode::EndGroup) {
+                        out.push(ch);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let clean = Self::normalize_ws_key(&out);
+        if clean.is_empty() {
+            String::from("1--1")
+        } else {
+            clean
+        }
+    }
+
+    fn sync_mn2e_footer_toks(&mut self, span: SourceSpan) {
+        let pubyr = self
+            .get_internal_str("__ftx_mn_pubyear")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("0000"));
+        let vol = self
+            .get_internal_str("__ftx_mn_volume")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("000"));
+        let pr = self
+            .get_internal_toks("__ftx_mn_pagerange_toks")
+            .filter(|t| !t.is_empty())
+            .map(|t| self.resolve_mn2e_pagerange(&t))
+            .or_else(|| self.get_internal_str("__ftx_mn_pagerange").filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| String::from("1--1"));
+        self.set_eqtb_str_toks(TOKS_PUBYEAR, &format!("{pubyr}\x1f{vol}\x1f{pr}"), span);
+    }
+
     fn emit_mn2e_maketitle(&mut self, span: SourceSpan) -> Option<StomachCommand> {
         if self
             .get_internal_str("__ftx_maketitle_used")
@@ -1298,6 +1394,7 @@ impl<'a> TexVm<'a> {
             return None;
         }
         self.set_internal_str("__ftx_maketitle_used", "1", span);
+        self.sync_mn2e_footer_toks(span);
 
         let twocol = self.eqtb.count(CountReg::COLUMN_COUNT) >= 2;
         if twocol {
@@ -1368,7 +1465,7 @@ impl<'a> TexVm<'a> {
                     seq.extend(self.tokenize_tex_snippet("\\par}", span));
                 } else {
                     if idx > 0 && !prev_affil {
-                        seq.extend(self.tokenize_tex_snippet("\\vspace{6pt}", span));
+                        seq.extend(self.tokenize_tex_snippet("\\vspace{14pt}", span));
                     }
                     seq.extend(self.tokenize_tex_snippet(
                         "{\\raggedright\\normalfont\\itshape\\fontsize{8pt}{9.5pt}\\selectfont\\noindent ",
@@ -1383,7 +1480,7 @@ impl<'a> TexVm<'a> {
 
         // 4. Date line (`8pt / 10pt`)
         seq.extend(self.tokenize_tex_snippet(
-            "\\vspace{12pt}{\\normalfont\\fontsize{8pt}{10pt}\\selectfont\\noindent ",
+            "\\vspace{22pt}{\\normalfont\\fontsize{8pt}{10pt}\\selectfont\\noindent ",
             span,
         ));
         if explicit_date {
@@ -1391,7 +1488,7 @@ impl<'a> TexVm<'a> {
         } else {
             seq.extend(Self::str_to_tokens(&printed_date, span));
         }
-        seq.extend(self.tokenize_tex_snippet("\\par}\\vspace{12pt}", span));
+        seq.extend(self.tokenize_tex_snippet("\\par}\\vspace{32pt}", span));
 
         self.push_tokens(seq);
         if twocol {
@@ -1922,11 +2019,11 @@ impl<'a> TexVm<'a> {
                     Token::new(TokenKind::ControlSeq(eg), span),
                 ];
                 if close_span {
-                    seq.extend(self.tokenize_tex_snippet("\\vspace{20pt}", span));
+                    seq.extend(self.tokenize_tex_snippet("\\vspace{37pt}", span));
                     let end_id = self.interner.intern("__ferritex_endspanhdr");
                     seq.push(Token::new(TokenKind::ControlSeq(end_id), span));
                 } else {
-                    seq.extend(self.tokenize_tex_snippet("\\vspace{16pt}", span));
+                    seq.extend(self.tokenize_tex_snippet("\\vspace{37pt}", span));
                 }
                 self.push_tokens(seq);
                 return Some(None);

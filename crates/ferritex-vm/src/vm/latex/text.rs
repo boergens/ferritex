@@ -776,6 +776,23 @@ impl<'a> TexVm<'a> {
             Self::ieeetran_size_sp(class_pt, (flags & LAYOUT_FLAG_IEEE_COMPSOC) != 0, size)
         } else if (flags & 0xFF) == 3 {
             Self::acm_size_sp(class_pt, flags, size)
+        } else if (flags & 0xFF) == 10 {
+            // `mn2e.cls` (lines 88-141): `\small` and `\footnotesize` are both `8pt / 10pt`
+            // (optical `cmr8`), `\normalsize` is `9pt / 11pt` (twocolumn) or `9pt / 12pt`,
+            // `\large` is `10pt / 11pt` (twocolumn) or `10pt / 12pt`, `\Large` is `12pt / 14pt`.
+            let twocol = self.eqtb.count(CountReg::COLUMN_COUNT) >= 2;
+            let (pt, bls) = match size {
+                LatexSize::Tiny => (5.0, 6.0),
+                LatexSize::Script => (6.0, 8.0),
+                LatexSize::Footnote | LatexSize::Small => (8.0, 10.0),
+                LatexSize::Normal => (9.0, if twocol { 11.0 } else { 12.0 }),
+                LatexSize::Large => (10.0, if twocol { 11.0 } else { 12.0 }),
+                LatexSize::Large2 => (12.0, 14.0),
+                LatexSize::Large3 => (14.0, 17.0),
+                LatexSize::Huge => (17.0, 20.0),
+                LatexSize::Huge2 => (20.0, 25.0),
+            };
+            (Scaled::from_pt_f64(pt), Scaled::from_pt_f64(bls))
         } else {
             let (pt, bls) = latex_size_pt(class_pt, size);
             (Scaled::from_pt_f64(pt), Scaled::from_pt_f64(bls))
@@ -1313,7 +1330,7 @@ impl<'a> TexVm<'a> {
                 };
                 self.in_hmode_hint = true;
                 let restore = format!(
-                    "\\hsize={eff_w}sp\\columnwidth={eff_w}sp\\linewidth={eff_w}sp\\parindent=0pt\\parskip=0pt\\leftskip=0pt\\rightskip=0pt\\tolerance=9999\\emergencystretch=3em\\noindent "
+                    "\\hsize={eff_w}sp\\textwidth={eff_w}sp\\columnwidth={eff_w}sp\\linewidth={eff_w}sp\\parindent=0pt\\parskip=0pt\\leftskip=0pt\\rightskip=0pt\\tolerance=9999\\emergencystretch=3em\\noindent "
                 );
                 if pos_s.contains('t') {
                     let mut seq = self.tokenize_tex_snippet(&format!("{{\\vtop{{{restore}"), span);

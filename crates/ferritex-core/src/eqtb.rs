@@ -511,6 +511,20 @@ impl CountReg {
     pub const LATEX_TEMPCNT_B: usize = 4278;
     pub const LATEX_TEMPCNT_C: usize = 4279;
     pub const LATEX_MSCOUNT: usize = 4280;
+    /// Packed caption, pagestyle, and `floatpag` flags (dedicated slot `4282`).
+    pub const CAPTION_PAGESTYLE_FLAGS: usize = 4282;
+    pub const CAP_FLAG_SMALL: i32 = 1 << 0;
+    pub const CAP_FLAG_FOOTNOTE: i32 = 1 << 1;
+    pub const CAP_FLAG_SCRIPT: i32 = 1 << 2;
+    pub const CAP_FLAG_BF_LABEL: i32 = 1 << 3;
+    pub const CAP_FLAG_IT_TEXT: i32 = 1 << 4;
+    pub const PS_FLAG_EXPLICIT_NONEMPTY: i32 = 1 << 5;
+    pub const PS_FLAG_EXPLICIT_EMPTY: i32 = 1 << 6;
+    pub const FLOATPAG_FLAG_EMPTY: i32 = 1 << 7;
+    pub const FLOATPAG_FLAG_HEADINGS: i32 = 1 << 8;
+    pub const PS_FLAG_P1_EMPTY: i32 = 1 << 9;
+    pub const ARXIV_HDR_FLAG_RHEAD: i32 = 1 << 10;
+    pub const CAP_FLAG_PKG_LOADED: i32 = 1 << 11;
     // Per-type register allocator cursors (`4284..=4289`)
     pub const NEXT_ALLOC_COUNT: usize = 4284;
     pub const NEXT_ALLOC_DIMEN: usize = 4285;
@@ -747,6 +761,8 @@ impl ToksReg {
     pub const LATEX_TEMPTOKEN_B: usize = 4113;
     pub const LATEX_HEADLINE: usize = 4114;
     pub const LATEX_FOOTLINE: usize = 4115;
+    /// `arxiv.sty` running header string (`<SHORT TITLE> - <DATE>`, dedicated slot `4123`).
+    pub const ARXIV_RUNNING_HEADER: usize = 4123;
     pub const ALLOC_BASE: usize = 4128;
     pub const ALLOC_LIMIT: usize = 4352;
     pub const TOTAL_SLOTS: usize = 4352;

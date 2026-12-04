@@ -239,6 +239,19 @@ impl<'a> TexVm<'a> {
             | "compactdesc" | "inparaenum" | "inparaitem" | "inparadesc" | "asparaenum"
             | "asparaitem" | "asparadesc" | "itemize*" | "enumerate*"
             | "description*" => {
+                let is_std_12pt = (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
+                    && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+                    && self.eqtb.count(CountReg::CLASS_PT) == 12;
+                if is_std_12pt && self.in_hmode_hint {
+                    self.in_hmode_hint = false;
+                    self.push_tex_snippet(&format!("\\begin{{{env}}}"), span);
+                    let (safe_offset, line) = self.current_safe_main_cursor();
+                    return Some(StomachCommand::EndParagraph {
+                        span,
+                        safe_offset,
+                        line,
+                    });
+                }
                 let is_enum_env = matches!(
                     env.as_str(),
                     "enumerate" | "enumerate*" | "compactenum" | "inparaenum" | "asparaenum"
@@ -249,6 +262,23 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 let depth = self.eqtb.count(CountReg::ITEM_DEPTH) + 1;
                 self.eqtb.set_count(CountReg::ITEM_DEPTH, depth, false);
+                if is_std_12pt && !env.starts_with("compact") && !env.starts_with("inpara") {
+                    self.eqtb.set_dimen(
+                        DimenReg::PARINDENT,
+                        self.eqtb.dimen(DimenReg::LATEX_LISTPARINDENT),
+                        false,
+                    );
+                    let ps = if depth == 1 {
+                        self.eqtb.skip(SkipReg::LATEX_PARSEP)
+                    } else {
+                        GlueSpec::new(
+                            Scaled::from_pt_f64(2.5),
+                            Scaled::ONE_PT,
+                            Scaled::ONE_PT,
+                        )
+                    };
+                    self.eqtb.set_skip(SkipReg::PARSKIP, ps, false);
+                }
                 if is_enum_env {
                     self.eqtb.set_count(CountReg::ENUM_I, 0, false);
                     let style = opt
@@ -293,6 +323,7 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
@@ -377,22 +408,32 @@ impl<'a> TexVm<'a> {
                     let _ = self.try_read_bracket_tokens();
                 }
                 self.open_group();
-                let margin = GlueSpec::fixed(Scaled::from_pt_f64(25.0));
+                let is_std_12pt = (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
+                    && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+                    && self.eqtb.count(CountReg::CLASS_PT) == 12;
+                let margin_w = if is_std_12pt {
+                    self.eqtb
+                        .dimen(DimenReg::LATEX_LEFTMARGINI)
+                        .max(Scaled::from_pt_f64(25.0))
+                } else {
+                    Scaled::from_pt_f64(25.0)
+                };
                 let cur_l = self.eqtb.skip(SkipReg::LEFT_SKIP);
                 let cur_r = self.eqtb.skip(SkipReg::RIGHT_SKIP);
                 self.eqtb.set_skip(
                     SkipReg::LEFT_SKIP,
-                    GlueSpec::fixed(cur_l.width + margin.width),
+                    GlueSpec::fixed(cur_l.width + margin_w),
                     false,
                 );
                 self.eqtb.set_skip(
                     SkipReg::RIGHT_SKIP,
-                    GlueSpec::fixed(cur_r.width + margin.width),
+                    GlueSpec::fixed(cur_r.width + margin_w),
                     false,
                 );
                 if env == "quotation" {
+                    let q_pi = if is_std_12pt { 18.0 } else { 15.0 };
                     self.eqtb
-                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(15.0), false);
+                        .set_dimen(DimenReg::PARINDENT, Scaled::from_pt_f64(q_pi), false);
                     self.eqtb.set_skip(
                         SkipReg::PARSKIP,
                         GlueSpec::new(Scaled::ZERO, Scaled::ONE_PT, Scaled::ZERO),
@@ -400,25 +441,31 @@ impl<'a> TexVm<'a> {
                     );
                 } else {
                     self.eqtb.set_dimen(DimenReg::PARINDENT, Scaled::ZERO, false);
-                    self.eqtb.set_skip(
-                        SkipReg::PARSKIP,
+                    let q_ps = if is_std_12pt {
+                        self.eqtb.skip(SkipReg::LATEX_PARSEP)
+                    } else {
                         GlueSpec::new(
                             Scaled::from_pt_f64(4.0),
                             Scaled::from_pt_f64(2.0),
                             Scaled::ONE_PT,
-                        ),
-                        false,
-                    );
+                        )
+                    };
+                    self.eqtb.set_skip(SkipReg::PARSKIP, q_ps, false);
                 }
                 self.env_stack.push(env.clone());
                 self.push_env_hook(&format!("__ftx_env_beg_{env}"));
                 let (safe_offset, line) = self.current_safe_main_cursor();
-                return Some(StomachCommand::VSkip {
-                    glue: GlueSpec::new(
+                let top_glue = if is_std_12pt {
+                    self.eqtb.skip(SkipReg::LATEX_TOPSEP)
+                } else {
+                    GlueSpec::new(
                         Scaled::from_pt_f64(8.0),
                         Scaled::from_pt_f64(2.0),
                         Scaled::from_pt_f64(4.0),
-                    ),
+                    )
+                };
+                return Some(StomachCommand::VSkip {
+                    glue: top_glue,
                     star: false,
                     span,
                     safe_offset,
@@ -864,6 +911,7 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }
@@ -1209,15 +1257,55 @@ impl<'a> TexVm<'a> {
             env.as_str(),
             "quote" | "quotation" | "verse" | "displayquote" | "blockquote"
         ) {
+            let is_std_12pt = (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
+                && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+                && self.eqtb.count(CountReg::CLASS_PT) == 12;
             let par_id = self.interner.intern("par");
             let eg = self.interner.intern("__ferritex_endgroup");
             let mut seq = vec![
                 Token::new(TokenKind::ControlSeq(par_id), span),
                 Token::new(TokenKind::ControlSeq(eg), span),
             ];
-            seq.extend(self.tokenize_tex_snippet("\\vspace{8pt plus 2pt minus 4pt}", span));
+            let post_snip = if is_std_12pt {
+                "\\vspace{10pt plus 4pt minus 6pt}"
+            } else {
+                "\\vspace{8pt plus 2pt minus 4pt}"
+            };
+            seq.extend(self.tokenize_tex_snippet(post_snip, span));
             self.push_tokens(seq);
             return None;
+        }
+        if matches!(
+            env.as_str(),
+            "itemize"
+                | "enumerate"
+                | "description"
+                | "compactitem"
+                | "compactenum"
+                | "compactdesc"
+                | "inparaenum"
+                | "inparaitem"
+                | "inparadesc"
+                | "asparaenum"
+                | "asparaitem"
+                | "asparadesc"
+                | "itemize*"
+                | "enumerate*"
+                | "description*"
+                | "list"
+        ) {
+            self.in_hmode_hint = false;
+            let cur_depth = self.eqtb.count(CountReg::ITEM_DEPTH).max(1);
+            let outer_depth = (cur_depth - 1).max(0);
+            let outer_indent = self.list_cumulative_leftmargin(outer_depth);
+            let eg = self.interner.intern("__ferritex_endgroup");
+            self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
+            return Some(StomachCommand::ListItem {
+                marker: String::from("\x00endlist"),
+                indent: outer_indent,
+                dest: None,
+                span,
+            });
         }
         if matches!(
             env.as_str(),
@@ -1448,10 +1536,42 @@ impl<'a> TexVm<'a> {
         self.in_hmode_hint = true;
         Some(StomachCommand::ListItem {
             marker,
-            indent: Scaled::from_pt_f64(18.0 * (depth as f64)),
+            indent: self.list_cumulative_leftmargin(depth),
             dest: None,
             span,
         })
+    }
+
+    fn list_cumulative_leftmargin(&self, depth: i32) -> Scaled {
+        if depth <= 0 {
+            return Scaled::ZERO;
+        }
+        let is_std_12pt = (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
+            && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+            && self.eqtb.count(CountReg::CLASS_PT) == 12;
+        if is_std_12pt {
+            let regs = [
+                DimenReg::LATEX_LEFTMARGINI,
+                DimenReg::LATEX_LEFTMARGINII,
+                DimenReg::LATEX_LEFTMARGINIII,
+                DimenReg::LATEX_LEFTMARGINIV,
+                DimenReg::LATEX_LEFTMARGINV,
+                DimenReg::LATEX_LEFTMARGINVI,
+            ];
+            let mut sum = Scaled::ZERO;
+            for i in 0..(depth as usize) {
+                let r = regs[i.min(regs.len() - 1)];
+                let d = self.eqtb.dimen(r);
+                sum += if d.sp() > 0 {
+                    d
+                } else {
+                    Scaled::from_pt_f64(18.0)
+                };
+            }
+            sum
+        } else {
+            Scaled::from_pt_f64(18.0 * (depth as f64))
+        }
     }
 
     /// `dispatch_primitive` for `PrimId::CenterDecl`.
@@ -2060,7 +2180,11 @@ impl<'a> TexVm<'a> {
             } else {
                 sec.to_string()
             };
-            format!("{sec_s}.{n}")
+            if in_appendix && (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 10 {
+                format!("{sec_s}{n}")
+            } else {
+                format!("{sec_s}.{n}")
+            }
         } else {
             n.to_string()
         }

@@ -72,12 +72,13 @@ impl StomachBuilder {
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         let (top_frac, dbl_top_frac) = match cls_kind {
             1 => (0.90, 0.80),
-            2 => (0.90, 0.90),
+            2 | 10 => (0.90, 0.90),
             3 => (0.97, 0.97),
             _ => (0.70, 0.72),
         };
         let (floatsep, textfloatsep, intextsep) = Self::effective_float_seps(eqtb, spanning);
         let bang = spec_str.contains('!');
+        let allows_page = spec_str.contains('p');
         let placement = if spec_str.contains('H') || spec_str.contains('h') {
             FloatPlacement::Here
         } else if spec_str.contains('t') {
@@ -120,6 +121,7 @@ impl StomachBuilder {
                 && !self.carryover.has_boxes_on_page
                 && self.hlist.is_empty()
                 && self.carryover.pending_spanning_floats.is_empty()
+                && self.carryover.pending_top_floats.is_empty()
                 && self.carryover.top_spanning_height + sep_before + float_h <= max_span_h
             {
                 if cur_span_floats > 0
@@ -148,6 +150,7 @@ impl StomachBuilder {
                 self.carryover.top_spanning_height += added;
                 self.carryover.top_spanning_vitems.extend(vitems);
             } else {
+                let seq = self.next_deferred_float_seq();
                 self.carryover.pending_spanning_floats.push(DeferredFloat {
                     placement: if placement == FloatPlacement::Page {
                         FloatPlacement::Page
@@ -155,7 +158,9 @@ impl StomachBuilder {
                         FloatPlacement::Top
                     },
                     bang,
+                    allows_page,
                     spanning: true,
+                    seq,
                     vitems,
                     natural_height: float_h,
                 });
@@ -166,42 +171,57 @@ impl StomachBuilder {
         let avail = self.available_col_vsize(eqtb);
         match placement {
             FloatPlacement::Page => {
+                let seq = self.next_deferred_float_seq();
                 self.carryover.pending_top_floats.push(DeferredFloat {
                     placement: FloatPlacement::Page,
                     bang,
+                    allows_page,
                     spanning: false,
+                    seq,
                     vitems,
                     natural_height: float_h,
                 });
             }
             FloatPlacement::Here => {
-                let sep_h = if self.carryover.has_boxes_on_page {
-                    intextsep.width + intextsep.width
+                let here_sep = if spec_str == "__algo2e_H" {
+                    GlueSpec::new(
+                        Scaled::from_pt_f64(6.5),
+                        Scaled::from_pt_f64(2.0),
+                        Scaled::from_pt_f64(2.0),
+                    )
                 } else {
-                    intextsep.width
+                    intextsep
                 };
-                if self.carryover.natural_height + float_h + sep_h - self.carryover.total_shrink - intextsep.shrink <= avail
+                let sep_h = if self.carryover.has_boxes_on_page {
+                    here_sep.width + here_sep.width
+                } else {
+                    here_sep.width
+                };
+                if self.carryover.natural_height + float_h + sep_h - self.carryover.total_shrink - here_sep.shrink <= avail
                     || (!self.carryover.has_boxes_on_page && float_h <= avail)
                 {
                     if self.carryover.has_boxes_on_page {
                         self.carryover.pending_vitems.push(VItem::Glue {
-                            spec: intextsep,
+                            spec: here_sep,
                             discardable: false,
                             span: SourceSpan::default(),
                         });
                     }
                     self.carryover.pending_vitems.extend(vitems);
                     self.carryover.pending_vitems.push(VItem::Glue {
-                        spec: intextsep,
+                        spec: here_sep,
                         discardable: false,
                         span: SourceSpan::default(),
                     });
                     self.recompute_carryover_totals();
                 } else {
+                    let seq = self.next_deferred_float_seq();
                     self.carryover.pending_top_floats.push(DeferredFloat {
                         placement: FloatPlacement::Top,
                         bang,
+                        allows_page,
                         spanning: false,
+                        seq,
                         vitems,
                         natural_height: float_h,
                     });
@@ -241,6 +261,7 @@ impl StomachBuilder {
                     || (!self.carryover.has_boxes_on_page && !has_prev_top && float_h <= avail);
 
                 if self.carryover.pending_top_floats.is_empty()
+                    && self.carryover.pending_spanning_floats.is_empty()
                     && cur_top_count < max_top_count
                     && fits_top_frac
                     && fits_col
@@ -291,10 +312,13 @@ impl StomachBuilder {
                     }
                     self.recompute_carryover_totals();
                 } else {
+                    let seq = self.next_deferred_float_seq();
                     self.carryover.pending_top_floats.push(DeferredFloat {
                         placement: FloatPlacement::Top,
                         bang,
+                        allows_page,
                         spanning: false,
+                        seq,
                         vitems,
                         natural_height: float_h,
                     });
@@ -309,7 +333,7 @@ impl StomachBuilder {
                 } else {
                     match cls_kind {
                         1 => 0.40,
-                        2 => 0.90,
+                        2 | 10 => 0.90,
                         3 => 0.97,
                         _ => 0.30,
                     }
@@ -344,7 +368,9 @@ impl StomachBuilder {
                     self.carryover.pending_bottom_floats.push(DeferredFloat {
                         placement,
                         bang,
+                        allows_page,
                         spanning: false,
+                        seq: 0,
                         vitems,
                         natural_height: float_h,
                     });
@@ -352,7 +378,9 @@ impl StomachBuilder {
                     self.carryover.deferred_bottom_floats.push(DeferredFloat {
                         placement,
                         bang,
+                        allows_page,
                         spanning: false,
+                        seq: 0,
                         vitems,
                         natural_height: float_h,
                     });
@@ -368,7 +396,7 @@ impl StomachBuilder {
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         let (top_frac, dbl_top_frac) = match cls_kind {
             1 => (0.90, 0.80),
-            2 => (0.90, 0.90),
+            2 | 10 => (0.90, 0.90),
             3 => (0.97, 0.97),
             _ => (0.70, 0.72),
         };
@@ -388,6 +416,14 @@ impl StomachBuilder {
                     break;
                 };
                 if front.placement == FloatPlacement::Page {
+                    break;
+                }
+                if self
+                    .carryover
+                    .pending_top_floats
+                    .first()
+                    .is_some_and(|tf| tf.seq > 0 && front.seq > 0 && tf.seq < front.seq)
+                {
                     break;
                 }
                 if !front.bang && count >= base_dbl_max {
@@ -428,6 +464,9 @@ impl StomachBuilder {
         }
 
         if self.carryover.col_top_float_items_len == 0 && !self.carryover.pending_top_floats.is_empty() {
+            let vsize = eqtb.dimen(DimenReg::VSIZE);
+            let min_text_after_span =
+                Scaled::from_sp(((vsize.sp() as f64) * 0.12) as i32);
             let avail = self.available_col_vsize(eqtb);
             let norm_top_h = Scaled::from_sp(((avail.sp() as f64) * top_frac) as i32);
             let bang_top_h = Scaled::from_sp(((avail.sp() as f64) * 0.88) as i32);
@@ -442,13 +481,27 @@ impl StomachBuilder {
                 if front.placement == FloatPlacement::Page {
                     break;
                 }
+                if self
+                    .carryover
+                    .pending_spanning_floats
+                    .first()
+                    .is_some_and(|sf| sf.seq > 0 && front.seq > 0 && sf.seq < front.seq)
+                {
+                    break;
+                }
                 if !front.bang && count >= 2 {
                     break;
                 }
                 let eff_max_h = if front.bang { bang_top_h } else { norm_top_h };
                 let sep_before = if count > 0 { floatsep.width } else { Scaled::ZERO };
-                if used + sep_before + front.natural_height <= eff_max_h
-                    || (count == 0 && front.natural_height <= max_single_top_h)
+                let leaves_text_below_span = self.carryover.top_spanning_height.sp() == 0
+                    || (avail - (used + sep_before + front.natural_height + textfloatsep.width)
+                        >= min_text_after_span);
+                if leaves_text_below_span
+                    && (used + sep_before + front.natural_height <= eff_max_h
+                        || (count == 0
+                            && self.carryover.top_spanning_height.sp() == 0
+                            && front.natural_height <= max_single_top_h))
                 {
                     let fl = self.carryover.pending_top_floats.remove(0);
                     if count > 0 {
@@ -495,6 +548,7 @@ impl StomachBuilder {
                 self.recompute_carryover_totals();
             }
         }
+        self.normalize_deferred_float_seqs();
 
         if !self.carryover.deferred_bottom_floats.is_empty() {
             let bot_frac = match cls_kind {
@@ -556,14 +610,14 @@ impl StomachBuilder {
         self.carryover.col_top_float_items_len = 0;
         if is_twocol && self.carryover.active_column == 1 {
             let col1 = core::mem::take(&mut self.carryover.col1_vitems);
-            self.ship_assembled_page(col1, Some(cur), eqtb, fonts);
+            self.ship_assembled_page(col1, Some(cur), false, eqtb, fonts);
         } else if is_twocol {
             self.carryover.col1_footnotes = core::mem::take(&mut self.carryover.pending_footnotes);
             self.carryover.col1_footnote_height = self.carryover.footnote_height;
             self.carryover.footnote_height = Scaled::ZERO;
-            self.ship_assembled_page(cur, Some(Vec::new()), eqtb, fonts);
+            self.ship_assembled_page(cur, Some(Vec::new()), false, eqtb, fonts);
         } else {
-            self.ship_assembled_page(cur, None, eqtb, fonts);
+            self.ship_assembled_page(cur, None, false, eqtb, fonts);
         }
         self.carryover.active_column = 0;
         self.recompute_carryover_totals();
@@ -680,16 +734,53 @@ impl StomachBuilder {
             self.inject_top_floats_at_column_start(eqtb);
         } else if is_twocol {
             let col1 = core::mem::take(&mut self.carryover.col1_vitems);
-            self.ship_assembled_page(col1, Some(col_items), eqtb, fonts);
+            self.ship_assembled_page(col1, Some(col_items), false, eqtb, fonts);
             self.carryover.active_column = 0;
             self.recompute_carryover_totals();
             self.ship_ready_float_pages(eqtb, fonts);
             self.inject_top_floats_at_column_start(eqtb);
         } else {
-            self.ship_assembled_page(col_items, None, eqtb, fonts);
+            self.ship_assembled_page(col_items, None, false, eqtb, fonts);
             self.recompute_carryover_totals();
             self.ship_ready_float_pages(eqtb, fonts);
             self.inject_top_floats_at_column_start(eqtb);
+        }
+    }
+
+    fn next_deferred_float_seq(&self) -> u32 {
+        self.carryover
+            .pending_top_floats
+            .iter()
+            .chain(self.carryover.pending_spanning_floats.iter())
+            .map(|f| f.seq)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub(in crate::engine) fn normalize_deferred_float_seqs(&mut self) {
+        let mut refs: Vec<(u32, bool, usize)> = self
+            .carryover
+            .pending_top_floats
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.seq, false, i))
+            .chain(
+                self.carryover
+                    .pending_spanning_floats
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (f.seq, true, i)),
+            )
+            .collect();
+        refs.sort_by_key(|&(s, span, i)| (s, span, i));
+        for (new_seq, (_, is_span, idx)) in refs.into_iter().enumerate() {
+            let s = (new_seq + 1) as u32;
+            if is_span {
+                self.carryover.pending_spanning_floats[idx].seq = s;
+            } else {
+                self.carryover.pending_top_floats[idx].seq = s;
+            }
         }
     }
 
@@ -771,8 +862,14 @@ impl StomachBuilder {
             return;
         }
         let vsize = eqtb.dimen(DimenReg::VSIZE);
-        let tall_thresh = Scaled::from_sp(((vsize.sp() as f64) * 0.85) as i32);
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+        let tall_thresh = Scaled::from_sp(((vsize.sp() as f64) * 0.85) as i32);
+        let fp_frac = if cls_kind == 0 && eqtb.count(CountReg::STANDARD_CLASS) != 0 {
+            0.60
+        } else {
+            0.75
+        };
+        let fp_thresh = Scaled::from_sp(((vsize.sp() as f64) * fp_frac) as i32);
         let (floatsep, _, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
         let fpsep_w = if cls_kind == 1 {
             Scaled::from_pt_f64(9.0)
@@ -788,7 +885,11 @@ impl StomachBuilder {
                 .carryover
                 .pending_spanning_floats
                 .first()
-                .is_some_and(|f| f.placement == FloatPlacement::Page || f.natural_height > tall_thresh);
+                .is_some_and(|f| {
+                    f.placement == FloatPlacement::Page
+                        || f.natural_height > tall_thresh
+                        || (f.allows_page && f.natural_height >= fp_thresh)
+                });
             if ship_span_fp {
                 let saved_fn = core::mem::take(&mut self.carryover.pending_footnotes);
                 let saved_fn_h = self.carryover.footnote_height;
@@ -799,7 +900,7 @@ impl StomachBuilder {
                     fpsep_w,
                     3,
                 );
-                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+                self.ship_assembled_page(fp_items, None, true, eqtb, fonts);
                 self.carryover.pending_footnotes = saved_fn;
                 self.carryover.footnote_height = saved_fn_h;
                 continue;
@@ -808,7 +909,11 @@ impl StomachBuilder {
                 .carryover
                 .pending_top_floats
                 .first()
-                .is_some_and(|f| f.placement == FloatPlacement::Page || f.natural_height > tall_thresh);
+                .is_some_and(|f| {
+                    f.placement == FloatPlacement::Page
+                        || f.natural_height > tall_thresh
+                        || (f.allows_page && f.natural_height >= fp_thresh)
+                });
             if ship_col_fp && !is_twocol {
                 let saved_fn = core::mem::take(&mut self.carryover.pending_footnotes);
                 let saved_fn_h = self.carryover.footnote_height;
@@ -819,7 +924,7 @@ impl StomachBuilder {
                     fpsep_w,
                     3,
                 );
-                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+                self.ship_assembled_page(fp_items, None, true, eqtb, fonts);
                 self.carryover.pending_footnotes = saved_fn;
                 self.carryover.footnote_height = saved_fn_h;
                 continue;
@@ -844,13 +949,14 @@ impl StomachBuilder {
                 } else {
                     Vec::new()
                 };
-                self.ship_assembled_page(c1, Some(c2), eqtb, fonts);
+                self.ship_assembled_page(c1, Some(c2), true, eqtb, fonts);
                 self.carryover.pending_footnotes = saved_fn;
                 self.carryover.footnote_height = saved_fn_h;
                 continue;
             }
             break;
         }
+        self.normalize_deferred_float_seqs();
     }
 
     /// Flush the current partial text page (if `ship_current_text_first` and non-empty) and pack
@@ -912,17 +1018,17 @@ impl StomachBuilder {
                 if is_twocol {
                     if self.carryover.active_column == 1 {
                         let col1 = core::mem::take(&mut self.carryover.col1_vitems);
-                        self.ship_assembled_page(col1, Some(rem), eqtb, fonts);
+                        self.ship_assembled_page(col1, Some(rem), false, eqtb, fonts);
                     } else {
                         self.carryover.col1_footnotes =
                             core::mem::take(&mut self.carryover.pending_footnotes);
                         self.carryover.col1_footnote_height = self.carryover.footnote_height;
                         self.carryover.footnote_height = Scaled::ZERO;
-                        self.ship_assembled_page(rem, Some(Vec::new()), eqtb, fonts);
+                        self.ship_assembled_page(rem, Some(Vec::new()), false, eqtb, fonts);
                     }
                     self.carryover.active_column = 0;
                 } else {
-                    self.ship_assembled_page(rem, None, eqtb, fonts);
+                    self.ship_assembled_page(rem, None, false, eqtb, fonts);
                 }
             }
             self.recompute_carryover_totals();
@@ -946,7 +1052,7 @@ impl StomachBuilder {
                     fpsep_w,
                     3,
                 );
-                self.ship_assembled_page(fp_items, None, eqtb, fonts);
+                self.ship_assembled_page(fp_items, None, true, eqtb, fonts);
             } else if is_twocol {
                 let c1 = Self::pack_float_page_column(
                     &mut self.carryover.pending_top_floats,
@@ -964,7 +1070,7 @@ impl StomachBuilder {
                 } else {
                     Vec::new()
                 };
-                self.ship_assembled_page(c1, Some(c2), eqtb, fonts);
+                self.ship_assembled_page(c1, Some(c2), true, eqtb, fonts);
             } else {
                 let c1 = Self::pack_float_page_column(
                     &mut self.carryover.pending_top_floats,
@@ -972,7 +1078,7 @@ impl StomachBuilder {
                     fpsep_w,
                     3,
                 );
-                self.ship_assembled_page(c1, None, eqtb, fonts);
+                self.ship_assembled_page(c1, None, true, eqtb, fonts);
             }
         }
         self.carryover.active_column = 0;
@@ -1078,6 +1184,7 @@ impl StomachBuilder {
         &mut self,
         mut col1_items: Vec<VItem>,
         col2_items_opt: Option<Vec<VItem>>,
+        is_float_page: bool,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
     ) {
@@ -1197,7 +1304,9 @@ impl StomachBuilder {
         // `[nonacm]` suppresses page numbers, and standard classes center the page number in the footer.
         let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
         let cls_kind = cls_flags & 0xFF;
+        let ps_flags = eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
         let nonacm = (cls_flags & 512) != 0;
+        let twoside = (cls_flags & (1 << 13)) != 0;
         let ieee_conf_empty = cls_kind == 1
             && (eqtb.dimen(DimenReg::LATEX_HEADHEIGHT).sp() == 0
                 || ((cls_flags & (1 << 16)) == 0
@@ -1443,24 +1552,111 @@ impl StomachBuilder {
                     span: SourceSpan::default(),
                 });
             }
-        } else if (cls_kind == 3 && nonacm) || ieee_conf_empty {
-            // acmart [nonacm] and IEEEtran [conference] / ieeeconf (\pagestyle{empty}): no page number.
+        } else {
+            // Conference running headers (`arxiv.sty` on pages 2+, `locata.sty` on pages 2+)
+            if cls_kind == 21 && display_num >= 2 {
+                let hdr_raw = read_toks_str(ferritex_core::ToksReg::ARXIV_RUNNING_HEADER);
+                if !hdr_raw.is_empty() {
+                    let fk_big = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(10.0));
+                    let fk_sc = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                    let mut runs: Vec<(String, FontKey)> = Vec::new();
+                    for ch in hdr_raw.chars() {
+                        let (out_s, fk) = if ch.is_lowercase() {
+                            (ch.to_uppercase().collect::<String>(), fk_sc)
+                        } else {
+                            (ch.to_string(), fk_big)
+                        };
+                        if let Some((prev_s, prev_fk)) = runs.last_mut() {
+                            if *prev_fk == fk {
+                                prev_s.push_str(&out_s);
+                                continue;
+                            }
+                        }
+                        runs.push((out_s, fk));
+                    }
+                    let boxes: Vec<LayoutBox> = runs
+                        .iter()
+                        .map(|(s, fk)| self.text_box(s, *fk, 0x0000_00ff, SourceSpan::default(), fonts))
+                        .collect();
+                    let total_w: Scaled = boxes.iter().fold(Scaled::ZERO, |a, b| a + b.width);
+                    let start_x = if (ps_flags & CountReg::ARXIV_HDR_FLAG_RHEAD) != 0 {
+                        (hoffset + full_tw - total_w).max(hoffset)
+                    } else {
+                        hoffset + Scaled::from_sp(((full_tw - total_w).sp().max(0)) / 2)
+                    };
+                    let hs = eqtb
+                        .dimen(DimenReg::LATEX_HEADSEP)
+                        .max(Scaled::from_pt_f64(25.0));
+                    let hdr_y = (voffset - hs).max(Scaled::from_pt_f64(24.0));
+                    let mut hdr_elems: Vec<LayoutElement> = Vec::new();
+                    let mut cur_x = start_x;
+                    for b in &boxes {
+                        blit_box(&mut hdr_elems, b, cur_x, hdr_y);
+                        cur_x += b.width;
+                    }
+                    elements.splice(0..0, hdr_elems);
+                }
+            } else if cls_kind == 23 && (cls_flags & (1 << 21)) != 0 && display_num >= 2 {
+                let loc_fk = FontKey::styled(FontStyle::Italic, Scaled::from_pt_f64(9.0));
+                let loc_box = self.text_box(
+                    "LOCATA Challenge Workshop, a satellite event of IWAENC 2018",
+                    loc_fk,
+                    0x0000_00ff,
+                    SourceSpan::default(),
+                    fonts,
+                );
+                let hdr_y = (voffset - Scaled::from_pt_f64(24.0)).max(Scaled::from_pt_f64(24.0));
+                let mut hdr_elems = Vec::new();
+                blit_box(&mut hdr_elems, &loc_box, hoffset, hdr_y);
+                elements.splice(0..0, hdr_elems);
+            }
+        }
+
+        let conf_empty_default = matches!(cls_kind, 22..=24)
+            && (ps_flags & CountReg::PS_FLAG_EXPLICIT_NONEMPTY) == 0;
+        let conf_p1_empty = matches!(cls_kind, 20 | 21)
+            && display_num == 1
+            && (ps_flags & CountReg::PS_FLAG_P1_EMPTY) != 0;
+
+        if is_acm_acmart {
+            // Handled above in `if is_acm_acmart`.
+        } else if (cls_kind == 3 && nonacm)
+            || ieee_conf_empty
+            || (ps_flags & CountReg::PS_FLAG_EXPLICIT_EMPTY) != 0
+            || conf_empty_default
+            || conf_p1_empty
+            || (is_float_page && (ps_flags & CountReg::FLOATPAG_FLAG_EMPTY) != 0)
+        {
+            // `\pagestyle{empty}`, `\thispagestyle{empty}`, or `\floatpagestyle{empty}`: no page number.
         } else if cls_kind == 2 && display_num == 1 {
             // revtex4-2 page 1 (\thispagestyle{titlepage}): no page number.
         } else if cls_kind == 8 && display_num == 1 {
             // elsarticle [5p,final] page 1: no footer page number.
         } else if cls_kind == 10 {
-            // mn2e / mnras: page 1 has bottom-left `© <pubyear> RAS`; pages 2+ have 8pt running header.
+            // mn2e / mnras:
+            // - page 1 (`\ps@titlepage`): bottom-left `© <pubyear> RAS`
+            // - pages 2+ (`\ps@headings`): `12pt` (`\Large`) page number + `1.5em` + italic short
+            //   author (even) / short title (odd), plus `8pt` (`\small`) footer
+            //   `© <pubyear> RAS, MNRAS <vol>, <pagerange>` (flush-right on even, flush-left on odd).
+            let raw_meta = read_toks_str(4126);
+            let mut parts = raw_meta.split('\x1f');
+            let pubyr = parts.next().unwrap_or("").trim();
+            let vol = parts.next().unwrap_or("000").trim();
+            let pr_raw = parts.next().unwrap_or("1--1").trim();
+            let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+            let bf8 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(8.0));
+            let footer_y = voffset
+                + vsize
+                + eqtb
+                    .dimen(DimenReg::LATEX_FOOTSKIP)
+                    .max(Scaled::from_pt_int(22));
+            let tc_slot_opt = fonts
+                .slots()
+                .iter()
+                .position(|d| d.tfm_name == "tcrm0800");
             if display_num == 1 {
-                let pubyr = read_toks_str(4126);
                 if !pubyr.is_empty() {
-                    let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
-                    let footer_y = voffset + vsize + Scaled::from_pt_int(22);
-                    if let Some(tc_slot) = fonts
-                        .slots()
-                        .iter()
-                        .position(|d| d.tfm_name == "tcrm0800")
-                    {
+                    if let Some(tc_slot) = tc_slot_opt {
                         let tc_fk = FontKey {
                             style: FontStyle::Roman,
                             size_sp: Scaled::from_pt_f64(8.0),
@@ -1480,97 +1676,93 @@ impl StomachBuilder {
                         let tail = format!(" {pubyr} RAS");
                         let tail_box =
                             self.text_box(&tail, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
-                        elements.push(LayoutElement::GlyphRun {
-                            x: hoffset + sym_w,
-                            baseline_y: footer_y,
-                            text: tail,
-                            font: rom8,
-                            width: tail_box.width,
-                            color_rgba: 0x0000_00ff,
-                            span: SourceSpan::default(),
-                        });
+                        blit_box(&mut elements, &tail_box, hoffset + sym_w, footer_y);
                     } else {
                         let cr_txt = format!("(c) {pubyr} RAS");
                         let cr_box =
                             self.text_box(&cr_txt, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
-                        elements.push(LayoutElement::GlyphRun {
-                            x: hoffset,
-                            baseline_y: footer_y,
-                            text: cr_txt,
-                            font: rom8,
-                            width: cr_box.width,
-                            color_rgba: 0x0000_00ff,
-                            span: SourceSpan::default(),
-                        });
+                        blit_box(&mut elements, &cr_box, hoffset, footer_y);
                     }
                 }
             } else {
-                let rom8 = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
-                let it8 = FontKey::styled(FontStyle::Italic, Scaled::from_pt_f64(8.0));
-                let pg_box = self.text_box(&pg_str, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                let rom_hdr = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(12.0));
+                let it_hdr = FontKey::styled(FontStyle::Italic, Scaled::from_pt_f64(12.0));
+                let pg_box =
+                    self.text_box(&pg_str, rom_hdr, 0x0000_00ff, SourceSpan::default(), fonts);
                 let hdr_y = (voffset - Scaled::from_pt_f64(15.0)).max(Scaled::from_pt_f64(20.0));
+                let hdr_gap = Scaled::from_pt_f64(17.6);
+                let mut hdr_elems: Vec<LayoutElement> = Vec::new();
                 if display_num % 2 == 0 {
-                    elements.insert(
-                        0,
-                        LayoutElement::GlyphRun {
-                            x: hoffset,
-                            baseline_y: hdr_y,
-                            text: pg_str,
-                            font: rom8,
-                            width: pg_box.width,
-                            color_rgba: 0x0000_00ff,
-                            span: SourceSpan::default(),
-                        },
-                    );
+                    blit_box(&mut hdr_elems, &pg_box, hoffset, hdr_y);
                     let sh_au = read_toks_str(4125);
                     if !sh_au.is_empty() {
                         let au_box =
-                            self.text_box(&sh_au, it8, 0x0000_00ff, SourceSpan::default(), fonts);
-                        elements.insert(
-                            1,
-                            LayoutElement::GlyphRun {
-                                x: hoffset + pg_box.width + Scaled::from_pt_f64(18.0),
-                                baseline_y: hdr_y,
-                                text: sh_au,
-                                font: it8,
-                                width: au_box.width,
-                                color_rgba: 0x0000_00ff,
-                                span: SourceSpan::default(),
-                            },
-                        );
+                            self.text_box(&sh_au, it_hdr, 0x0000_00ff, SourceSpan::default(), fonts);
+                        blit_box(&mut hdr_elems, &au_box, hoffset + pg_box.width + hdr_gap, hdr_y);
                     }
                 } else {
                     let pg_x = hoffset + full_tw - pg_box.width;
-                    elements.insert(
-                        0,
-                        LayoutElement::GlyphRun {
-                            x: pg_x,
-                            baseline_y: hdr_y,
-                            text: pg_str,
-                            font: rom8,
-                            width: pg_box.width,
-                            color_rgba: 0x0000_00ff,
-                            span: SourceSpan::default(),
-                        },
-                    );
                     let sh_ti = read_toks_str(4124);
                     if !sh_ti.is_empty() {
                         let ti_box =
-                            self.text_box(&sh_ti, it8, 0x0000_00ff, SourceSpan::default(), fonts);
-                        let ti_x = (pg_x - Scaled::from_pt_f64(18.0) - ti_box.width).max(hoffset);
-                        elements.insert(
-                            1,
-                            LayoutElement::GlyphRun {
-                                x: ti_x,
-                                baseline_y: hdr_y,
-                                text: sh_ti,
-                                font: it8,
-                                width: ti_box.width,
-                                color_rgba: 0x0000_00ff,
-                                span: SourceSpan::default(),
-                            },
-                        );
+                            self.text_box(&sh_ti, it_hdr, 0x0000_00ff, SourceSpan::default(), fonts);
+                        let ti_x = (pg_x - hdr_gap - ti_box.width).max(hoffset);
+                        blit_box(&mut hdr_elems, &ti_box, ti_x, hdr_y);
                     }
+                    blit_box(&mut hdr_elems, &pg_box, pg_x, hdr_y);
+                }
+                elements.splice(0..0, hdr_elems);
+
+                if !pubyr.is_empty() {
+                    let vol_s = if vol.is_empty() { "000" } else { vol };
+                    let pr_s = if pr_raw.is_empty() { "1--1" } else { pr_raw };
+                    let mid_txt = if tc_slot_opt.is_some() {
+                        format!(" {pubyr} RAS, MNRAS ")
+                    } else {
+                        format!("(c) {pubyr} RAS, MNRAS ")
+                    };
+                    let mid_box =
+                        self.text_box(&mid_txt, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                    let vol_box =
+                        self.text_box(vol_s, bf8, 0x0000_00ff, SourceSpan::default(), fonts);
+                    let pr_txt = format!(", {pr_s}");
+                    let pr_box =
+                        self.text_box(&pr_txt, rom8, 0x0000_00ff, SourceSpan::default(), fonts);
+                    let (sym_fk_opt, sym_w) = if let Some(tc_slot) = tc_slot_opt {
+                        let fk = FontKey {
+                            style: FontStyle::Roman,
+                            size_sp: Scaled::from_pt_f64(8.0),
+                            tfm_id: tc_slot as u16,
+                            expand_permille: 0,
+                        };
+                        (Some(fk), fonts.glyph(fk, 169).width)
+                    } else {
+                        (None, Scaled::ZERO)
+                    };
+                    let total_foot_w = sym_w + mid_box.width + vol_box.width + pr_box.width;
+                    let foot_x = if display_num % 2 == 0 {
+                        hoffset + full_tw - total_foot_w
+                    } else {
+                        hoffset
+                    };
+                    let mut cur_x = foot_x;
+                    if let Some(tc_fk) = sym_fk_opt {
+                        elements.push(LayoutElement::GlyphRun {
+                            x: cur_x,
+                            baseline_y: footer_y,
+                            text: String::from("\u{00a9}"),
+                            font: tc_fk,
+                            width: sym_w,
+                            color_rgba: 0x0000_00ff,
+                            span: SourceSpan::default(),
+                        });
+                        cur_x += sym_w;
+                    }
+                    blit_box(&mut elements, &mid_box, cur_x, footer_y);
+                    cur_x += mid_box.width;
+                    blit_box(&mut elements, &vol_box, cur_x, footer_y);
+                    cur_x += vol_box.width;
+                    blit_box(&mut elements, &pr_box, cur_x, footer_y);
                 }
             }
         } else if cls_kind == 12 {
@@ -1665,16 +1857,20 @@ impl StomachBuilder {
                 })
                 .max()
                 .unwrap_or(Scaled::ZERO);
-            if max_elem_y + Scaled::from_pt_f64(10.0) >= footer_y {
-                // Tall oversized float page (matching `floatpag.sty` default `headings` style):
-                // place page number in top header when footer area is occupied so float captions
-                // never collide with the footer page number.
-                let hdr_x = if display_num % 2 != 0 {
+            let use_hdr = (is_float_page && (ps_flags & CountReg::FLOATPAG_FLAG_HEADINGS) != 0)
+                || max_elem_y + Scaled::from_pt_f64(10.0) >= footer_y;
+            if use_hdr {
+                // `floatpag.sty` default `headings` style (and oversized float pages):
+                // place page number in top header (`twoside` alternates outer corners, `oneside` right).
+                let hdr_x = if !twoside || display_num % 2 != 0 {
                     hoffset + full_tw - pg_box.width
                 } else {
                     hoffset
                 };
-                let hdr_y = (voffset - Scaled::from_pt_f64(20.0)).max(Scaled::from_pt_f64(24.0));
+                let hs = eqtb
+                    .dimen(DimenReg::LATEX_HEADSEP)
+                    .max(Scaled::from_pt_f64(20.0));
+                let hdr_y = (voffset - hs).max(Scaled::from_pt_f64(24.0));
                 elements.insert(
                     0,
                     LayoutElement::GlyphRun {

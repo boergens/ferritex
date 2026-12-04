@@ -148,6 +148,33 @@ impl<'a> TexVm<'a> {
                     }
                 }
             }
+            if matches!(pkg_lower.as_str(), "caption" | "subcaption") {
+                let flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS)
+                    | CountReg::CAP_FLAG_PKG_LOADED;
+                self.eqtb
+                    .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, true);
+                if pkg_lower == "caption" {
+                    if let Some(ref opt_toks) = opts {
+                        let opt_s = self.tokens_to_plain_text(opt_toks);
+                        self.apply_caption_options(&opt_s, true);
+                    }
+                }
+            }
+            if pkg_lower == "floatpag" {
+                let flags = (self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS)
+                    | CountReg::FLOATPAG_FLAG_HEADINGS)
+                    & !CountReg::FLOATPAG_FLAG_EMPTY;
+                self.eqtb
+                    .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, true);
+                for cname in ["thisfloatpagestyle", "rotfloatpagestyle"] {
+                    let cid = self.interner.intern(cname);
+                    self.eqtb.set_cs(
+                        cid,
+                        CsBinding::Primitive(PrimId::Wave3TableCaptionCmd as u16),
+                        true,
+                    );
+                }
+            }
             if matches!(pkg_lower.as_str(), "hyperref" | "cleveref" | "url") {
                 self.hyperref_cfg.enabled = true;
                 if let Some(ref opt_toks) = opts {

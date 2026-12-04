@@ -221,7 +221,86 @@ impl<'a> TexVm<'a> {
             | LAYOUT_FLAG_CUSTOM_GEOM
             | LAYOUT_FLAG_TIMES_FONT
             | extra_flags;
+        let prev_ps = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+        let cleared_ps = prev_ps & !(CountReg::PS_FLAG_P1_EMPTY | CountReg::ARXIV_HDR_FLAG_RHEAD);
+        self.eqtb
+            .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, cleared_ps, true);
         self.eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+    }
+
+    pub(in crate::vm) fn set_arxiv_running_header_from_tex(
+        &mut self,
+        raw_tex: &str,
+        is_rhead: bool,
+        span: SourceSpan,
+    ) {
+        let today = self.job_date.latex_today();
+        let mut s = raw_tex
+            .replace("\\today", &today)
+            .replace("\\scshape", " ")
+            .replace("\\sc", " ")
+            .replace("\\textsc", " ")
+            .replace("\\normalfont", " ")
+            .replace("\\footnotesize", " ")
+            .replace("\\small", " ")
+            .replace("---", "\u{2014}")
+            .replace("--", "\u{2013}")
+            .replace('~', " ");
+        s.retain(|c| c != '{' && c != '}');
+        let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+        if is_rhead {
+            flags |= CountReg::ARXIV_HDR_FLAG_RHEAD;
+        } else {
+            flags &= !CountReg::ARXIV_HDR_FLAG_RHEAD;
+        }
+        self.eqtb
+            .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, true);
+        if clean.is_empty() {
+            self.eqtb.set_toks(ToksReg::ARXIV_RUNNING_HEADER, None, true);
+        } else {
+            let toks = Self::str_to_other_tokens(&clean, span);
+            self.eqtb.set_toks(
+                ToksReg::ARXIV_RUNNING_HEADER,
+                Some(std::sync::Arc::new(toks)),
+                true,
+            );
+        }
+    }
+
+    fn sniff_arxiv_sty_header(bytes: &[u8]) -> Option<(String, bool)> {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            let code = line.split('%').next().unwrap_or("").trim();
+            for (cmd, is_rhead) in [("\\rhead{", true), ("\\chead{", false)] {
+                if let Some(rest) = code.strip_prefix(cmd) {
+                    let mut depth = 1i32;
+                    let mut out = String::new();
+                    for ch in rest.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            out.push(ch);
+                        } else if ch == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            out.push(ch);
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    let trimmed = out.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.contains("\\@shorttitle")
+                        && !trimmed.contains("\\shorttitle")
+                    {
+                        return Some((trimmed.to_string(), is_rhead));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn apply_compact_conf_list_and_caption_skips(&mut self, leftmargin_pt: f64) {
@@ -462,6 +541,10 @@ impl<'a> TexVm<'a> {
                 extra,
             );
             self.apply_compact_conf_list_and_caption_skips(36.0);
+            if !legacy {
+                let f = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS) | CountReg::PS_FLAG_P1_EMPTY;
+                self.eqtb.set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, f, true);
+            }
             self.record_class_normal_metrics(pt(10.0), bls, span);
             self.apply_nfss_size_and_bls(pt(10.0), bls, true);
             self.install_and_author_grid_macros(span);
@@ -497,6 +580,25 @@ impl<'a> TexVm<'a> {
                 LAYOUT_FLAG_EXPLICIT_DATE,
             );
             self.apply_compact_conf_list_and_caption_skips(36.0);
+            let f = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS) | CountReg::PS_FLAG_P1_EMPTY;
+            self.eqtb.set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, f, true);
+            self.eqtb.set_toks(ToksReg::ARXIV_RUNNING_HEADER, None, true);
+            let fname = format!("{}.sty", pkg_raw.trim().trim_end_matches(".sty"));
+            if let Some((_, sty_bytes)) = self.lookup_local_only_bytes(&fname) {
+                if let Some((hdr_tex, is_rhead)) = Self::sniff_arxiv_sty_header(&sty_bytes) {
+                    self.set_arxiv_running_header_from_tex(&hdr_tex, is_rhead, span);
+                }
+            }
+            for cname in ["shorttitle", "headeright", "undertitle"] {
+                let cid = self.interner.intern(cname);
+                if matches!(self.eqtb.cs(cid), CsBinding::Undefined) {
+                    self.eqtb.set_cs(
+                        cid,
+                        CsBinding::Primitive(PrimId::LatexNoopOptOneArg as u16),
+                        true,
+                    );
+                }
+            }
             self.record_class_normal_metrics(pt(10.0), bls, span);
             self.apply_nfss_size_and_bls(pt(10.0), bls, true);
             self.install_and_author_grid_macros(span);
@@ -531,6 +633,8 @@ impl<'a> TexVm<'a> {
                 0,
             );
             self.apply_compact_conf_list_and_caption_skips(15.0);
+            let f = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS) | CountReg::CAP_FLAG_IT_TEXT;
+            self.eqtb.set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, f, true);
             self.eqtb.set_skip(
                 SkipReg::LATEX_ABOVECAPTIONSKIP,
                 GlueSpec::fixed(pt(4.0)),

@@ -183,10 +183,28 @@ impl<'a> TexVm<'a> {
             format!("Figure {s}:")
         };
         let is_acmart_main_cap = !in_subfigure && !in_algorithm && self.is_acmart_class();
-        let std_12pt_main_cap = !in_subfigure
-            && (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
-            && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
-            && self.eqtb.count(CountReg::CLASS_PT) == 12;
+        let cls_kind = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
+        let use_std_caption = !in_subfigure
+            && ((cls_kind == 0 && self.eqtb.count(CountReg::STANDARD_CLASS) != 0)
+                || (20..=25).contains(&cls_kind));
+        let cap_flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+        let sz_name = if use_std_caption {
+            if (cap_flags & CountReg::CAP_FLAG_SCRIPT) != 0 {
+                "scriptsize"
+            } else if (cap_flags & CountReg::CAP_FLAG_FOOTNOTE) != 0 {
+                "footnotesize"
+            } else if (cap_flags & CountReg::CAP_FLAG_SMALL) != 0 {
+                "small"
+            } else {
+                "normalsize"
+            }
+        } else if cls_kind == 10 {
+            "small"
+        } else {
+            "footnotesize"
+        };
+        let rm_cs_id = self.interner.intern("normalfont");
+        let sz_cs_id = self.interner.intern(sz_name);
         let end_cap_id = self.interner.intern("__ferritex_endcaption");
         let mut wrapped = Vec::with_capacity(body_toks.len() + 16);
         wrapped.push(Token {
@@ -196,33 +214,39 @@ impl<'a> TexVm<'a> {
             },
             span,
         });
+        wrapped.push(Token {
+            kind: TokenKind::ControlSeq(rm_cs_id),
+            span,
+        });
         if !in_algorithm {
             if is_acmart_main_cap {
                 wrapped.extend(
                     self.tokenize_tex_snippet("\\fontsize{9}{10.5}\\selectfont\\bfseries ", span),
                 );
             } else {
-                let sz_cs_id = self.interner.intern(if std_12pt_main_cap {
-                    "normalsize"
-                } else {
-                    "footnotesize"
-                });
                 wrapped.push(Token {
                     kind: TokenKind::ControlSeq(sz_cs_id),
                     span,
                 });
+                if use_std_caption && (cap_flags & CountReg::CAP_FLAG_IT_TEXT) != 0 {
+                    let it_id = self.interner.intern("itshape");
+                    wrapped.push(Token {
+                        kind: TokenKind::ControlSeq(it_id),
+                        span,
+                    });
+                }
             }
         }
         wrapped.extend(body_toks);
+        wrapped.push(Token {
+            kind: TokenKind::ControlSeq(end_cap_id),
+            span,
+        });
         wrapped.push(Token {
             kind: TokenKind::Char {
                 ch: '}',
                 cat: CatCode::EndGroup,
             },
-            span,
-        });
-        wrapped.push(Token {
-            kind: TokenKind::ControlSeq(end_cap_id),
             span,
         });
         if in_algorithm {
@@ -260,7 +284,7 @@ impl<'a> TexVm<'a> {
             } else {
                 format!("Figure {n}: ")
             };
-            let mut seq = if self.is_acmart_class() {
+            if self.is_acmart_class() {
                 let mut s = self.tokenize_tex_snippet(
                     &format!(
                         "\\par{{\\noindent\\fontsize{{9}}{{10.5}}\\selectfont\\bfseries {prefix}"
@@ -269,15 +293,41 @@ impl<'a> TexVm<'a> {
                 );
                 s.extend(body);
                 s.extend(self.tokenize_tex_snippet("\\par}", span));
-                s
+                self.push_tokens(s);
             } else {
-                let mut s =
-                    self.tokenize_tex_snippet(&format!("\\par\\noindent\\textbf{{{prefix}}}"), span);
-                s.extend(body);
-                s.extend(self.tokenize_tex_snippet("\\par", span));
-                s
-            };
-            self.push_tokens(core::mem::take(&mut seq));
+                let cls_kind = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
+                let use_std_caption = (cls_kind == 0 && self.eqtb.count(CountReg::STANDARD_CLASS) != 0)
+                    || (20..=25).contains(&cls_kind);
+                let cap_flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+                let bf_label = !use_std_caption || (cap_flags & CountReg::CAP_FLAG_BF_LABEL) != 0;
+                let sz_cmd = if use_std_caption {
+                    if (cap_flags & CountReg::CAP_FLAG_SCRIPT) != 0 {
+                        "\\scriptsize"
+                    } else if (cap_flags & CountReg::CAP_FLAG_FOOTNOTE) != 0 {
+                        "\\footnotesize"
+                    } else if (cap_flags & CountReg::CAP_FLAG_SMALL) != 0 {
+                        "\\small"
+                    } else {
+                        "\\normalsize"
+                    }
+                } else {
+                    "\\footnotesize"
+                };
+                let it_cmd = if use_std_caption && (cap_flags & CountReg::CAP_FLAG_IT_TEXT) != 0 {
+                    "\\itshape "
+                } else {
+                    ""
+                };
+                let lead = if bf_label {
+                    format!("\\par\\noindent{{{sz_cmd}\\textbf{{{prefix}}}{it_cmd}")
+                } else {
+                    format!("\\par\\noindent{{{sz_cmd}{prefix}{it_cmd}")
+                };
+                let mut seq = self.tokenize_tex_snippet(&lead, span);
+                seq.extend(body);
+                seq.extend(self.tokenize_tex_snippet("}\\par", span));
+                self.push_tokens(seq);
+            }
             return None;
         }
         // `\subfloat[list_cap][subcap]{body}` or `\subfigure[subcap]{body}`
@@ -610,11 +660,127 @@ impl<'a> TexVm<'a> {
                 self.approximate(span, "\\afterpage: material set immediately");
                 self.push_tokens(body);
             }
+            "floatpagestyle" | "thisfloatpagestyle" | "rotfloatpagestyle" => {
+                let _ = self.try_read_bracket_tokens();
+                let arg_toks = self.read_macro_arg();
+                let style = self.tokens_to_plain_text(&arg_toks).trim().to_ascii_lowercase();
+                if name != "rotfloatpagestyle" {
+                    let mut flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+                    match style.as_str() {
+                        "empty" => {
+                            flags = (flags | CountReg::FLOATPAG_FLAG_EMPTY)
+                                & !CountReg::FLOATPAG_FLAG_HEADINGS;
+                        }
+                        "headings" | "myheadings" | "fancy" => {
+                            flags = (flags | CountReg::FLOATPAG_FLAG_HEADINGS)
+                                & !CountReg::FLOATPAG_FLAG_EMPTY;
+                        }
+                        "plain" => {
+                            flags &= !(CountReg::FLOATPAG_FLAG_EMPTY
+                                | CountReg::FLOATPAG_FLAG_HEADINGS);
+                        }
+                        _ => {}
+                    }
+                    self.eqtb
+                        .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, true);
+                }
+            }
             _ => {
                 let _ = self.try_read_bracket_tokens();
                 let _ = self.read_macro_arg();
             }
         }
         None
+    }
+
+    pub(in crate::vm) fn apply_caption_options(&mut self, opt_str: &str, global: bool) {
+        let mut flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+        let apply_token = |tok: &str, flags: &mut i32, apply_label: bool, apply_text: bool| {
+            let t = tok.trim().trim_matches(|c| c == '{' || c == '}').trim();
+            match t.to_ascii_lowercase().as_str() {
+                "small" => {
+                    *flags = (*flags | CountReg::CAP_FLAG_SMALL)
+                        & !(CountReg::CAP_FLAG_FOOTNOTE | CountReg::CAP_FLAG_SCRIPT);
+                }
+                "footnotesize" => {
+                    *flags = (*flags | CountReg::CAP_FLAG_FOOTNOTE)
+                        & !(CountReg::CAP_FLAG_SMALL | CountReg::CAP_FLAG_SCRIPT);
+                }
+                "scriptsize" | "tiny" => {
+                    *flags = (*flags | CountReg::CAP_FLAG_SCRIPT)
+                        & !(CountReg::CAP_FLAG_SMALL | CountReg::CAP_FLAG_FOOTNOTE);
+                }
+                "normalsize" => {
+                    *flags &= !(CountReg::CAP_FLAG_SMALL
+                        | CountReg::CAP_FLAG_FOOTNOTE
+                        | CountReg::CAP_FLAG_SCRIPT);
+                }
+                "bf" | "bfseries" if apply_label => {
+                    *flags |= CountReg::CAP_FLAG_BF_LABEL;
+                }
+                "md" | "mdseries" | "rm" | "normalfont" if apply_label => {
+                    *flags &= !CountReg::CAP_FLAG_BF_LABEL;
+                }
+                "it" | "itshape" | "sl" | "slshape" if apply_text => {
+                    *flags |= CountReg::CAP_FLAG_IT_TEXT;
+                }
+                "up" | "upshape" | "rm" | "normalfont" if apply_text => {
+                    *flags &= !CountReg::CAP_FLAG_IT_TEXT;
+                }
+                _ => {}
+            }
+        };
+        for item in super::classes::split_top_level_commas(opt_str) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k_raw, v_raw)) = trimmed.split_once('=') {
+                let k = k_raw.trim().to_ascii_lowercase();
+                let v = v_raw.trim().trim_matches(|c| c == '{' || c == '}');
+                match k.as_str() {
+                    "font" => {
+                        for sub in v.split(',') {
+                            apply_token(sub, &mut flags, true, true);
+                        }
+                    }
+                    "labelfont" => {
+                        for sub in v.split(',') {
+                            apply_token(sub, &mut flags, true, false);
+                        }
+                    }
+                    "textfont" => {
+                        for sub in v.split(',') {
+                            apply_token(sub, &mut flags, false, true);
+                        }
+                    }
+                    "skip" | "aboveskip" => {
+                        let d = self.parse_dimen_from_str(v);
+                        if d.sp() >= 0 {
+                            self.eqtb.set_skip(
+                                SkipReg::LATEX_ABOVECAPTIONSKIP,
+                                GlueSpec::fixed(d),
+                                global,
+                            );
+                        }
+                    }
+                    "belowskip" => {
+                        let d = self.parse_dimen_from_str(v);
+                        if d.sp() >= 0 {
+                            self.eqtb.set_skip(
+                                SkipReg::LATEX_BELOWCAPTIONSKIP,
+                                GlueSpec::fixed(d),
+                                global,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                apply_token(trimmed, &mut flags, true, true);
+            }
+        }
+        self.eqtb
+            .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, global);
     }
 }

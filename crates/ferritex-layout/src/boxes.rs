@@ -168,7 +168,9 @@ pub enum FloatPlacement {
 pub struct DeferredFloat {
     pub placement: FloatPlacement,
     pub bang: bool,
+    pub allows_page: bool,
     pub spanning: bool,
+    pub seq: u32,
     pub vitems: Vec<VItem>,
     pub natural_height: Scaled,
 }

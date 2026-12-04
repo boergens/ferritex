@@ -948,26 +948,14 @@ impl<'a> TexVm<'a> {
             span,
         });
 
-        if is_here {
-            // Small top breathing room before `[H]` ruled box
-            self.pending_box_ends.insert(
-                0,
-                StomachCommand::VSkip {
-                    glue: GlueSpec::new(
-                        Scaled::from_pt_f64(4.0),
-                        Scaled::from_pt_f64(2.0),
-                        Scaled::from_pt_f64(1.0),
-                    ),
-                    star: false,
-                    span,
-                    safe_offset,
-                    line,
-                },
-            );
-        }
+        let float_spec = if is_here {
+            String::from("__algo2e_H")
+        } else {
+            placement_spec.to_string()
+        };
 
         Some(StomachCommand::BeginFloat {
-            placement_spec: placement_spec.to_string(),
+            placement_spec: float_spec,
             spanning,
             top_rule: false,
         })

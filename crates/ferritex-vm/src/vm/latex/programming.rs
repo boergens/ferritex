@@ -1903,6 +1903,7 @@ impl<'a> TexVm<'a> {
                 self.open_group();
                 if sub_w.sp() > 0 {
                     self.eqtb.set_dimen(DimenReg::HSIZE, sub_w, false);
+                    self.eqtb.set_dimen(DimenReg::FULL_TEXTWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::COLUMNWIDTH, sub_w, false);
                     self.eqtb.set_dimen(DimenReg::LATEX_LINEWIDTH, sub_w, false);
                 }

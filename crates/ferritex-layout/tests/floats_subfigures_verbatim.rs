@@ -494,3 +494,127 @@ consistency across multi-core Pass-2 shards with standard twelve-point margins.\
         "incremental compile after page-shifting edit must match cold compile bit-for-bit"
     );
 }
+
+#[test]
+fn minipage_local_textwidth_roman_captions_author_footnote_and_floatpag() {
+    let vfs = MemoryVfs::new();
+    let src = r#"\documentclass[10pt]{article}
+\usepackage{everysel}
+\usepackage{layout}
+\usepackage{floatpag}
+\floatpagestyle{empty}
+\title{Local Minipage Widths and Standard Captions}
+\author{Jane Doe\footnote{Author affiliation via footnote in author.}}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\noindent OUTTW=\the\textwidth{}
+\begin{minipage}{0.5\textwidth}
+MINTW=\the\textwidth{} MINCW=\the\columnwidth{} MINLW=\the\linewidth{}
+\end{minipage}
+\parbox{0.25\textwidth}{PBTXT=\the\textwidth{}}
+RESTTW=\the\textwidth{}
+
+Body text with first body footnote\footnote{First numbered body footnote.} before float.
+
+\begin{figure}[h]
+\centering
+\rule{120pt}{40pt}
+\caption{NormCaptionWord in ten point Roman.}
+\end{figure}
+
+\clearpage
+\begin{figure}[p]
+\centering
+\rule{200pt}{380pt}
+\caption{DedicatedEmptyFloatPageCaption.}
+\end{figure}
+\clearpage
+AfterFloatPageText on page three.
+\end{document}
+"#;
+
+    let mut serial = IncrementalEngine::new(&vfs);
+    let upd_s = serial.compile_cold_serial(src.as_bytes(), &vfs);
+    assert!(
+        upd_s.diagnostics.is_empty(),
+        "expected zero warnings/errors with floatpag/everysel/layout, got {:?}",
+        upd_s.diagnostics
+    );
+
+    let mut parallel = IncrementalEngine::new(&vfs);
+    parallel.compile_cold_with_parallel(src.as_bytes(), &vfs, true);
+    assert_eq!(parallel.pages(), serial.pages(), "parallel Pass 2 must match serial");
+
+    let pages = serial.pages();
+    assert_eq!(pages.len(), 3, "expected p.1 body, p.2 dedicated [p] float page, p.3 trailing text");
+
+    let p0 = page_text(&pages[0]);
+    let extract_pt = |txt: &str, key: &str| -> f64 {
+        let after = txt.split(key).nth(1).unwrap_or_else(|| panic!("missing {key} in {txt}"));
+        after.split("pt").next().unwrap().trim().parse::<f64>().unwrap()
+    };
+    let out_tw = extract_pt(&p0, "OUTTW=");
+    let min_tw = extract_pt(&p0, "MINTW=");
+    let min_cw = extract_pt(&p0, "MINCW=");
+    let min_lw = extract_pt(&p0, "MINLW=");
+    let pb_tw = extract_pt(&p0, "PBTXT=");
+    let rest_tw = extract_pt(&p0, "RESTTW=");
+    assert!((min_tw - 0.5 * out_tw).abs() < 0.05, "minipage \\textwidth={min_tw} vs 0.5*{out_tw}");
+    assert!((min_cw - 0.5 * out_tw).abs() < 0.05, "minipage \\columnwidth={min_cw}");
+    assert!((min_lw - 0.5 * out_tw).abs() < 0.05, "minipage \\linewidth={min_lw}");
+    assert!((pb_tw - 0.25 * out_tw).abs() < 0.05, "parbox \\textwidth={pb_tw} vs 0.25*{out_tw}");
+    assert!((rest_tw - out_tw).abs() < 0.05, "restored \\textwidth={rest_tw} vs {out_tw}");
+
+    // `\author{...\footnote{...}}` produces `*` (`\u{2217}` or `*`) and leaves first body footnote as `1`.
+    assert!(
+        p0.contains("Author affiliation via footnote") && p0.contains("First numbered body footnote"),
+        "expected both thanks and body footnotes on p.1: {p0}"
+    );
+    assert!(
+        !p0.contains("2First numbered") && !p0.contains("2 First numbered"),
+        "author footnote must not advance body footnote counter to 2: {p0}"
+    );
+
+    // Standard `article.cls` 10pt caption uses 10pt Roman for both `Figure 1:` and caption text.
+    let (_, _, _, fig_lbl_sz, fig_lbl_st) = find_glyph_pos(pages, "Figure").unwrap();
+    let (_, _, _, cap_txt_sz, cap_txt_st) = find_glyph_pos(pages, "NormCaptionWord").unwrap();
+    assert_eq!(fig_lbl_st, FontStyle::Roman, "article.cls caption label must default to Roman");
+    assert_eq!(cap_txt_st, FontStyle::Roman);
+    assert!((fig_lbl_sz.to_pt_f64() - 10.0).abs() < 0.05);
+    assert!((cap_txt_sz.to_pt_f64() - 10.0).abs() < 0.05);
+
+    // Page 2 (dedicated `[p]` float page with `\floatpagestyle{empty}`) must omit page number `2`.
+    let p1 = page_text(&pages[1]);
+    assert!(p1.contains("DedicatedEmptyFloatPageCaption"));
+    assert!(
+        !pages[1].elements.iter().any(|el| matches!(el, LayoutElement::GlyphRun { text, .. } if text.trim() == "2")),
+        "\\floatpagestyle{{empty}} must suppress page number `2` on dedicated float page: {p1}"
+    );
+
+    // Verify `\usepackage[small,bf]{caption}` overrides label style to Bold and size to 9pt `\small`.
+    let cap_pkg_src = br#"\documentclass[10pt]{article}
+\usepackage[small,bf]{caption}
+\begin{document}
+\begin{figure}[h]
+\caption{SmallCapBodyText.}
+\end{figure}
+\end{document}
+"#;
+    let mut cap_eng = IncrementalEngine::new(&vfs);
+    cap_eng.compile_cold(cap_pkg_src, &vfs);
+    let (_, _, _, bf_lbl_sz, bf_lbl_st) = find_glyph_pos(cap_eng.pages(), "Figure").unwrap();
+    let (_, _, _, sm_txt_sz, sm_txt_st) = find_glyph_pos(cap_eng.pages(), "SmallCapBodyText").unwrap();
+    assert_eq!(bf_lbl_st, FontStyle::Bold, "caption [bf] must set Figure label in Bold");
+    assert_eq!(sm_txt_st, FontStyle::Roman);
+    assert!((bf_lbl_sz.to_pt_f64() - 9.0).abs() < 0.05, "caption [small] in 10pt must use 9pt");
+    assert!((sm_txt_sz.to_pt_f64() - 9.0).abs() < 0.05);
+
+    // Verify incremental == cold after editing mid-document text.
+    let edited = src.replace("AfterFloatPageText", "UpdatedAfterFloatPageText");
+    let mut cold2 = IncrementalEngine::new(&vfs);
+    cold2.compile_cold(edited.as_bytes(), &vfs);
+    parallel.compile_incremental(edited.as_bytes(), &vfs);
+    assert_eq!(parallel.pages(), cold2.pages(), "incremental must match cold bit-for-bit");
+}

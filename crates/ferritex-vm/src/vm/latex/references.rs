@@ -902,6 +902,11 @@ impl<'a> TexVm<'a> {
     fn numeric_bib_indent_pt(&self) -> f64 {
         let cls_kind = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         match cls_kind {
+            0 if self.eqtb.count(CountReg::STANDARD_CLASS) != 0
+                && self.eqtb.count(CountReg::CLASS_PT) >= 12 =>
+            {
+                24.1
+            }
             1 => 21.66,
             2 => 16.0,
             _ => 20.5556,
@@ -925,7 +930,7 @@ impl<'a> TexVm<'a> {
             let bib_cls = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
             let bib_sz_bls = match bib_cls {
                 2 | 7 | 8 | 9 => Some((9.0, 10.5)),
-                10 => Some((8.0, 9.5)),
+                10 => Some((8.0, 10.0)),
                 12 if self.eqtb.count(CountReg::CLASS_PT) >= 12 => Some((10.0, 13.0)),
                 _ => None,
             };

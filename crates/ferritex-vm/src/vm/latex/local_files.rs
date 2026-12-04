@@ -1424,7 +1424,10 @@ impl<'a> TexVm<'a> {
         while i < raw.len() {
             if let TokenKind::ControlSeq(cid) = raw[i].kind {
                 let cname = self.interner.resolve(cid);
-                if matches!(cname, "thanks" | "sthanks" | "titlenote" | "authornote") {
+                if matches!(
+                    cname,
+                    "thanks" | "sthanks" | "titlenote" | "authornote" | "footnote"
+                ) {
                     i += 1;
                     while i < raw.len()
                         && matches!(raw[i].kind, TokenKind::Char { cat: CatCode::Space, .. })
@@ -3324,6 +3327,23 @@ impl<'a> TexVm<'a> {
         };
 
         self.set_internal_str("__ftx_in_maketitle_eval", "0", span);
+        if cls_kind == 21 && self.eqtb.toks(ToksReg::ARXIV_RUNNING_HEADER).is_none() {
+            let t_clean: String = self
+                .title_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hdr_s = if !t_clean.is_empty() && !eff_date_str.trim().is_empty() {
+                format!("{t_clean} - {}", eff_date_str.trim())
+            } else {
+                t_clean
+            };
+            if !hdr_s.is_empty() {
+                let toks = Self::str_to_other_tokens(&hdr_s, span);
+                self.eqtb
+                    .set_toks(ToksReg::ARXIV_RUNNING_HEADER, Some(std::sync::Arc::new(toks)), true);
+            }
+        }
         if is_sigalt {
             self.attach_sig_alternate_copyright_footnote(&mut rich_author, span);
             self.set_internal_str("__ftx_acm_maketitle_done", "1", span);

@@ -422,33 +422,38 @@ impl StomachBuilder {
                             (pre, post, st, 10.0, 12.0, h_str, false)
                         }
                         10 => {
-                            // `mn2e.cls` / `mnras.cls`: `9pt / 11pt`, `\section` uppercase bold (`1  INTRODUCTION`),
-                            // `\subsection` mixed-case bold (`2.1  Title`).
+                            // `mn2e.cls` (lines 608-650): `9pt / 11pt`, `\section` `-24pt +-12/-1` / `6pt`
+                            // uppercase bold (`1  INTRODUCTION`, or `APPENDIX A:  TITLE` in appendix),
+                            // `\subsection` `-18pt +-9/-1` / `6pt` mixed-case bold (`2.1  Title`),
+                            // `\subsubsection` `-18pt +-9/-1` / `6pt` italic.
                             let disp_t = if level == 1 {
                                 title.to_uppercase()
                             } else {
                                 title.clone()
                             };
                             let h_str = match number {
+                                Some(ref n) if in_appendix && level == 1 => {
+                                    format!("APPENDIX {n}: {disp_t}")
+                                }
                                 Some(ref n) => format!("{n}\u{2003}{disp_t}"),
                                 None => disp_t,
                             };
                             let (pre, post, st) = if level == 1 {
                                 (
-                                    GlueSpec::new(pt(14.0), pt(4.0), pt(2.0)),
-                                    GlueSpec::new(pt(5.0), pt(1.0), Scaled::ZERO),
+                                    GlueSpec::new(pt(24.0), pt(12.0), pt(1.0)),
+                                    GlueSpec::fixed(pt(6.0)),
                                     FontStyle::Bold,
                                 )
                             } else if level == 2 {
                                 (
-                                    GlueSpec::new(pt(11.0), pt(3.0), pt(2.0)),
-                                    GlueSpec::new(pt(4.0), pt(1.0), Scaled::ZERO),
+                                    GlueSpec::new(pt(18.0), pt(9.0), pt(1.0)),
+                                    GlueSpec::fixed(pt(6.0)),
                                     FontStyle::Bold,
                                 )
                             } else {
                                 (
-                                    GlueSpec::new(pt(9.0), pt(2.0), pt(1.0)),
-                                    GlueSpec::new(pt(3.0), pt(1.0), Scaled::ZERO),
+                                    GlueSpec::new(pt(18.0), pt(9.0), pt(1.0)),
+                                    GlueSpec::fixed(pt(6.0)),
                                     FontStyle::Italic,
                                 )
                             };
@@ -1104,6 +1109,18 @@ impl StomachBuilder {
                     Scaled::from_pt_f64(1.5),
                     Scaled::from_pt_f64(1.0),
                 )),
+                0 if std_12pt => {
+                    let bs = eqtb.skip(SkipReg::LATEX_BIBSEP);
+                    if bs.width.sp() > 0 {
+                        Some(bs)
+                    } else {
+                        Some(GlueSpec::new(
+                            Scaled::from_pt_f64(10.0),
+                            Scaled::from_pt_f64(5.0),
+                            Scaled::from_pt_f64(2.0),
+                        ))
+                    }
+                }
                 _ => Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0))),
             }
         } else if is_acmart_list {
@@ -1121,12 +1138,24 @@ impl StomachBuilder {
                 None
             }
         } else if std_12pt {
-            let pt = if self.carryover.left_margin_extra.sp() == 0 {
-                10.0
+            // `size12.clo`: `\parskip` inside `itemize`/`enumerate` contributes `\parsep` (`5pt`
+            // at depth 1, `2.5pt` at depth 2+), so adding `5pt` at depth 1 and `2.5pt` at depth 2+
+            // yields exact `\topsep` / `\itemsep + \parsep` (`10pt` at depth 1, `5pt` at depth 2+).
+            let depth = eqtb.count(CountReg::ITEM_DEPTH);
+            let g = if depth <= 1 {
+                GlueSpec::new(
+                    Scaled::from_pt_f64(5.0),
+                    Scaled::from_pt_f64(2.5),
+                    Scaled::from_pt_f64(2.0),
+                )
             } else {
-                8.0
+                GlueSpec::new(
+                    Scaled::from_pt_f64(2.5),
+                    Scaled::ONE_PT,
+                    Scaled::ONE_PT,
+                )
             };
-            Some(GlueSpec::fixed(Scaled::from_pt_f64(pt)))
+            Some(g)
         } else {
             Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0)))
         };
@@ -1151,6 +1180,19 @@ impl StomachBuilder {
         if is_bib_item && (marker.is_empty() || legacy_natbib_ay) {
             // `natbib.sty` author-year bibliography: flush-left first line, no `[...]` prefix,
             // continuation lines indented by `\bibhang` (default `1em`, or customized via `\setlength`).
+            // `mn2e.cls` (lines 1186-1190): `\leftmargin 1.5em \labelwidth 0pt \itemindent -\leftmargin`
+            // (`\labelsep = 0.5em`), so line 1 starts at `4.5pt` and continuation lines at `13.5pt`.
+            if cls_kind == 10 {
+                let bibhang = Scaled::from_pt_f64(13.5);
+                let labelsep = Scaled::from_pt_f64(4.5);
+                self.carryover.left_margin_extra = bibhang;
+                self.carryover.suppress_next_indent = true;
+                self.hlist.push(HItem::Kern {
+                    width: -(bibhang - labelsep),
+                    explicit: true,
+                });
+                return;
+            }
             let cfg_hang = eqtb.skip(SkipReg::LATEX_BIBHANG).width;
             let bibhang = if cfg_hang.sp() > 0 {
                 cfg_hang.min(max_bib_hang)
@@ -4637,7 +4679,7 @@ pub(in crate::engine) fn class_float_seps(cls_kind: i32, class_pt: i32) -> (Glue
         CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY => {
             (g(10.0, 2.0, 2.0), g(14.0, 2.0, 4.0), g(10.0, 2.0, 2.0))
         }
-        CONF_CLS_INTERSPEECH => (g(6.0, 2.0, 2.0), g(8.0, 2.0, 4.0), g(6.0, 2.0, 2.0)),
+        CONF_CLS_INTERSPEECH => (g(10.0, 2.0, 2.0), g(15.0, 2.0, 4.0), g(10.0, 2.0, 2.0)),
         CONF_CLS_SPCONF | CONF_CLS_ICML => {
             (g(8.0, 2.0, 2.0), g(10.0, 2.0, 4.0), g(8.0, 2.0, 2.0))
         }

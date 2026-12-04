@@ -659,6 +659,9 @@ impl<'a> TexVm<'a> {
                     .try_read_bracket_tokens()
                     .and_then(|t| self.tokens_to_plain_text(&t).trim().parse::<i32>().ok());
                 let body = self.read_macro_arg();
+                if self.in_maketitle_eval() && num_opt.is_none() {
+                    return self.emit_thanks_in_eval(body, false, span);
+                }
                 let txt = self.tokens_to_plain_text(&body);
                 let n = match num_opt {
                     Some(v) => v,
@@ -1783,6 +1786,14 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_count(CountReg::SECTION_NO, 0, true);
                 self.eqtb.set_count(CountReg::SUBSECTION_NO, 0, true);
                 self.eqtb.set_count(CountReg::SUBSUBSECTION_NO, 0, true);
+                if (self.eqtb.count(crate::vm::latex::classes::LAYOUT_CLASS_REG) & 0xFF) == 10 {
+                    self.set_counter_within_section("equation", true);
+                    self.set_counter_within_section("figure", true);
+                    self.set_counter_within_section("table", true);
+                    self.eqtb.set_count(CountReg::EQUATION_NO, 0, true);
+                    self.eqtb.set_count(CountReg::FIGURE_NO, 0, true);
+                    self.eqtb.set_count(CountReg::TABLE_NO, 0, true);
+                }
                 None
             }
             PrimId::IncludeOnly => {
@@ -2232,16 +2243,75 @@ impl<'a> TexVm<'a> {
                     let penalty = if name == "linebreak" { -mag } else { mag };
                     return Some(StomachCommand::HPenalty { penalty });
                 }
+                let mut raw_arg_toks: Vec<Token> = Vec::new();
                 let mut arg = String::new();
                 if !matches!(
                     name.as_str(),
                     "allowdisplaybreaks" | "displaybreak" | "nopagebreak"
                 ) {
-                    let toks = self.read_macro_arg();
-                    arg = self.tokens_to_plain_text(&toks).trim().to_string();
+                    raw_arg_toks = self.read_macro_arg();
+                    arg = self.tokens_to_plain_text(&raw_arg_toks).trim().to_string();
                 }
                 if name == "RestyleAlgo" {
                     self.apply_restyle_algo(&arg);
+                    return None;
+                }
+                if name == "captionsetup" {
+                    let scope = opt_toks
+                        .as_ref()
+                        .map(|t| self.tokens_to_plain_text(t).trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if scope.is_empty() || scope == "figure" || scope == "table" {
+                        let raw_s = self.tokens_to_serialized_tex(&raw_arg_toks);
+                        let global = !self.in_document || self.eqtb.group_level() == 0;
+                        self.apply_caption_options(&raw_s, global);
+                        return None;
+                    }
+                }
+                if matches!(name.as_str(), "pagestyle" | "pagenumbering")
+                    && !self.in_local_pkg_or_cls()
+                {
+                    let mut flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+                    if name == "pagestyle" {
+                        match arg.to_ascii_lowercase().as_str() {
+                            "empty" => {
+                                flags = (flags | CountReg::PS_FLAG_EXPLICIT_EMPTY)
+                                    & !CountReg::PS_FLAG_EXPLICIT_NONEMPTY;
+                                self.eqtb.set_count(
+                                    CountReg::CAPTION_PAGESTYLE_FLAGS,
+                                    flags,
+                                    true,
+                                );
+                                return None;
+                            }
+                            "plain" | "headings" | "myheadings" | "fancy" => {
+                                flags = (flags | CountReg::PS_FLAG_EXPLICIT_NONEMPTY)
+                                    & !CountReg::PS_FLAG_EXPLICIT_EMPTY;
+                                self.eqtb.set_count(
+                                    CountReg::CAPTION_PAGESTYLE_FLAGS,
+                                    flags,
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        flags = (flags | CountReg::PS_FLAG_EXPLICIT_NONEMPTY)
+                            & !CountReg::PS_FLAG_EXPLICIT_EMPTY;
+                        self.eqtb
+                            .set_count(CountReg::CAPTION_PAGESTYLE_FLAGS, flags, true);
+                    }
+                }
+                if matches!(name.as_str(), "rhead" | "chead" | "shorttitle")
+                    && self.conf_cls_kind() == 21
+                {
+                    let raw_s = self.tokens_to_serialized_tex(&raw_arg_toks);
+                    self.set_arxiv_running_header_from_tex(&raw_s, name == "rhead", span);
+                    return None;
+                }
+                if matches!(name.as_str(), "headeright" | "undertitle")
+                    && self.conf_cls_kind() == 21
+                {
                     return None;
                 }
                 // Legitimately invisible: \nocite (the .bbl lists the entries),

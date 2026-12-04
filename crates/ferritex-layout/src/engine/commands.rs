@@ -1109,24 +1109,43 @@ impl StomachBuilder {
                     }
                     let class_pt = eqtb.count(CountReg::CLASS_PT);
                     let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
-                    let std_12pt_cap = cls_kind == 0
-                        && eqtb.count(CountReg::STANDARD_CLASS) != 0
-                        && class_pt == 12
-                        && self.subfig_stack.is_empty();
-                    let (cap_pt, _) = if is_algo || std_12pt_cap {
+                    let cap_flags = eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+                    let use_std_caption = self.subfig_stack.is_empty()
+                        && ((cls_kind == 0 && eqtb.count(CountReg::STANDARD_CLASS) != 0)
+                            || (20..=25).contains(&cls_kind));
+                    let (cap_pt, _) = if is_algo {
                         latex_size_pt(class_pt, LatexSize::Normal)
+                    } else if use_std_caption {
+                        let sz = if (cap_flags & CountReg::CAP_FLAG_SCRIPT) != 0 {
+                            LatexSize::Script
+                        } else if (cap_flags & CountReg::CAP_FLAG_FOOTNOTE) != 0 {
+                            LatexSize::Footnote
+                        } else if (cap_flags & CountReg::CAP_FLAG_SMALL) != 0 {
+                            LatexSize::Small
+                        } else {
+                            LatexSize::Normal
+                        };
+                        latex_size_pt(class_pt, sz)
+                    } else if cls_kind == 10 {
+                        (8.0, 10.0)
                     } else if cls_kind == 3 && !is_subcap {
                         (9.0, 10.5)
                     } else {
                         latex_size_pt(class_pt, LatexSize::Footnote)
                     };
+                    let disp_prefix_owned;
                     let disp_prefix = if is_algo {
                         prefix.trim_end_matches(':')
+                    } else if cls_kind == 10 && prefix.ends_with(':') {
+                        disp_prefix_owned = format!("{}.", prefix.trim_end_matches(':'));
+                        disp_prefix_owned.as_str()
                     } else {
                         prefix.as_str()
                     };
                     let rm_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(cap_pt));
-                    let bold_fk = if std_12pt_cap {
+                    let bold_fk = if use_std_caption && (cap_flags & CountReg::CAP_FLAG_BF_LABEL) == 0
+                        && !is_algo
+                    {
                         rm_fk
                     } else {
                         FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(cap_pt))
@@ -1207,8 +1226,25 @@ impl StomachBuilder {
                     self.carryover.centering = prev;
                 }
                 if self.subfig_stack.is_empty() {
+                    let cap_pkg = (eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS)
+                        & CountReg::CAP_FLAG_PKG_LOADED)
+                        != 0;
+                    let cap_at_float_top = cap_pkg
+                        && !self.float_stack.is_empty()
+                        && start_idx.is_some_and(|si| {
+                            !self.carryover.pending_vitems[..si]
+                                .iter()
+                                .any(|v| matches!(v, VItem::Line(_) | VItem::Rule { .. }))
+                        });
+                    let post_cap_pt = if (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 10 {
+                        6.0
+                    } else if cap_at_float_top {
+                        8.0
+                    } else {
+                        4.0
+                    };
                     self.push_vertical_glue(
-                        GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                        GlueSpec::fixed(Scaled::from_pt_f64(post_cap_pt)),
                         false,
                         SourceSpan::default(),
                     );
