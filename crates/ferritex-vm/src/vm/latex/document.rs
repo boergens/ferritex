@@ -175,11 +175,39 @@ impl<'a> TexVm<'a> {
                     );
                 }
             }
-            if matches!(pkg_lower.as_str(), "hyperref" | "cleveref" | "url") {
+            if pkg_lower == "hyperref" {
                 self.hyperref_cfg.enabled = true;
+                let cls_opts_all = self.get_internal_str("__ftx_class_opts").unwrap_or_default();
+                for part in Self::split_hypersetup_items(&cls_opts_all) {
+                    let pt = part.trim();
+                    if pt == "colorlinks"
+                        || pt == "hidelinks"
+                        || pt.starts_with("colorlinks=")
+                        || pt.starts_with("colorlinks ")
+                        || pt.starts_with("hidelinks=")
+                        || pt.starts_with("hidelinks ")
+                    {
+                        self.apply_hypersetup_str(pt);
+                    }
+                }
+                if let Some(passed) = self.get_internal_str("__ftx_opt_sty:hyperref") {
+                    self.apply_hypersetup_str(&passed);
+                }
                 if let Some(ref opt_toks) = opts {
                     let opt_s = self.tokens_to_plain_text(opt_toks);
                     self.apply_hypersetup_str(&opt_s);
+                }
+            }
+            if matches!(pkg_lower.as_str(), "sectsty" | "titlesec" | "droidsans") {
+                let _ = self.select_cmss_font(Scaled::from_pt_int(10), true);
+            }
+            if matches!(pkg_lower.as_str(), "dsfont" | "bbm" | "bbold") {
+                for cand in ["dsrom10", "bbold10"] {
+                    if self.vfs.read_tfm(cand).is_some() {
+                        let _ = self
+                            .fonts
+                            .shared_font(cand, Scaled::from_pt_int(10), self.vfs);
+                    }
                 }
             }
             if pkg_lower == "microtype" {
@@ -1016,6 +1044,7 @@ impl<'a> TexVm<'a> {
                 LinkTarget::InternalDest(format!("cite:{}", fk.trim())),
                 body,
                 self.hyperref_cfg.cite_rgba,
+                self.hyperref_cfg.cite_border_rgba,
                 false,
                 span,
             );
@@ -1209,7 +1238,8 @@ impl<'a> TexVm<'a> {
             "thanks" => {
                 let body = self.read_macro_arg();
                 if self.in_maketitle_eval() {
-                    let suppress_mark = matches!(self.conf_cls_kind(), 22 | 23);
+                    let suppress_mark = matches!(self.conf_cls_kind(), 22 | 23)
+                        || (self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 1;
                     return self.emit_thanks_in_eval(body, suppress_mark, span);
                 }
                 if self.is_revtex_class()

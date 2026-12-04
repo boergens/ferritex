@@ -960,6 +960,7 @@ impl<'a> TexVm<'a> {
                         LinkTarget::InternalDest(dest),
                         &formatted,
                         self.hyperref_cfg.link_rgba,
+                        self.hyperref_cfg.link_border_rgba,
                         false,
                         span,
                     );
@@ -1147,7 +1148,13 @@ impl<'a> TexVm<'a> {
                 None
             }
             PrimId::HyperSetup => {
-                let cfg_str = self.read_braced_or_word_text();
+                let raw = self.read_macro_arg();
+                let cfg_str = if raw.len() == 1 {
+                    let exp = self.expand_token_vec(raw);
+                    self.tokens_to_plain_text(&exp)
+                } else {
+                    self.tokens_to_plain_text(&raw)
+                };
                 self.hyperref_cfg.enabled = true;
                 self.apply_hypersetup_str(&cfg_str);
                 None
@@ -1157,17 +1164,21 @@ impl<'a> TexVm<'a> {
                 let raw_url = self.read_verbatim_url_arg(false);
                 let url = Self::normalize_href_url(&raw_url);
                 let body_toks = self.read_macro_arg();
-                self.hyperref_cfg.enabled = true;
                 self.emit_hyperlink_with_tokens(
                     LinkTarget::ExternalUrl(url),
                     body_toks,
                     self.hyperref_cfg.url_rgba,
+                    self.hyperref_cfg.url_border_rgba,
                     false,
                     span,
                 )
             }
             PrimId::Url => {
-                if self.interner.resolve(cs_id) == "doi"
+                let (is_doi, is_path) = {
+                    let cs_name = self.interner.resolve(cs_id);
+                    (cs_name == "doi", cs_name == "path")
+                };
+                if is_doi
                     && self.is_acm_or_sigalt_class()
                     && !self.acm_maketitle_done()
                     && !self.in_hmode_hint
@@ -1176,17 +1187,46 @@ impl<'a> TexVm<'a> {
                     self.set_internal_str("__ftx_acm_doi", v.trim(), span);
                     return None;
                 }
+                let is_path_without_hyperref = is_path && !self.hyperref_cfg.enabled;
                 let url = self.read_verbatim_url_arg(true);
                 let u_trim = url.trim().to_string();
-                self.hyperref_cfg.enabled = true;
-                let use_mono = !self.is_acmart_class();
-                self.emit_hyperlink_with_text(
-                    LinkTarget::ExternalUrl(u_trim.clone()),
-                    &u_trim,
-                    self.hyperref_cfg.url_rgba,
-                    use_mono,
-                    span,
-                )
+                let use_mono = !self.is_acmart_class() && !is_path_without_hyperref;
+                if self.hyperref_cfg.enabled {
+                    self.emit_hyperlink_with_text(
+                        LinkTarget::ExternalUrl(u_trim.clone()),
+                        &u_trim,
+                        self.hyperref_cfg.url_rgba,
+                        self.hyperref_cfg.url_border_rgba,
+                        use_mono,
+                        span,
+                    )
+                } else {
+                    let pen_id = self.interner.intern("penalty");
+                    let relax_id = self.interner.intern("relax");
+                    let mut seq = Vec::with_capacity(u_trim.len() * 2 + 4);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '{',
+                            cat: CatCode::BeginGroup,
+                        },
+                        span,
+                    ));
+                    if use_mono {
+                        let tt_id = self.interner.intern("ttfamily");
+                        seq.push(Token::new(TokenKind::ControlSeq(tt_id), span));
+                    }
+                    Self::push_breakable_url_tokens(&mut seq, &u_trim, pen_id, relax_id, span);
+                    seq.push(Token::new(
+                        TokenKind::Char {
+                            ch: '}',
+                            cat: CatCode::EndGroup,
+                        },
+                        span,
+                    ));
+                    self.push_tokens(seq);
+                    self.in_hmode_hint = true;
+                    None
+                }
             }
             PrimId::Hyperref => {
                 let key = self
@@ -1194,11 +1234,11 @@ impl<'a> TexVm<'a> {
                     .map(|t| self.tokens_to_plain_text(&t))
                     .unwrap_or_default();
                 let text = self.read_braced_or_word_text();
-                self.hyperref_cfg.enabled = true;
                 self.emit_hyperlink_with_text(
                     LinkTarget::InternalDest(format!("label:{}", key.trim())),
                     &text,
                     self.hyperref_cfg.link_rgba,
+                    self.hyperref_cfg.link_border_rgba,
                     false,
                     span,
                 )
@@ -1214,6 +1254,7 @@ impl<'a> TexVm<'a> {
                             LinkTarget::InternalDest(format!("label:{fk}")),
                             &formatted,
                             self.hyperref_cfg.link_rgba,
+                            self.hyperref_cfg.link_border_rgba,
                             false,
                             span,
                         );
@@ -1235,6 +1276,7 @@ impl<'a> TexVm<'a> {
                         LinkTarget::InternalDest(format!("label:{kt}")),
                         &pg,
                         self.hyperref_cfg.link_rgba,
+                        self.hyperref_cfg.link_border_rgba,
                         false,
                         span,
                     );
@@ -1794,6 +1836,7 @@ impl<'a> TexVm<'a> {
                     self.eqtb.set_count(CountReg::FIGURE_NO, 0, true);
                     self.eqtb.set_count(CountReg::TABLE_NO, 0, true);
                 }
+                self.define_simple_macro("thesection", 0, "\\Alph{section}", span);
                 None
             }
             PrimId::IncludeOnly => {

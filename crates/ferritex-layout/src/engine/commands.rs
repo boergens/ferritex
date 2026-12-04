@@ -333,10 +333,8 @@ impl StomachBuilder {
                     });
                     self.carryover.natural_height += height;
                     self.carryover.has_boxes_on_page = true;
-                    if !self.box_stack.is_empty() {
-                        // tex.web §1056: `prev_depth := ignore_depth` after a rule.
-                        self.carryover.prev_depth = IGNORE_DEPTH;
-                    }
+                    // tex.web §1056: `prev_depth := ignore_depth` after a rule in vertical mode.
+                    self.carryover.prev_depth = IGNORE_DEPTH;
                     self.push_vertical_glue(GlueSpec::fixed(vspace_after), false, span);
                     self.try_ship_pages(eqtb, fonts, false);
                 }
@@ -632,10 +630,21 @@ impl StomachBuilder {
                 level,
                 number,
                 title,
+                rich_title,
                 span,
                 ..
             } => {
-                self.layout_section_heading(level, number, title, true, eqtb, fonts, hyphen, span);
+                self.layout_section_heading(
+                    level,
+                    number,
+                    title,
+                    &rich_title,
+                    true,
+                    eqtb,
+                    fonts,
+                    hyphen,
+                    span,
+                );
             }
             StomachCommand::BeginAbstract { span } => {
                 self.flush_paragraph(eqtb, fonts, hyphen);
@@ -645,7 +654,17 @@ impl StomachBuilder {
                 let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
                 if (standard || cls_kind == 26) && eqtb.count(CountReg::COLUMN_COUNT) >= 2 {
                     // article.cls / achemso.cls in two columns: \section*{\abstractname}.
-                    self.layout_section_heading(1, None, "Abstract".to_string(), false, eqtb, fonts, hyphen, span);
+                    self.layout_section_heading(
+                        1,
+                        None,
+                        "Abstract".to_string(),
+                        &[],
+                        false,
+                        eqtb,
+                        fonts,
+                        hyphen,
+                        span,
+                    );
                 } else if standard || cls_kind == 26 {
                     self.begin_standard_abstract(eqtb, fonts, hyphen, span);
                 } else if matches!(cls_kind, 2 | 3 | 5) && !self.carryover.maketitle_seen {
@@ -732,6 +751,7 @@ impl StomachBuilder {
                                 1,
                                 None,
                                 "Abstract".to_string(),
+                                &[],
                                 false,
                                 eqtb,
                                 fonts,
@@ -819,10 +839,11 @@ impl StomachBuilder {
                         span,
                     });
                 } else if cls_kind == 1 {
-                    // IEEEtran: bold inline `Abstract—` run-in paragraph in 9pt bold on 10pt leading.
+                    // IEEEtran: bold inline `\textit{Abstract}—` run-in paragraph in 9pt bold on 10pt leading.
                     self.flush_paragraph(eqtb, fonts, hyphen);
                     self.carryover.suppress_next_indent = false;
                     let bold9 = FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(9.0));
+                    let boldit9 = FontKey::styled(FontStyle::BoldItalic, Scaled::from_pt_f64(9.0));
                     eqtb.set_font(bold9, false);
                     eqtb.set_skip(
                         SkipReg::BASELINESKIP,
@@ -831,7 +852,17 @@ impl StomachBuilder {
                     );
                     typeset_text_hitems(
                         &mut self.hlist,
-                        "Abstract\u{2014}",
+                        "Abstract",
+                        boldit9,
+                        eqtb.color_rgba(),
+                        span,
+                        fonts,
+                        true,
+                        Some(&*eqtb),
+                    );
+                    typeset_text_hitems(
+                        &mut self.hlist,
+                        "\u{2014}",
                         bold9,
                         eqtb.color_rgba(),
                         span,
@@ -862,7 +893,17 @@ impl StomachBuilder {
                         } else {
                             "Abstract".to_string()
                         };
-                        self.layout_section_heading(1, None, htitle, false, eqtb, fonts, hyphen, span);
+                        self.layout_section_heading(
+                            1,
+                            None,
+                            htitle,
+                            &[],
+                            false,
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
                         let (abs_pt, abs_bls) = if is_sigalt {
                             if class_pt >= 10 { (10.0, 11.5) } else { (9.0, 10.5) }
                         } else if class_pt >= 10 {
@@ -942,19 +983,9 @@ impl StomachBuilder {
                     self.carryover.left_margin_extra = Scaled::ZERO;
                     self.carryover.right_margin_extra = Scaled::ZERO;
                     if cls_kind == 1 {
-                        // IEEEtran.cls: `\vspace{1.34\baselineskip}\par` (`13.73pt` + empty hbox so
-                        // `\section`'s `\addvspace` adds on top rather than collapsing).
-                        self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(13.73)), false, span);
-                        self.carryover.pending_vitems.push(VItem::Line(BrokenLine {
-                            width: Scaled::ZERO,
-                            height: Scaled::ZERO,
-                            depth: Scaled::ZERO,
-                            left_offset: Scaled::ZERO,
-                            elements: Vec::new(),
-                            vadjusts: Vec::new(),
-                            footnotes: Vec::new(),
-                            span,
-                        }));
+                        // IEEEtran.cls: `\endabstract` emits `0ex` in conference mode (and a subsequent
+                        // `\begin{IEEEkeywords}` sits flush underneath, while `\section` adds its own
+                        // `13.5pt +- 6.75pt` `\addvspace`).
                     } else if cls_kind == 5 {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(22.0)), true, span);
                     } else if cls_kind == 6 {
@@ -1110,10 +1141,13 @@ impl StomachBuilder {
                     let class_pt = eqtb.count(CountReg::CLASS_PT);
                     let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
                     let cap_flags = eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
+                    let achemso_1col = self.subfig_stack.is_empty()
+                        && cls_kind == 26
+                        && eqtb.count(CountReg::COLUMN_COUNT) < 2;
                     let use_std_caption = self.subfig_stack.is_empty()
                         && ((cls_kind == 0 && eqtb.count(CountReg::STANDARD_CLASS) != 0)
                             || (20..=25).contains(&cls_kind));
-                    let (cap_pt, _) = if is_algo {
+                    let (cap_pt, _) = if is_algo || achemso_1col {
                         latex_size_pt(class_pt, LatexSize::Normal)
                     } else if use_std_caption {
                         let sz = if (cap_flags & CountReg::CAP_FLAG_SCRIPT) != 0 {
@@ -1286,6 +1320,12 @@ impl StomachBuilder {
                         span: SourceSpan::default(),
                     });
                     self.carryover.natural_height += Scaled::from_pt_f64(0.85);
+                    self.carryover.prev_depth = IGNORE_DEPTH;
+                    self.push_vertical_glue(
+                        GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
+                        false,
+                        SourceSpan::default(),
+                    );
                 }
             }
             StomachCommand::EndFloat {
@@ -1913,6 +1953,8 @@ impl StomachBuilder {
                 entries,
                 has_chapters,
                 hyperref_enabled,
+                toc_link_rgba,
+                toc_border_rgba,
                 span,
                 ..
             } => {
@@ -1921,6 +1963,8 @@ impl StomachBuilder {
                     &entries,
                     has_chapters,
                     hyperref_enabled,
+                    toc_link_rgba,
+                    toc_border_rgba,
                     eqtb,
                     fonts,
                     hyphen,

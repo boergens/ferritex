@@ -166,12 +166,20 @@ impl<'a> TexVm<'a> {
             .unwrap_or_else(|| String::from("Contents"));
         let has_chapters =
             self.has_chapters || self.toc_entries.iter().any(|e| e.level == 0);
+        let toc_link_rgba =
+            (self.hyperref_cfg.enabled && self.hyperref_cfg.colorlinks).then_some(self.hyperref_cfg.link_rgba);
+        let toc_border_rgba = (self.hyperref_cfg.enabled
+            && !self.hyperref_cfg.colorlinks
+            && !self.hyperref_cfg.hidelinks)
+            .then_some(self.hyperref_cfg.link_border_rgba);
         let (safe_offset, line) = self.current_safe_main_cursor();
         Some(StomachCommand::TableOfContents {
             heading,
             entries: self.toc_entries.clone(),
             has_chapters,
             hyperref_enabled: self.hyperref_cfg.enabled,
+            toc_link_rgba,
+            toc_border_rgba,
             span,
             safe_offset,
             line,

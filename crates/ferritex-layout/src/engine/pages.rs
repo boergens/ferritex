@@ -1778,7 +1778,9 @@ impl StomachBuilder {
                 let pg_box =
                     self.text_box(&pg_str, rom_fk, 0x0000_00ff, SourceSpan::default(), fonts);
                 let hdr_y = (voffset - Scaled::from_pt_f64(14.0)).max(Scaled::from_pt_f64(20.0));
-                let pg_x = if display_num % 2 != 0 {
+                let twoside = (eqtb.count(LAYOUT_CLASS_REG) & LAYOUT_FLAG_TWOSIDE) != 0;
+                let swap_even = twoside && display_num % 2 == 0;
+                let pg_x = if !swap_even {
                     hoffset + full_tw - pg_box.width
                 } else {
                     hoffset
@@ -1799,7 +1801,7 @@ impl StomachBuilder {
                 if !sh_ti.is_empty() {
                     let ti_box =
                         self.text_box(&sh_ti, it_fk, 0x0000_00ff, SourceSpan::default(), fonts);
-                    let ti_x = if display_num % 2 != 0 {
+                    let ti_x = if !swap_even {
                         hoffset
                     } else {
                         (hoffset + full_tw - ti_box.width).max(hoffset + pg_box.width + Scaled::from_pt_f64(12.0))

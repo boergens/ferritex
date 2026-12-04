@@ -1059,7 +1059,8 @@ fn trim_pdf_slice(mut s: &[u8]) -> &[u8] {
 
 fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
     let mut objs: HashMap<u32, SrcPdfObj> = HashMap::new();
-    let mut obj_streams: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut obj_streams: Vec<(u32, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut indirect_len_streams: Vec<(u32, Vec<u8>, usize, u32)> = Vec::new();
     let mut pos = 0usize;
     let mut prev2: Option<&[u8]> = None;
     let mut prev1: Option<&[u8]> = None;
@@ -1082,9 +1083,15 @@ fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
                                 } else if matches!(bytes.get(s_start), Some(b'\n' | b'\r')) {
                                     s_start += 1;
                                 }
-                                let direct_len = extract_pdf_dict_entry(&dict, b"/Length")
-                                    .and_then(|v| parse_ascii_u32(trim_pdf_slice(v)))
+                                let len_entry = extract_pdf_dict_entry(&dict, b"/Length").map(trim_pdf_slice);
+                                let direct_len = len_entry
+                                    .and_then(parse_ascii_u32)
                                     .map(|n| n as usize);
+                                let indirect_len_id = if direct_len.is_none() {
+                                    len_entry.and_then(parse_indirect_ref)
+                                } else {
+                                    None
+                                };
                                 let (s_end, next_pos) = if let Some(len) = direct_len.filter(|&l| {
                                     s_start.checked_add(l).is_some_and(| end| {
                                         end <= bytes.len() && {
@@ -1115,11 +1122,14 @@ fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
                                 if next_pdf_tok(bytes, &mut pos) != Some(PdfTok::Atom(b"endobj")) {
                                     pos = save_end;
                                 }
+                                if let Some(len_oid) = indirect_len_id {
+                                    indirect_len_streams.push((id, dict.clone(), s_start, len_oid));
+                                }
                                 if extract_pdf_dict_entry(&dict, b"/Type")
                                     .map(trim_pdf_slice)
                                     == Some(b"/ObjStm")
                                 {
-                                    obj_streams.push((dict.clone(), data.clone()));
+                                    obj_streams.push((id, dict.clone(), data.clone()));
                                 }
                                 objs.insert(id, SrcPdfObj::Stream { dict, data });
                                 prev2 = None;
@@ -1150,9 +1160,40 @@ fn index_embedded_pdf_objects(bytes: &[u8]) -> HashMap<u32, SrcPdfObj> {
         };
     }
 
+    for (sid, dict, s_start, len_oid) in indirect_len_streams {
+        let Some(SrcPdfObj::Body(len_body)) = objs.get(&len_oid) else {
+            continue;
+        };
+        let Some(len) = parse_ascii_u32(trim_pdf_slice(len_body)).map(|n| n as usize) else {
+            continue;
+        };
+        let Some(end) = s_start.checked_add(len).filter(|&end| {
+            end <= bytes.len() && {
+                let mut p = end;
+                skip_pdf_ws_and_comments(bytes, &mut p);
+                bytes[p..].starts_with(b"endstream")
+            }
+        }) else {
+            continue;
+        };
+        let exact_data = bytes[s_start..end].to_vec();
+        objs.insert(
+            sid,
+            SrcPdfObj::Stream {
+                dict,
+                data: exact_data.clone(),
+            },
+        );
+        for (os_id, _, os_data) in &mut obj_streams {
+            if *os_id == sid {
+                *os_data = exact_data.clone();
+            }
+        }
+    }
+
     // Also unpack PDF 1.5 `/Type /ObjStm` compressed object streams so matplotlib / Cairo / pdfTeX
     // PDF figures with compressed font descriptors or resources embed cleanly.
-    for (dict, raw) in obj_streams {
+    for (_, dict, raw) in obj_streams {
         let Some(n_objs) = extract_pdf_dict_entry(&dict, b"/N")
             .and_then(|v| parse_ascii_u32(trim_pdf_slice(v)))
             .map(|n| n as usize)

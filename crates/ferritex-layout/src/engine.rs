@@ -162,12 +162,14 @@ pub struct IncrementalEngine {
 
 const LAYOUT_CLASS_REG: usize = 4238;
 const LAYOUT_FLAG_TIMES_FONT: i32 = 1 << 11;
+const LAYOUT_FLAG_TWOSIDE: i32 = 1 << 13;
 const LAYOUT_FLAG_LATEX_DOC: i32 = 1 << 14;
 const LAYOUT_FLAG_ZERO_ORIGIN: i32 = 1 << 15;
 const LAYOUT_FLAG_ACM_SIGCONF: i32 = 1 << 17;
 const LAYOUT_FLAG_ACM_JOURNAL: i32 = 1 << 18;
 const LAYOUT_FLAG_ACM_LARGE: i32 = 1 << 19;
 const LAYOUT_FLAG_SIG_ALTERNATE: i32 = 1 << 20;
+const SECTION_STYLE_REG: usize = 4281;
 
 struct SavedVListContext {
     hlist: Vec<HItem>,

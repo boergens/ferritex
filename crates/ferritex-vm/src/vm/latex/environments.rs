@@ -747,10 +747,23 @@ impl<'a> TexVm<'a> {
                     env.as_str(),
                     "keyword" | "keywords" | "IEEEkeywords" | "AMS" | "IAENGkeywords"
                 ) {
-                    let kw_prefix = self
-                        .conf_style_keywords_env_prefix()
-                        .unwrap_or("\\par\\noindent\\textbf{Keywords: }");
-                    self.push_scantokens_str(kw_prefix, span);
+                    let cls_flags = self.eqtb.count(super::classes::LAYOUT_CLASS_REG);
+                    let cls_kind = cls_flags & 0xFF;
+                    if cls_kind == 1 {
+                        let is_compsoc =
+                            (cls_flags & super::classes::LAYOUT_FLAG_IEEE_COMPSOC) != 0;
+                        let ieee_kw = if is_compsoc {
+                            "\\par\\vspace{5pt}\\fontsize{9}{10.5}\\selectfont\\bfseries\\noindent\\textit{Index Terms}---\\ignorespaces "
+                        } else {
+                            "\\par\\fontsize{9}{10}\\selectfont\\bfseries\\indent\\textit{Index Terms}---\\ignorespaces "
+                        };
+                        self.push_scantokens_str(ieee_kw, span);
+                    } else {
+                        let kw_prefix = self
+                            .conf_style_keywords_env_prefix()
+                            .unwrap_or("\\par\\noindent\\textbf{Keywords: }");
+                        self.push_scantokens_str(kw_prefix, span);
+                    }
                 }
                 self.push_env_hook(&format!("__ftx_env_beg_{env}"));
                 return None;
@@ -766,6 +779,7 @@ impl<'a> TexVm<'a> {
                     level: ack_level,
                     number: None,
                     title: String::from("Acknowledgments"),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,
@@ -781,6 +795,7 @@ impl<'a> TexVm<'a> {
                     level: 1,
                     number: None,
                     title: String::from("References"),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,
@@ -992,6 +1007,11 @@ impl<'a> TexVm<'a> {
                     false,
                 );
                 self.eqtb.set_count(CountReg::ENUM_I, 0, true); // reset subfigure a,b,c counter
+                if (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 1
+                    && matches!(env.as_str(), "table" | "table*")
+                {
+                    self.push_tex_snippet("\\normalfont\\footnotesize ", span);
+                }
                 self.env_stack.push(env);
                 return Some(StomachCommand::BeginFloat {
                     placement_spec,
@@ -1110,8 +1130,23 @@ impl<'a> TexVm<'a> {
                     let _widest = self.read_braced_or_word_text();
                 }
                 self.open_group();
+                // `article.cls` / `achemso.cls` `\thebibliography` sets `\sloppy`.
+                let em = self.fonts.em_quad(self.eqtb.font());
+                self.eqtb.set_count(CountReg::TOLERANCE, 9999, false);
+                self.eqtb.set_dimen(
+                    DimenReg::EMERGENCY_STRETCH,
+                    Scaled::from_sp(em.sp().saturating_mul(3)),
+                    false,
+                );
+                let bib_cls = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
                 if self.is_acm_or_sigalt_class() {
                     self.set_latex_size(LatexSize::Footnote);
+                } else if bib_cls == 1 {
+                    self.apply_nfss_size_and_bls(
+                        Scaled::from_pt_f64(8.0),
+                        Scaled::from_pt_f64(9.0),
+                        false,
+                    );
                 }
                 self.rebind_at_empty_non_long();
                 self.env_stack.push(env);
@@ -1123,6 +1158,7 @@ impl<'a> TexVm<'a> {
                     level: 1,
                     number: None,
                     title: "References".into(),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,
@@ -1344,6 +1380,33 @@ impl<'a> TexVm<'a> {
                 self.eqtb.set_count(CountReg::EQUATION_NO, n, true);
             }
             return None;
+        }
+        if matches!(env.as_str(), "IEEEkeywords" | "keywords" | "keyword")
+            && (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 1
+        {
+            let par_id = self.interner.intern("par");
+            let eg = self.interner.intern("__ferritex_endgroup");
+            let mut seq = vec![
+                Token::new(TokenKind::ControlSeq(par_id), span),
+                Token::new(TokenKind::ControlSeq(eg), span),
+            ];
+            seq.extend(self.tokenize_tex_snippet("\\vspace{2.7pt}", span));
+            self.push_tokens(seq);
+            return None;
+        }
+        if matches!(
+            env.as_str(),
+            "thebibliography" | "mcitethebibliography" | "mcbibliography" | "references"
+        ) {
+            let eg = self.interner.intern("__ferritex_endgroup");
+            self.push_tokens(vec![Token::new(TokenKind::ControlSeq(eg), span)]);
+            self.in_hmode_hint = false;
+            return Some(StomachCommand::ListItem {
+                marker: String::from("\x00endlist"),
+                indent: Scaled::ZERO,
+                dest: None,
+                span,
+            });
         }
         if env == "landscape" {
             let eg = self.interner.intern("__ferritex_endgroup");
@@ -1602,6 +1665,7 @@ impl<'a> TexVm<'a> {
                     level: 2,
                     number: None,
                     title: String::from("Acknowledgments"),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,

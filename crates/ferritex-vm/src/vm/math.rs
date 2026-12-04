@@ -668,28 +668,51 @@ impl<'a> TexVm<'a> {
     /// LaTeX's display skips for the class size (size10.clo, size11.clo, size12.clo
     /// `\normalsize`).
     pub(crate) fn set_latex_display_skips(&mut self, class_pt: i32) {
+        self.set_latex_display_skips_scoped(class_pt, false);
+    }
+
+    pub(crate) fn set_latex_display_skips_scoped(&mut self, class_pt: i32, global: bool) {
         let pt = Scaled::from_pt_f64;
-        let (above, short_above, short_below) = match class_pt {
-            11 => (
-                GlueSpec::new(pt(11.0), pt(3.0), pt(6.0)),
-                GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
-                GlueSpec::new(pt(6.5), pt(3.5), pt(3.0)),
-            ),
-            12 => (
-                GlueSpec::new(pt(12.0), pt(3.0), pt(7.0)),
-                GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
-                GlueSpec::new(pt(6.5), pt(3.5), pt(3.0)),
-            ),
-            _ => (
-                GlueSpec::new(pt(10.0), pt(2.0), pt(5.0)),
-                GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
-                GlueSpec::new(pt(6.0), pt(3.0), pt(3.0)),
-            ),
+        let cls_kind = self.eqtb.count(crate::vm::latex::classes::LAYOUT_CLASS_REG) & 0xFF;
+        let (above, short_above, short_below) = if cls_kind == 1 {
+            // IEEEtran.cls: \abovedisplayskip 1.5ex plus {3..6}pt minus {1..4}pt
+            let ex = self.fonts.ex_height(self.eqtb.font());
+            let ex_1_5 = Scaled::from_sp((ex.sp() * 3) / 2);
+            let (st, sh) = match class_pt {
+                9 => (pt(3.0), pt(1.0)),
+                11 => (pt(5.0), pt(3.0)),
+                12 => (pt(6.0), pt(4.0)),
+                _ => (pt(4.0), pt(2.0)),
+            };
+            let ab = GlueSpec::new(ex_1_5, st, sh);
+            (
+                ab,
+                GlueSpec::new(Scaled::ZERO, st, Scaled::ZERO),
+                ab,
+            )
+        } else {
+            match class_pt {
+                11 => (
+                    GlueSpec::new(pt(11.0), pt(3.0), pt(6.0)),
+                    GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
+                    GlueSpec::new(pt(6.5), pt(3.5), pt(3.0)),
+                ),
+                12 => (
+                    GlueSpec::new(pt(12.0), pt(3.0), pt(7.0)),
+                    GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
+                    GlueSpec::new(pt(6.5), pt(3.5), pt(3.0)),
+                ),
+                _ => (
+                    GlueSpec::new(pt(10.0), pt(2.0), pt(5.0)),
+                    GlueSpec::new(Scaled::ZERO, pt(3.0), Scaled::ZERO),
+                    GlueSpec::new(pt(6.0), pt(3.0), pt(3.0)),
+                ),
+            }
         };
-        self.eqtb.set_skip(SkipReg::ABOVE_DISPLAY_SKIP, above, false);
-        self.eqtb.set_skip(SkipReg::BELOW_DISPLAY_SKIP, above, false);
-        self.eqtb.set_skip(SkipReg::ABOVE_DISPLAY_SHORT_SKIP, short_above, false);
-        self.eqtb.set_skip(SkipReg::BELOW_DISPLAY_SHORT_SKIP, short_below, false);
+        self.eqtb.set_skip(SkipReg::ABOVE_DISPLAY_SKIP, above, global);
+        self.eqtb.set_skip(SkipReg::BELOW_DISPLAY_SKIP, above, global);
+        self.eqtb.set_skip(SkipReg::ABOVE_DISPLAY_SHORT_SKIP, short_above, global);
+        self.eqtb.set_skip(SkipReg::BELOW_DISPLAY_SHORT_SKIP, short_below, global);
     }
 
     /// The math code of a character: the format's or document's `\mathcode` if it differs
@@ -1269,6 +1292,81 @@ impl<'a> TexVm<'a> {
         st.fam = f;
         let field = self.scan_math_field(st);
         st.fam = saved;
+        let item = match field {
+            MathField::List(items) => MathItem::noad(NoadKind::Ord, MathField::List(items), span),
+            other => MathItem::noad(NoadKind::Ord, other, span),
+        };
+        l.push(item);
+    }
+
+    fn rewrite_blackboard_field(&mut self, cmd_name: &str, field: &mut MathField) {
+        match field {
+            MathField::Char(mc) if mc.fam == fam::AMSB => {
+                let ch = mc.code as char;
+                if cmd_name == "mathds" && (ch == '1' || ch.is_ascii_uppercase()) {
+                    if self.vfs.read_tfm("dsrom10").is_some() {
+                        let fk = self
+                            .fonts
+                            .shared_font("dsrom10", self.eqtb.font().size_sp, self.vfs);
+                        *field = MathField::Text(Box::new(MathText {
+                            text: ch.to_string(),
+                            font: fk,
+                            scales_with_style: true,
+                        }));
+                    } else if ch == '1' {
+                        *mc = MathChar::new(fam::BF, b'1');
+                    }
+                } else if ch.is_ascii_uppercase() && cmd_name != "bbold" {
+                    // Keep `fam::AMSB` (`msbm10` uppercase blackboard bold A..Z).
+                } else if ch == '1' && cmd_name != "bbold" && self.vfs.read_tfm("dsrom10").is_some() {
+                    let fk = self
+                        .fonts
+                        .shared_font("dsrom10", self.eqtb.font().size_sp, self.vfs);
+                    *field = MathField::Text(Box::new(MathText {
+                        text: String::from("1"),
+                        font: fk,
+                        scales_with_style: true,
+                    }));
+                } else if (ch.is_ascii_digit() || ch.is_ascii_alphabetic())
+                    && self.vfs.read_tfm("bbold10").is_some()
+                {
+                    let fk = self
+                        .fonts
+                        .shared_font("bbold10", self.eqtb.font().size_sp, self.vfs);
+                    *field = MathField::Text(Box::new(MathText {
+                        text: ch.to_string(),
+                        font: fk,
+                        scales_with_style: true,
+                    }));
+                } else if ch == 'k' {
+                    *mc = MathChar::new(fam::AMSB, 0x7C);
+                } else if !ch.is_ascii_uppercase() {
+                    *mc = MathChar::new(fam::BF, mc.code);
+                }
+            }
+            MathField::List(items) => {
+                for it in items {
+                    if let MathItem::Noad(noad) = it {
+                        self.rewrite_blackboard_field(cmd_name, &mut noad.nucleus);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn math_alphabet_blackboard(
+        &mut self,
+        cmd_name: &str,
+        l: &mut MList,
+        st: &mut MathState,
+        span: SourceSpan,
+    ) {
+        let saved = st.fam;
+        st.fam = fam::AMSB as i32;
+        let mut field = self.scan_math_field(st);
+        st.fam = saved;
+        self.rewrite_blackboard_field(cmd_name, &mut field);
         let item = match field {
             MathField::List(items) => MathItem::noad(NoadKind::Ord, MathField::List(items), span),
             other => MathItem::noad(NoadKind::Ord, other, span),
@@ -2738,7 +2836,9 @@ impl<'a> TexVm<'a> {
             "mathrm" => self.math_alphabet(fam::RM as i32, l, st, span),
             "mathnormal" => self.math_alphabet(fam::MI as i32, l, st, span),
             "mathcal" | "EuScript" | "mathbcal" => self.math_alphabet(fam::SY as i32, l, st, span),
-            "mathbb" | "mathbbm" | "mathds" | "bbold" | "Bbb" => self.math_alphabet(fam::AMSB as i32, l, st, span),
+            "mathbb" | "mathbbm" | "mathds" | "bbold" | "Bbb" => {
+                self.math_alphabet_blackboard(&name, l, st, span)
+            }
             "mathbf" => self.math_alphabet(fam::BF as i32, l, st, span),
             "mathit" => self.math_alphabet(fam::IT as i32, l, st, span),
             "mathsf" => self.math_alphabet(fam::SF as i32, l, st, span),

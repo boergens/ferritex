@@ -81,23 +81,22 @@ impl<'a> TexVm<'a> {
     /// `dispatch_primitive` for `PrimId::TextBf`, `PrimId::TextIt`, `PrimId::Emph`, `PrimId::TextTt`, `PrimId::TextRm`.
     pub(in crate::vm) fn prim_text_bf(&mut self, prim: PrimId, span: SourceSpan) -> Option<StomachCommand> {
         let body = self.read_macro_arg();
-        let target = match prim {
-            PrimId::TextBf => FontStyle::Bold,
-            PrimId::TextIt => FontStyle::Italic,
+        let switch_name = match prim {
+            PrimId::TextBf => "bfseries",
+            PrimId::TextIt => "itshape",
             PrimId::Emph => {
                 if matches!(
                     self.eqtb.font().style,
                     FontStyle::Italic | FontStyle::BoldItalic
                 ) {
-                    FontStyle::Roman
+                    "upshape"
                 } else {
-                    FontStyle::Italic
+                    "itshape"
                 }
             }
-            PrimId::TextTt => FontStyle::Typewriter,
-            _ => FontStyle::Roman,
+            PrimId::TextTt => "ttfamily",
+            _ => "rmfamily",
         };
-        let fk = self.apply_font_style_transform(target);
         let lbrace = Token::new(
             TokenKind::Char {
                 ch: '{',
@@ -112,12 +111,6 @@ impl<'a> TexVm<'a> {
             },
             span,
         );
-        let switch_name = match fk.style {
-            FontStyle::Bold | FontStyle::BoldItalic => "bfseries",
-            FontStyle::Italic => "itshape",
-            FontStyle::Typewriter => "ttfamily",
-            _ => "rmfamily",
-        };
         let sw_id = self.interner.intern(switch_name);
         // latex.ltx \DeclareTextFontCommand: {\switch \check@icl #1 \check@icr}, where
         // both checks are \maybe@ic (the right one after the group); \text@command
@@ -1101,8 +1094,9 @@ impl<'a> TexVm<'a> {
                 let star = self.consume_optional_star();
                 let opt_short = self.try_read_bracket_tokens();
                 let title_toks = self.read_macro_arg();
-                let title_exp = self.expand_token_vec(title_toks.clone());
-                let title = self.tokens_to_plain_text(&title_exp);
+                let clean_title_toks = self.strip_label_groups(&title_toks);
+                let title_exp = self.expand_token_vec(clean_title_toks);
+                let title = self.tokens_to_plain_text(&title_exp).replace('$', "");
                 let (level, number) = if name == "subparagraph" {
                     (3, None)
                 } else if star {
@@ -1121,6 +1115,8 @@ impl<'a> TexVm<'a> {
                     };
                     (1, Some(s))
                 };
+                let base_sz = Scaled::from_pt_f64(self.base_font_pt.max(8.0));
+                let rich_title = self.eval_tokens_to_inlines(title_toks.clone(), base_sz, false, span);
                 if !star {
                     let toc_lvl: i8 = match name.as_str() {
                         "part" => -1,
@@ -1141,10 +1137,27 @@ impl<'a> TexVm<'a> {
                     level,
                     number,
                     title,
+                    rich_title,
                     span,
                     safe_offset,
                     line,
                 });
+            }
+            "sectionfont"
+            | "subsectionfont"
+            | "subsubsectionfont"
+            | "paragraphfont"
+            | "subparagraphfont"
+            | "allsectionsfont" => {
+                let fmt_toks = self.read_macro_arg();
+                let mask = match name.as_str() {
+                    "sectionfont" => 1 << 0,
+                    "subsectionfont" => 1 << 1,
+                    "subsubsectionfont" => 1 << 2,
+                    "paragraphfont" | "subparagraphfont" => 1 << 3,
+                    _ => 0x0F,
+                };
+                self.apply_section_font_spec_tokens(fmt_toks, mask);
             }
             "phantomsection" => {}
             _ => {
@@ -1153,6 +1166,92 @@ impl<'a> TexVm<'a> {
             }
         }
         None
+    }
+
+    pub(in crate::vm) fn strip_label_groups(&self, toks: &[Token]) -> Vec<Token> {
+        let mut out = Vec::with_capacity(toks.len());
+        let mut i = 0usize;
+        while i < toks.len() {
+            if let TokenKind::ControlSeq(id) = toks[i].kind {
+                if self.interner.resolve(id) == "label" {
+                    i += 1;
+                    while i < toks.len()
+                        && matches!(
+                            toks[i].kind,
+                            TokenKind::Char {
+                                cat: CatCode::Space,
+                                ..
+                            }
+                        )
+                    {
+                        i += 1;
+                    }
+                    if i < toks.len()
+                        && matches!(
+                            toks[i].kind,
+                            TokenKind::Char {
+                                cat: CatCode::BeginGroup,
+                                ..
+                            }
+                        )
+                    {
+                        let mut depth = 1usize;
+                        i += 1;
+                        while i < toks.len() && depth > 0 {
+                            match toks[i].kind {
+                                TokenKind::Char {
+                                    cat: CatCode::BeginGroup,
+                                    ..
+                                } => depth += 1,
+                                TokenKind::Char {
+                                    cat: CatCode::EndGroup,
+                                    ..
+                                } => depth -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    } else if i < toks.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            out.push(toks[i]);
+            i += 1;
+        }
+        out
+    }
+
+    pub(in crate::vm) fn apply_section_font_spec_tokens(&mut self, fmt_toks: Vec<Token>, level_mask: i32) {
+        let exp = self.expand_token_vec(fmt_toks);
+        let mut has_sf = false;
+        let mut has_rm = false;
+        for t in &exp {
+            if let TokenKind::ControlSeq(id) = t.kind {
+                match self.interner.resolve(id) {
+                    "sffamily" | "sf" | "textsf" => {
+                        has_sf = true;
+                        has_rm = false;
+                    }
+                    "rmfamily" | "rm" | "textrm" => {
+                        has_rm = true;
+                        has_sf = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if has_sf {
+            let cur = self.eqtb.count(super::classes::SECTION_STYLE_REG);
+            self.eqtb
+                .set_count(super::classes::SECTION_STYLE_REG, cur | level_mask, true);
+            let _ = self.select_cmss_font(Scaled::from_pt_int(10), true);
+        } else if has_rm {
+            let cur = self.eqtb.count(super::classes::SECTION_STYLE_REG);
+            self.eqtb
+                .set_count(super::classes::SECTION_STYLE_REG, cur & !level_mask, true);
+        }
     }
 
     pub(in crate::vm) fn parse_nfss_size(&mut self, raw: &str) -> Scaled {

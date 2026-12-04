@@ -24,6 +24,10 @@ pub(in crate::vm) const LAYOUT_FLAG_ACM_JOURNAL: i32 = 1 << 18;
 pub(in crate::vm) const LAYOUT_FLAG_ACM_LARGE: i32 = 1 << 19;
 pub(in crate::vm) const LAYOUT_FLAG_SIG_ALTERNATE: i32 = 1 << 20;
 pub(in crate::vm) const LAYOUT_FLAG_AAMAS: i32 = 1 << 21;
+/// Engine-private count register (`4281`) storing `sectsty` / `titlesec` section font flags
+/// (`bits 0..=3`: sans-serif `cmssbx10` enabled for section levels `1..=4`, `bit 8`: IEEE conference/technote mode).
+pub(in crate::vm) const SECTION_STYLE_REG: usize = 4281;
+pub(in crate::vm) const SECTION_STYLE_IEEE_CONF: i32 = 1 << 8;
 
 const GEOM_STATE_MACRO: &str = "__ftx_geom_state";
 pub(in crate::vm) const NORM_BLS_MACRO: &str = "ftxNormBls";
@@ -2035,6 +2039,7 @@ impl<'a> TexVm<'a> {
         self.init_latex_math_parameters();
         self.set_latex_size(LatexSize::Normal);
 
+        self.eqtb.set_count(SECTION_STYLE_REG, 0, true);
         let mut flags = (self.eqtb.count(LAYOUT_CLASS_REG) & LAYOUT_FLAG_EXPLICIT_DATE)
             | i32::from(prof.cls_kind)
             | LAYOUT_FLAG_LATEX_DOC
@@ -2044,11 +2049,13 @@ impl<'a> TexVm<'a> {
         }
         if has_opt("compsoc") {
             flags |= LAYOUT_FLAG_IEEE_COMPSOC;
+            flags &= !LAYOUT_FLAG_TIMES_FONT;
         }
         if twoside {
             flags |= LAYOUT_FLAG_TWOSIDE;
         }
-        if prof.times_font || has_opt("times") {
+        let want_times = (prof.times_font && !has_opt("compsoc")) || has_opt("times");
+        if want_times {
             flags |= LAYOUT_FLAG_TIMES_FONT;
             self.fonts.activate_times_virtual_fonts(self.vfs);
         } else if prof.cls_kind == 3 && (flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0 {
@@ -2066,6 +2073,18 @@ impl<'a> TexVm<'a> {
             }
         }
         self.eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
+        if prof.cls_kind == 1 {
+            self.define_simple_macro("thesection", 0, "\\Roman{section}", span);
+            self.define_simple_macro("thesubsection", 0, "\\thesection-\\Alph{subsection}", span);
+            let mut sec_flags = self.eqtb.count(SECTION_STYLE_REG) & !SECTION_STYLE_IEEE_CONF;
+            if cls_lower == "ieeeconf" || has_opt("conference") || has_opt("technote") {
+                sec_flags |= SECTION_STYLE_IEEE_CONF;
+            }
+            self.eqtb.set_count(SECTION_STYLE_REG, sec_flags, true);
+        } else {
+            self.define_simple_macro("thesection", 0, "\\arabic{section}", span);
+            self.define_simple_macro("thesubsection", 0, "\\arabic{section}.\\arabic{subsection}", span);
+        }
         self.eqtb
             .set_count(CountReg::STANDARD_CLASS, i32::from(prof.standard), true);
 
@@ -2179,6 +2198,9 @@ impl<'a> TexVm<'a> {
 
         self.record_class_normal_metrics(norm_fsize, norm_bls, span);
         self.apply_nfss_size_and_bls(norm_fsize, norm_bls, true);
+        if prof.cls_kind == 1 {
+            self.set_latex_display_skips_scoped(i32::from(eff_pt), true);
+        }
         self.init_science_journal_class(&cls_lower, &opts, twocol, span);
 
         if twocol {

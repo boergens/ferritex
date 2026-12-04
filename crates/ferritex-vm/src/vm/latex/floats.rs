@@ -30,12 +30,16 @@ impl<'a> TexVm<'a> {
         let star = self.consume_optional_star();
         let opt_short = self.try_read_bracket_tokens();
         let title_toks = self.read_macro_arg();
-        let title_exp = self.expand_token_vec(title_toks.clone());
-        let title = self.tokens_to_plain_text(&title_exp);
+        let clean_title_toks = self.strip_label_groups(&title_toks);
+        let title_exp = self.expand_token_vec(clean_title_toks);
+        let title = self.tokens_to_plain_text(&title_exp).replace('$', "");
         let in_appendix = self.eqtb.count(CountReg::APPENDIX_MODE) > 0;
+        let cls_kind = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
         let fmt_sec_no = |n: i32| -> String {
             if in_appendix && n >= 1 {
                 (((b'A' + (((n - 1).clamp(0, 25)) as u8)) as char)).to_string()
+            } else if cls_kind == 1 && n >= 1 {
+                Self::to_roman_lower(n).to_ascii_uppercase()
             } else {
                 format!("{n}")
             }
@@ -76,7 +80,12 @@ impl<'a> TexVm<'a> {
                     let sub = self.eqtb.count(CountReg::SUBSECTION_NO) + 1;
                     self.eqtb.set_count(CountReg::SUBSECTION_NO, sub, true);
                     self.eqtb.set_count(CountReg::SUBSUBSECTION_NO, 0, true);
-                    let s = format!("{sec}.{sub}");
+                    let s = if cls_kind == 1 && !in_appendix && sub >= 1 {
+                        let letter = (b'A' + ((sub - 1).clamp(0, 25) as u8)) as char;
+                        format!("{sec}-{letter}")
+                    } else {
+                        format!("{sec}.{sub}")
+                    };
                     self.last_ref_value = s.clone();
                     self.last_ref_kind = String::from(ref_kind);
                     Some(s)
@@ -91,7 +100,12 @@ impl<'a> TexVm<'a> {
                     let sub = self.eqtb.count(CountReg::SUBSECTION_NO);
                     let ssub = self.eqtb.count(CountReg::SUBSUBSECTION_NO) + 1;
                     self.eqtb.set_count(CountReg::SUBSUBSECTION_NO, ssub, true);
-                    let s = format!("{sec}.{sub}.{ssub}");
+                    let s = if cls_kind == 1 && !in_appendix && sub >= 1 {
+                        let letter = (b'A' + ((sub - 1).clamp(0, 25) as u8)) as char;
+                        format!("{sec}-{letter}{ssub}")
+                    } else {
+                        format!("{sec}.{sub}.{ssub}")
+                    };
                     self.last_ref_value = s.clone();
                     self.last_ref_kind = String::from(ref_kind);
                     Some(s)
@@ -100,6 +114,8 @@ impl<'a> TexVm<'a> {
             }
             _ => (3, None),
         };
+        let base_sz = Scaled::from_pt_f64(self.base_font_pt.max(8.0));
+        let rich_title = self.eval_tokens_to_inlines(title_toks.clone(), base_sz, false, span);
         if !star {
             let toc_lvl: i8 = match prim {
                 PrimId::Section => 1,
@@ -121,6 +137,7 @@ impl<'a> TexVm<'a> {
             level,
             number,
             title,
+            rich_title,
             span,
             safe_offset,
             line,
@@ -184,11 +201,16 @@ impl<'a> TexVm<'a> {
         };
         let is_acmart_main_cap = !in_subfigure && !in_algorithm && self.is_acmart_class();
         let cls_kind = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF;
+        let achemso_1col = !in_subfigure
+            && cls_kind == 26
+            && self.eqtb.count(CountReg::COLUMN_COUNT) < 2;
         let use_std_caption = !in_subfigure
             && ((cls_kind == 0 && self.eqtb.count(CountReg::STANDARD_CLASS) != 0)
                 || (20..=25).contains(&cls_kind));
         let cap_flags = self.eqtb.count(CountReg::CAPTION_PAGESTYLE_FLAGS);
-        let sz_name = if use_std_caption {
+        let sz_name = if achemso_1col {
+            "normalsize"
+        } else if use_std_caption {
             if (cap_flags & CountReg::CAP_FLAG_SCRIPT) != 0 {
                 "scriptsize"
             } else if (cap_flags & CountReg::CAP_FLAG_FOOTNOTE) != 0 {
@@ -224,6 +246,9 @@ impl<'a> TexVm<'a> {
                     self.tokenize_tex_snippet("\\fontsize{9}{10.5}\\selectfont\\bfseries ", span),
                 );
             } else {
+                if achemso_1col {
+                    wrapped.extend(self.tokenize_tex_snippet("\\linespread{1}", span));
+                }
                 wrapped.push(Token {
                     kind: TokenKind::ControlSeq(sz_cs_id),
                     span,

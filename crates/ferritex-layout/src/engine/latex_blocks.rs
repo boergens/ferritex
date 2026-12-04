@@ -32,6 +32,103 @@ impl StomachBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn has_rich_heading_content(inlines: &[ferritex_vm::vm::TitleInline]) -> bool {
+        use ferritex_vm::vm::{RichStyleKind, TitleInline};
+        inlines.iter().any(|it| match it {
+            TitleInline::Text {
+                style,
+                scale_permille,
+                color_rgba,
+                ..
+            } => *style != RichStyleKind::Inherit || *scale_permille != 1000 || color_rgba.is_some(),
+            TitleInline::Space { non_breaking } => *non_breaking,
+            TitleInline::DiscretionaryHyphen
+            | TitleInline::ItalicCorrection
+            | TitleInline::MaybeItalicCorrection => false,
+            TitleInline::Math(_)
+            | TitleInline::HSkip { .. }
+            | TitleInline::HKern { .. }
+            | TitleInline::UnderscoreRule
+            | TitleInline::LineBreak { .. }
+            | TitleInline::Thanks { .. } => true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn typeset_section_heading_block(
+        &mut self,
+        prefix_opt: Option<&str>,
+        fallback_heading_str: &str,
+        rich_title: &[ferritex_vm::vm::TitleInline],
+        font: FontKey,
+        baselineskip: Scaled,
+        centered: bool,
+        uppercase_text: bool,
+        eqtb: &mut Eqtb,
+        fonts: &FontSystem,
+        hyphen: &HyphenationDict,
+        span: SourceSpan,
+    ) {
+        use ferritex_vm::vm::{RichStyleKind, TitleInline};
+        if Self::has_rich_heading_content(rich_title) {
+            let mut full_inlines = Vec::with_capacity(rich_title.len() + 3);
+            if let Some(pref) = prefix_opt {
+                if let Some(core) = pref.strip_suffix('\u{2003}') {
+                    if !core.is_empty() {
+                        full_inlines.push(TitleInline::Text {
+                            text: core.to_string(),
+                            style: RichStyleKind::Inherit,
+                            scale_permille: 1000,
+                            color_rgba: None,
+                        });
+                    }
+                    full_inlines.push(TitleInline::HSkip {
+                        glue: GlueSpec::ZERO,
+                        em_permille: 1000,
+                    });
+                } else {
+                    let trimmed = pref.trim_end_matches(' ');
+                    let n_spaces = pref.len() - trimmed.len();
+                    if !trimmed.is_empty() {
+                        full_inlines.push(TitleInline::Text {
+                            text: trimmed.to_string(),
+                            style: RichStyleKind::Inherit,
+                            scale_permille: 1000,
+                            color_rgba: None,
+                        });
+                    }
+                    for _ in 0..n_spaces {
+                        full_inlines.push(TitleInline::Space { non_breaking: false });
+                    }
+                }
+            }
+            full_inlines.extend_from_slice(rich_title);
+            self.typeset_rich_standalone_block(
+                &full_inlines,
+                font,
+                baselineskip,
+                centered,
+                uppercase_text,
+                eqtb.dimen(DimenReg::HSIZE),
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        } else {
+            self.typeset_standalone_block(
+                fallback_heading_str,
+                font,
+                baselineskip,
+                centered,
+                eqtb,
+                fonts,
+                hyphen,
+                span,
+            );
+        }
+    }
+
     /// `\section` & co. as article.cls's `\@startsection` (`outline`: add a bookmark).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn layout_section_heading(
@@ -39,6 +136,7 @@ impl StomachBuilder {
         level: u8,
         number: Option<String>,
         title: String,
+        rich_title: &[ferritex_vm::vm::TitleInline],
         outline: bool,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
@@ -46,7 +144,7 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
             self.flush_paragraph(eqtb, fonts, hyphen);
-            if number.is_none() && title.trim().is_empty() {
+            if number.is_none() && title.trim().is_empty() && rich_title.is_empty() {
                 // Empty `\section*{}` (e.g. RSC template `\section*{}\vspace{-1cm}`):
                 // emit an empty heading box (placed at `\topskip`, setting `has_boxes_on_page` so a
                 // following negative `\vspace{-1cm}` is honored) plus post-heading glue.
@@ -84,20 +182,35 @@ impl StomachBuilder {
                 ));
                 let ex_f = |f: f64| Scaled::from_sp((ex.sp() as f64 * f).round() as i32);
                 let (pre_glue, post_glue) = if cls_kind == 1 {
-                    // IEEEtran.cls exact skips in multiples of \baselineskip = 12pt:
-                    // \section: 1.125bls (13.5pt) +- 0.5625bls (6.75pt) above, 0.2625bls (3.15pt) + 0.375bls (4.5pt) below
-                    // \subsection: 1.3125bls (15.75pt) +- 0.5625bls (6.75pt) above, 0.2625bls (3.15pt) + 0.1875bls (2.25pt) below
-                    let pt = Scaled::from_pt_f64;
-                    if level == 1 {
-                        (
-                            GlueSpec::new(pt(13.5), pt(6.75), pt(6.75)),
-                            GlueSpec::new(pt(3.15), pt(4.5), Scaled::ZERO),
-                        )
+                    // IEEEtran.cls / ieeeconf.cls exact skips:
+                    // conference mode (`1.5ex + 1.5ex - 0.5ex` before, `0.7ex + {1.0|0.5}ex` after);
+                    // journal mode (`3.0ex`/`3.5ex + 1.5ex - 1.5ex` before, `0.7ex + {1.0|0.5}ex` after).
+                    let is_conf = (eqtb.count(SECTION_STYLE_REG) & (1 << 8)) != 0;
+                    if is_conf {
+                        if level == 1 {
+                            (
+                                GlueSpec::new(ex_f(1.5), ex_f(1.5), ex_f(0.5)),
+                                GlueSpec::new(ex_f(0.7), ex_f(1.0), Scaled::ZERO),
+                            )
+                        } else {
+                            (
+                                GlueSpec::new(ex_f(1.5), ex_f(1.5), ex_f(0.5)),
+                                GlueSpec::new(ex_f(0.7), ex_f(0.5), Scaled::ZERO),
+                            )
+                        }
                     } else {
-                        (
-                            GlueSpec::new(pt(15.75), pt(6.75), pt(6.75)),
-                            GlueSpec::new(pt(3.15), pt(2.25), Scaled::ZERO),
-                        )
+                        let pt = Scaled::from_pt_f64;
+                        if level == 1 {
+                            (
+                                GlueSpec::new(pt(13.5), pt(6.75), pt(6.75)),
+                                GlueSpec::new(pt(3.15), pt(4.5), Scaled::ZERO),
+                            )
+                        } else {
+                            (
+                                GlueSpec::new(pt(15.75), pt(6.75), pt(6.75)),
+                                GlueSpec::new(pt(3.15), pt(2.25), Scaled::ZERO),
+                            )
+                        }
                     }
                 } else {
                     (
@@ -107,7 +220,7 @@ impl StomachBuilder {
                 };
                 self.addvspace(pre_glue, span);
                 let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
-                let (heading_str, h_style, centered) = match (level, number.as_deref()) {
+                let (prefix_opt, heading_str, h_style, centered, upper) = match (level, number.as_deref()) {
                     (1, Some(n_str)) => {
                         let rom = n_str
                             .parse::<usize>()
@@ -120,7 +233,9 @@ impl StomachBuilder {
                         } else {
                             FontStyle::Roman
                         };
-                        (format!("{rom}. {}", title.to_uppercase()), st, true)
+                        let pref = format!("{rom}. ");
+                        let full = format!("{pref}{}", title.to_uppercase());
+                        (Some(pref), full, st, true, true)
                     }
                     (1, None) => {
                         let st = if cls_kind == 2 {
@@ -128,33 +243,53 @@ impl StomachBuilder {
                         } else {
                             FontStyle::Roman
                         };
-                        (title.to_uppercase(), st, true)
+                        (None, title.to_uppercase(), st, true, true)
                     }
                     (2, Some(n_str)) => {
-                        let sub_n = n_str
-                            .rsplit_once('.')
-                            .and_then(|(_, r)| r.parse::<usize>().ok())
-                            .unwrap_or(1);
-                        let letter = if (1..=26).contains(&sub_n) {
-                            ((b'A' + (sub_n - 1) as u8) as char).to_string()
+                        let letter = if let Some((_, r)) = n_str.rsplit_once('-') {
+                            r.to_string()
                         } else {
-                            sub_n.to_string()
+                            let sub_n = n_str
+                                .rsplit_once('.')
+                                .and_then(|(_, r)| r.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            if (1..=26).contains(&sub_n) {
+                                ((b'A' + (sub_n - 1) as u8) as char).to_string()
+                            } else {
+                                sub_n.to_string()
+                            }
                         };
                         let (st, cen) = if cls_kind == 1 {
                             (FontStyle::Italic, false)
                         } else {
                             (FontStyle::Bold, true)
                         };
-                        (format!("{letter}. {title}"), st, cen)
+                        let pref = format!("{letter}. ");
+                        let full = format!("{pref}{title}");
+                        (Some(pref), full, st, cen, false)
                     }
-                    _ => (
-                        match number {
-                            Some(ref n) => format!("{n}. {title}"),
-                            None => title.clone(),
-                        },
-                        FontStyle::Italic,
-                        false,
-                    ),
+                    (_, Some(n_str)) => {
+                        let pref = if cls_kind == 1 {
+                            let digits: String = n_str
+                                .chars()
+                                .rev()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            if !digits.is_empty() {
+                                format!("{digits}) ")
+                            } else {
+                                format!("{n_str}. ")
+                            }
+                        } else {
+                            format!("{n_str}. ")
+                        };
+                        let full = format!("{pref}{title}");
+                        (Some(pref), full, FontStyle::Italic, false, false)
+                    }
+                    _ => (None, title.clone(), FontStyle::Italic, false, false),
                 };
                 if outline && level <= 2 {
                     self.pending_outlines.push(OutlineEntry {
@@ -164,11 +299,14 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    prefix_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(h_style, Scaled::from_pt_f64(normal_pt)),
                     Scaled::from_pt_f64(normal_bls),
                     centered,
+                    upper,
                     eqtb,
                     fonts,
                     hyphen,
@@ -218,11 +356,15 @@ impl StomachBuilder {
                         ),
                         span,
                     );
-                    self.typeset_standalone_block(
+                    let pref_opt = number.as_ref().map(|n| format!("{n}. "));
+                    self.typeset_section_heading_block(
+                        pref_opt.as_deref(),
                         &bm_title,
+                        rich_title,
                         FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt)),
                         Scaled::from_pt_f64(bls),
                         true,
+                        false,
                         eqtb,
                         fonts,
                         hyphen,
@@ -275,21 +417,41 @@ impl StomachBuilder {
                         });
                     }
                     let trimmed = title.trim();
-                    let head_txt = if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
-                        trimmed.to_string()
+                    let needs_dot =
+                        !trimmed.ends_with('.') && !trimmed.ends_with('?') && !trimmed.ends_with('!');
+                    if Self::has_rich_heading_content(rich_title) {
+                        self.push_rich_inlines_to_current_hlist(
+                            rich_title,
+                            head_fk,
+                            false,
+                            false,
+                            eqtb.dimen(DimenReg::HSIZE),
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                        if needs_dot {
+                            self.push_char_with_lig_kern('.', head_fk, color, span, fonts);
+                        }
+                        self.flush_char_run(fonts);
                     } else {
-                        format!("{trimmed}.")
-                    };
-                    typeset_text_hitems(
-                        &mut self.hlist,
-                        &head_txt,
-                        head_fk,
-                        color,
-                        span,
-                        fonts,
-                        true,
-                        Some(&*eqtb),
-                    );
+                        let head_txt = if needs_dot {
+                            format!("{trimmed}.")
+                        } else {
+                            trimmed.to_string()
+                        };
+                        typeset_text_hitems(
+                            &mut self.hlist,
+                            &head_txt,
+                            head_fk,
+                            color,
+                            span,
+                            fonts,
+                            true,
+                            Some(&*eqtb),
+                        );
+                    }
                     self.hlist.push(HItem::Glue {
                         spec: GlueSpec::fixed(Scaled::from_pt_f64(5.0)),
                         span,
@@ -329,20 +491,51 @@ impl StomachBuilder {
                         },
                         pt(10.0),
                     );
-                    let head_txt = match number {
-                        Some(ref n) => format!("{n} {}", title.trim()),
-                        None => title.trim().to_string(),
-                    };
-                    typeset_text_hitems(
-                        &mut self.hlist,
-                        &head_txt,
-                        run_fk,
-                        eqtb.color_rgba(),
-                        span,
-                        fonts,
-                        true,
-                        Some(&*eqtb),
-                    );
+                    if Self::has_rich_heading_content(rich_title) {
+                        if let Some(ref n) = number {
+                            typeset_text_hitems(
+                                &mut self.hlist,
+                                n,
+                                run_fk,
+                                eqtb.color_rgba(),
+                                span,
+                                fonts,
+                                true,
+                                Some(&*eqtb),
+                            );
+                            self.hlist.push(HItem::Glue {
+                                spec: fonts.space_glue(run_fk),
+                                span,
+                            });
+                        }
+                        self.push_rich_inlines_to_current_hlist(
+                            rich_title,
+                            run_fk,
+                            false,
+                            false,
+                            eqtb.dimen(DimenReg::HSIZE),
+                            eqtb,
+                            fonts,
+                            hyphen,
+                            span,
+                        );
+                        self.flush_char_run(fonts);
+                    } else {
+                        let head_txt = match number {
+                            Some(ref n) => format!("{n} {}", title.trim()),
+                            None => title.trim().to_string(),
+                        };
+                        typeset_text_hitems(
+                            &mut self.hlist,
+                            &head_txt,
+                            run_fk,
+                            eqtb.color_rgba(),
+                            span,
+                            fonts,
+                            true,
+                            Some(&*eqtb),
+                        );
+                    }
                     self.hlist.push(HItem::Glue {
                         spec: GlueSpec::new(pt(5.0), pt(2.2), pt(1.0)),
                         span,
@@ -365,14 +558,18 @@ impl StomachBuilder {
                     )
                 };
                 self.addvspace(pre_glue, span);
+                let pref_opt = number.as_ref().map(|n| format!("{n}\u{2003}"));
                 let heading_str = match number {
                     Some(n) => format!("{n}\u{2003}{title}"),
                     None => title,
                 };
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(FontStyle::Bold, pt(pt_sz)),
                     pt(h_bls),
+                    false,
                     false,
                     eqtb,
                     fonts,
@@ -388,7 +585,7 @@ impl StomachBuilder {
             }
             if (CONF_CLS_NEURIPS..=CONF_CLS_ICML).contains(&cls_kind) {
                 self.layout_conf_style_section_heading(
-                    cls_kind, level, number, title, outline, eqtb, fonts, hyphen, span,
+                    cls_kind, level, number, title, rich_title, outline, eqtb, fonts, hyphen, span,
                 );
                 return;
             }
@@ -397,11 +594,12 @@ impl StomachBuilder {
                 let class_pt = eqtb.count(CountReg::CLASS_PT);
                 let twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
                 let sec_dest = format!("sec:{}", number.as_deref().unwrap_or(title.as_str()));
-                let (pre_glue, post_glue, f_style, pt_sz, h_bls, heading_str, suppress_indent) =
+                let (pre_glue, post_glue, f_style, pt_sz, h_bls, pref_opt, heading_str, upper, suppress_indent) =
                     match cls_kind {
                         7 | 8 | 9 => {
                             // `elsarticle.cls`: `10pt / 12pt`, `1. Title` (bold) / `1.1. Title` (italic),
                             // `\@afterindenttrue` (first paragraph IS indented!).
+                            let pref = number.as_ref().map(|n| format!("{n}.  "));
                             let h_str = match number {
                                 Some(ref n) => format!("{n}.  {title}"),
                                 None => title.clone(),
@@ -419,18 +617,26 @@ impl StomachBuilder {
                                     FontStyle::Italic,
                                 )
                             };
-                            (pre, post, st, 10.0, 12.0, h_str, false)
+                            (pre, post, st, 10.0, 12.0, pref, h_str, false, false)
                         }
                         10 => {
                             // `mn2e.cls` (lines 608-650): `9pt / 11pt`, `\section` `-24pt +-12/-1` / `6pt`
                             // uppercase bold (`1  INTRODUCTION`, or `APPENDIX A:  TITLE` in appendix),
                             // `\subsection` `-18pt +-9/-1` / `6pt` mixed-case bold (`2.1  Title`),
                             // `\subsubsection` `-18pt +-9/-1` / `6pt` italic.
-                            let disp_t = if level == 1 {
+                            let is_up = level == 1;
+                            let disp_t = if is_up {
                                 title.to_uppercase()
                             } else {
                                 title.clone()
                             };
+                            let pref = number.as_ref().map(|n| {
+                                if in_appendix && level == 1 {
+                                    format!("APPENDIX {n}: ")
+                                } else {
+                                    format!("{n}\u{2003}")
+                                }
+                            });
                             let h_str = match number {
                                 Some(ref n) if in_appendix && level == 1 => {
                                     format!("APPENDIX {n}: {disp_t}")
@@ -457,7 +663,7 @@ impl StomachBuilder {
                                     FontStyle::Italic,
                                 )
                             };
-                            (pre, post, st, 9.0, 11.0, h_str, true)
+                            (pre, post, st, 9.0, 11.0, pref, h_str, is_up, true)
                         }
                         12 => {
                             // `iopart.cls`: `12pt / 16pt` (or `10pt / 12pt`), `1. Introduction` (bold),
@@ -467,6 +673,7 @@ impl StomachBuilder {
                             } else {
                                 (10.0, 12.0)
                             };
+                            let pref = number.as_ref().map(|n| format!("{n}.  "));
                             let h_str = match number {
                                 Some(ref n) => format!("{n}.  {title}"),
                                 None => title.clone(),
@@ -484,10 +691,11 @@ impl StomachBuilder {
                                     FontStyle::Italic,
                                 )
                             };
-                            (pre, post, st, nsz, nbls, h_str, true)
+                            (pre, post, st, nsz, nbls, pref, h_str, false, true)
                         }
                         _ => {
                             // `achemso.cls` (`cls_kind == 26`): single-spaced bold headings (`14.4pt` in 2-col, `17.28pt` in 1-col).
+                            let pref = number.as_ref().map(|n| format!("{n}\u{2003}"));
                             let h_str = match number {
                                 Some(ref n) => format!("{n}\u{2003}{title}"),
                                 None => title.clone(),
@@ -518,7 +726,7 @@ impl StomachBuilder {
                                     18.0,
                                 ),
                             };
-                            (pre, post, FontStyle::Bold, sz, bls, h_str, true)
+                            (pre, post, FontStyle::Bold, sz, bls, pref, h_str, false, true)
                         }
                     };
                 if outline && level <= 2 {
@@ -531,11 +739,14 @@ impl StomachBuilder {
                 }
                 self.addvspace(pre_glue, span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(f_style, pt(pt_sz)),
                     pt(h_bls),
                     false,
+                    upper,
                     eqtb,
                     fonts,
                     hyphen,
@@ -597,7 +808,7 @@ impl StomachBuilder {
                         });
                         return;
                     }
-                    let (pre_g, post_g, h_fk, h_bls, heading_str) = match level {
+                    let (pre_g, post_g, h_fk, h_bls, pref_opt, heading_str, upper) = match level {
                         1 => {
                             let fk = Self::find_named_or_styled_font(
                                 fonts,
@@ -605,6 +816,8 @@ impl StomachBuilder {
                                 FontStyle::Bold,
                                 pt(12.0),
                             );
+                            let is_up = number.is_some();
+                            let pref = number.as_ref().map(|n| format!("{n}. "));
                             let hstr = match number {
                                 Some(n) => format!("{n}. {}", title.to_uppercase()),
                                 None => title,
@@ -614,7 +827,9 @@ impl StomachBuilder {
                                 GlueSpec::fixed(pt(4.0)),
                                 fk,
                                 pt(14.0),
+                                pref,
                                 hstr,
+                                is_up,
                             )
                         }
                         2 => {
@@ -624,6 +839,7 @@ impl StomachBuilder {
                                 FontStyle::Bold,
                                 pt(12.0),
                             );
+                            let pref = number.as_ref().map(|n| format!("{n} "));
                             let hstr = match number {
                                 Some(n) => format!("{n} {title}"),
                                 None => title,
@@ -633,11 +849,14 @@ impl StomachBuilder {
                                 GlueSpec::fixed(pt(3.0)),
                                 fk,
                                 pt(14.0),
+                                pref,
                                 hstr,
+                                false,
                             )
                         }
                         _ => {
                             let fk = FontKey::styled(FontStyle::Italic, pt(11.0));
+                            let pref = number.as_ref().map(|n| format!("{n} "));
                             let hstr = match number {
                                 Some(n) => format!("{n} {title}"),
                                 None => title,
@@ -647,17 +866,22 @@ impl StomachBuilder {
                                 GlueSpec::fixed(pt(2.0)),
                                 fk,
                                 pt(13.0),
+                                pref,
                                 hstr,
+                                false,
                             )
                         }
                     };
                     self.addvspace(pre_g, span);
                     self.emit_destination(sec_dest);
-                    self.typeset_standalone_block(
+                    self.typeset_section_heading_block(
+                        pref_opt.as_deref(),
                         &heading_str,
+                        rich_title,
                         h_fk,
                         h_bls,
                         false,
+                        upper,
                         eqtb,
                         fonts,
                         hyphen,
@@ -797,6 +1021,7 @@ impl StomachBuilder {
                     )
                 };
 
+                let pref_opt = number.as_ref().map(|n| format!("{n}\u{2003}"));
                 let disp_title = if upper { title.to_uppercase() } else { title };
                 let heading_str = match number {
                     Some(n) => format!("{n}\u{2003}{disp_title}"),
@@ -804,11 +1029,14 @@ impl StomachBuilder {
                 };
                 self.addvspace(pre_g, span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     h_fk,
                     h_bls,
                     false,
+                    upper,
                     eqtb,
                     fonts,
                     hyphen,
@@ -861,14 +1089,30 @@ impl StomachBuilder {
                     page_index: 0,
                 });
             }
+            let pref_opt = number.as_ref().map(|n| format!("{n}\u{2003}"));
             let heading_str = match number {
                 Some(n) => format!("{n}\u{2003}{title}"),
                 None => title,
             };
-            self.typeset_standalone_block(
+            let sec_style = eqtb.count(SECTION_STYLE_REG);
+            let use_sf = (sec_style & (1 << ((level.clamp(1, 4) - 1) as u32))) != 0;
+            let std_fk = if use_sf {
+                Self::find_named_or_styled_font(
+                    fonts,
+                    &["cmssbx10", "cmss12", "cmss10"],
+                    FontStyle::Bold,
+                    Scaled::from_pt_f64(pt_size),
+                )
+            } else {
+                FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size))
+            };
+            self.typeset_section_heading_block(
+                pref_opt.as_deref(),
                 &heading_str,
-                FontKey::styled(FontStyle::Bold, Scaled::from_pt_f64(pt_size)),
+                rich_title,
+                std_fk,
                 Scaled::from_pt_f64(heading_bls),
+                false,
                 false,
                 eqtb,
                 fonts,
@@ -1061,6 +1305,7 @@ impl StomachBuilder {
         let std_12pt = eqtb.count(CountReg::STANDARD_CLASS) != 0
             && cls_kind == 0
             && eqtb.count(CountReg::CLASS_PT) == 12;
+        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         if marker == "\x00endlist" {
             self.carryover.left_margin_extra = indent;
             self.carryover.suppress_next_indent = false;
@@ -1075,7 +1320,13 @@ impl StomachBuilder {
                     span,
                 );
             } else {
-                let post_pt = if indent.sp() == 0 && std_12pt { 10.0 } else { 6.0 };
+                let post_pt = if cls_kind == 1 {
+                    2.0
+                } else if indent.sp() == 0 && std_12pt {
+                    10.0
+                } else {
+                    6.0
+                };
                 self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(post_pt)), true, span);
             }
             self.try_ship_pages(eqtb, fonts, false);
@@ -1121,6 +1372,11 @@ impl StomachBuilder {
                         ))
                     }
                 }
+                26 if eqtb.count(CountReg::COLUMN_COUNT) < 2 => Some(GlueSpec::new(
+                    Scaled::from_pt_f64(10.0),
+                    Scaled::from_pt_f64(4.0),
+                    Scaled::from_pt_f64(2.0),
+                )),
                 _ => Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0))),
             }
         } else if is_acmart_list {
@@ -1133,6 +1389,16 @@ impl StomachBuilder {
                     Scaled::from_pt_f64(2.1),
                     Scaled::from_pt_f64(2.1),
                     Scaled::ZERO,
+                ))
+            } else {
+                None
+            }
+        } else if cls_kind == 1 {
+            if self.carryover.left_margin_extra.sp() == 0 {
+                Some(GlueSpec::new(
+                    Scaled::from_pt_f64(2.0),
+                    Scaled::from_pt_f64(1.0),
+                    Scaled::from_pt_f64(1.0),
                 ))
             } else {
                 None
@@ -1257,12 +1523,14 @@ impl StomachBuilder {
         entries: &[ferritex_vm::TocEntry],
         has_chapters: bool,
         hyperref_enabled: bool,
+        toc_link_rgba: Option<u32>,
+        toc_border_rgba: Option<u32>,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
         hyphen: &HyphenationDict,
         span: SourceSpan,
     ) {
-        self.layout_section_heading(1, None, heading, false, eqtb, fonts, hyphen, span);
+        self.layout_section_heading(1, None, heading, &[], false, eqtb, fonts, hyphen, span);
         if entries.is_empty() {
             return;
         }
@@ -1409,11 +1677,12 @@ impl StomachBuilder {
                 FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(normal_pt))
             };
 
+            let link_text_color = toc_link_rgba.unwrap_or(color);
             let num_box_opt = entry
                 .number
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(|n_str| self.text_box(n_str, entry_fk, color, span, fonts));
+                .map(|n_str| self.text_box(n_str, entry_fk, link_text_color, span, fonts));
             let eff_num_w = if let Some(ref nb) = num_box_opt {
                 num_box_w.max(nb.width + Scaled::from_pt_f64(4.0))
             } else {
@@ -1425,6 +1694,10 @@ impl StomachBuilder {
             let saved_hlist = core::mem::take(&mut self.hlist);
             let saved_run = core::mem::take(&mut self.char_run);
             let saved_run_font = self.char_run_font;
+            let saved_col = eqtb.color_rgba();
+            if let Some(lc) = toc_link_rgba {
+                eqtb.set_color_rgba(lc, false);
+            }
             if !entry.rich_title.is_empty() {
                 self.push_rich_inlines_to_current_hlist(
                     &entry.rich_title,
@@ -1443,12 +1716,15 @@ impl StomachBuilder {
                     &mut self.hlist,
                     &entry.title,
                     entry_fk,
-                    color,
+                    link_text_color,
                     span,
                     fonts,
                     true,
                     Some(&*eqtb),
                 );
+            }
+            if toc_link_rgba.is_some() {
+                eqtb.set_color_rgba(saved_col, false);
             }
             let title_hitems = core::mem::take(&mut self.hlist);
             self.hlist = saved_hlist;
@@ -1572,7 +1848,7 @@ impl StomachBuilder {
                         width: lw,
                         height: bl.height + bl.depth,
                         target: LinkTarget::InternalDest(entry.dest.clone()),
-                        border_rgba: None,
+                        border_rgba: toc_border_rgba,
                         span,
                     });
                 }
@@ -1658,7 +1934,13 @@ impl StomachBuilder {
         }
 
         let body_sz = eqtb.font().size_sp.max(Scaled::from_pt_f64(7.0));
-        let body_bls = Scaled::from_sp((body_sz.sp() as f64 * 1.22).round() as i32);
+        let body_bls = if is_algo2e {
+            Scaled::from_sp((body_sz.sp() as f64 * 1.22).round() as i32)
+        } else {
+            eqtb.skip(SkipReg::BASELINESKIP)
+                .width
+                .max(Scaled::from_sp((body_sz.sp() as f64 * 1.15).round() as i32))
+        };
         let rm_fk = FontKey::styled(FontStyle::Roman, body_sz);
         let kw_fk = FontKey::styled(FontStyle::Bold, body_sz);
         let em = fonts.em_quad(rm_fk);
@@ -2392,6 +2674,11 @@ impl StomachBuilder {
                 explicit: true,
             });
             fn_items.push(HItem::Box(mbox));
+        } else if cls_kind == 1 {
+            fn_items.push(HItem::Kern {
+                width: Scaled::from_pt_f64(fn_pt),
+                explicit: true,
+            });
         }
 
         let saved_hlist = core::mem::take(&mut self.hlist);
@@ -3359,8 +3646,14 @@ impl StomachBuilder {
             self.push_vertical_glue(GlueSpec::fixed(pt(topsep)), false, span);
             self.push_vertical_glue(GlueSpec::fixed(em_f(1.5)), false, span);
         } else if cls_kind == 1 {
-            // IEEEtran.cls \@maketitle: post-author spacer (`41.85pt`, measured from pdfTeX \showoutput).
-            self.push_vertical_glue(GlueSpec::fixed(pt(41.85)), false, span);
+            // IEEEtran.cls \@maketitle: post-author spacer (`18.6pt` in conference/technote mode,
+            // `41.85pt` in journal mode, measured from pdfTeX \showoutput).
+            let post_pt = if (eqtb.count(SECTION_STYLE_REG) & (1 << 8)) != 0 {
+                18.6
+            } else {
+                41.85
+            };
+            self.push_vertical_glue(GlueSpec::fixed(pt(post_pt)), false, span);
         } else {
             self.push_vertical_glue(GlueSpec::fixed(pt(12.0)), false, span);
         }
@@ -3373,6 +3666,7 @@ impl StomachBuilder {
         level: u8,
         number: Option<String>,
         title: String,
+        rich_title: &[ferritex_vm::vm::TitleInline],
         outline: bool,
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
@@ -3429,16 +3723,20 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
+                let pref_opt = number.as_ref().map(|n| format!("{n}\u{2003}"));
                 let heading_str = match number {
                     Some(n) => format!("{n}\u{2003}{title}"),
                     None => title,
                 };
                 self.addvspace(pre_glue, span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(FontStyle::Bold, pt(pt_sz)),
                     pt(h_bls),
+                    false,
                     false,
                     eqtb,
                     fonts,
@@ -3482,13 +3780,17 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
+                let pref_opt = number.as_ref().map(|n| format!("{n}.  "));
                 self.addvspace(pre_glue, span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(style, pt(pt_sz)),
                     pt(h_bls),
                     centered,
+                    false,
                     eqtb,
                     fonts,
                     hyphen,
@@ -3532,13 +3834,17 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
+                let pref_opt = number.as_ref().map(|n| format!("{n}.  "));
                 self.addvspace(pre_glue, span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(style, pt(normal_pt)),
                     pt(bls),
                     centered,
+                    level == 1,
                     eqtb,
                     fonts,
                     hyphen,
@@ -3568,12 +3874,16 @@ impl StomachBuilder {
                         page_index: 0,
                     });
                 }
+                let pref_opt = number.as_ref().map(|n| format!("{n}. "));
                 self.addvspace(GlueSpec::new(pt(pre_pt), pt(2.0), pt(1.0)), span);
                 self.emit_destination(sec_dest);
-                self.typeset_standalone_block(
+                self.typeset_section_heading_block(
+                    pref_opt.as_deref(),
                     &heading_str,
+                    rich_title,
                     FontKey::styled(FontStyle::Bold, pt(pt_sz)),
                     pt(h_bls),
+                    false,
                     false,
                     eqtb,
                     fonts,

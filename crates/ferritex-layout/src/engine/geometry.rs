@@ -20,6 +20,9 @@ pub(in crate::engine) fn activate_class_fonts(
     if (flags & LAYOUT_FLAG_TIMES_FONT) != 0 {
         fonts.activate_times_virtual_fonts(vfs);
     }
+    if eqtb.count(SECTION_STYLE_REG) != 0 && vfs.read_tfm("cmssbx10").is_some() {
+        let _ = fonts.shared_font("cmssbx10", Scaled::from_pt_int(10), vfs);
+    }
     if cls_kind == 3 {
         if (flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0 {
             for cand in ["phvb7t", "cmssbx10", "phvr7t", "cmss10", "ptmb7t", "cmbx12"] {

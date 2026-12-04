@@ -620,6 +620,7 @@ pub enum StomachCommand {
         level: u8,
         number: Option<String>,
         title: String,
+        rich_title: Vec<TitleInline>,
         span: SourceSpan,
         safe_offset: u32,
         line: u32,
@@ -703,6 +704,8 @@ pub enum StomachCommand {
         entries: Vec<TocEntry>,
         has_chapters: bool,
         hyperref_enabled: bool,
+        toc_link_rgba: Option<u32>,
+        toc_border_rgba: Option<u32>,
         span: SourceSpan,
         safe_offset: u32,
         line: u32,
@@ -836,19 +839,27 @@ pub struct XImageRecord {
 pub struct HyperrefConfig {
     pub enabled: bool,
     pub colorlinks: bool,
+    pub hidelinks: bool,
     pub link_rgba: u32,
     pub cite_rgba: u32,
     pub url_rgba: u32,
+    pub link_border_rgba: u32,
+    pub cite_border_rgba: u32,
+    pub url_border_rgba: u32,
 }
 
 impl Default for HyperrefConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            colorlinks: true,
-            link_rgba: 0x1d4e_d8ff,
-            cite_rgba: 0x1580_3dff,
-            url_rgba: 0x0d94_88ff,
+            colorlinks: false,
+            hidelinks: false,
+            link_rgba: 0xdc26_26ff,
+            cite_rgba: 0x16a3_4aff,
+            url_rgba: 0xc026_d3ff,
+            link_border_rgba: 0xff00_00ff,
+            cite_border_rgba: 0x00ff_00ff,
+            url_border_rgba: 0x00ff_ffff,
         }
     }
 }

@@ -929,6 +929,7 @@ impl<'a> TexVm<'a> {
             // - `iopart` (`12`) at 12pt: `10pt / 13pt` (`\small`)
             let bib_cls = self.eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
             let bib_sz_bls = match bib_cls {
+                1 => Some((8.0, 9.0)),
                 2 | 7 | 8 | 9 => Some((9.0, 10.5)),
                 10 => Some((8.0, 10.0)),
                 12 if self.eqtb.count(CountReg::CLASS_PT) >= 12 => Some((10.0, 13.0)),
@@ -1335,6 +1336,7 @@ impl<'a> TexVm<'a> {
                     LinkTarget::InternalDest(format!("cite:{fk}")),
                     &formatted,
                     self.hyperref_cfg.cite_rgba,
+                    self.hyperref_cfg.cite_border_rgba,
                     false,
                     span,
                 );
@@ -1429,6 +1431,7 @@ impl<'a> TexVm<'a> {
                     LinkTarget::InternalDest(format!("cite:{fk}")),
                     &formatted,
                     self.hyperref_cfg.cite_rgba,
+                    self.hyperref_cfg.cite_border_rgba,
                     false,
                     span,
                 );
@@ -1762,13 +1765,13 @@ impl<'a> TexVm<'a> {
                 self.approximate(span, format!("\\{name}: ignored"));
             }
             "titleformat" => {
-                let _ = self.consume_optional_star();
-                let _cmd = self.read_macro_arg();
-                if self.consume_optional_star() {
-                    let _fmt = self.read_macro_arg();
+                let star1 = self.consume_optional_star();
+                let cmd_toks = self.read_macro_arg();
+                let (fmt_toks, full_form) = if star1 || self.consume_optional_star() {
+                    (self.read_macro_arg(), false)
                 } else {
                     let _shape = self.try_read_bracket_tokens();
-                    let _fmt = self.read_macro_arg();
+                    let fmt = self.read_macro_arg();
                     if self.peek_is_begin_group() {
                         let _label = self.read_macro_arg();
                     }
@@ -1779,8 +1782,26 @@ impl<'a> TexVm<'a> {
                         let _before = self.read_macro_arg();
                     }
                     let _after = self.try_read_bracket_tokens();
+                    (fmt, true)
+                };
+                let mut level_mask = 0i32;
+                for t in &cmd_toks {
+                    if let TokenKind::ControlSeq(id) = t.kind {
+                        match self.interner.resolve(id) {
+                            "section" | "chapter" | "part" => level_mask |= 1 << 0,
+                            "subsection" => level_mask |= 1 << 1,
+                            "subsubsection" => level_mask |= 1 << 2,
+                            "paragraph" | "subparagraph" => level_mask |= 1 << 3,
+                            _ => {}
+                        }
+                    }
                 }
-                self.approximate(span, "\\titleformat: heading format ignored");
+                if level_mask != 0 {
+                    self.apply_section_font_spec_tokens(fmt_toks, level_mask);
+                }
+                if full_form {
+                    self.approximate(span, "\\titleformat: heading format ignored");
+                }
             }
             "titlespacing" => {
                 let _ = self.consume_optional_star();
@@ -1862,14 +1883,14 @@ impl<'a> TexVm<'a> {
                 let s = self.tokens_to_plain_text(&arg);
                 self.apply_cite_style_options(&s, true);
             }
-            "shortcites"
-            | "mciteSetBstSublistMode"
-            | "mciteSetBstMaxWidthForm"
-            | "mcitedefaultmidpunct"
-            | "mcitedefaultseppunct"
-            | "mcitedefaultendpunct" => {
+            "shortcites" | "mciteSetBstSublistMode" => {
                 let _ = self.read_macro_arg();
             }
+            "mciteSetBstMaxWidthForm" => {
+                let _ = self.read_macro_arg();
+                let _ = self.read_macro_arg();
+            }
+            "mcitedefaultmidpunct" | "mcitedefaultseppunct" | "mcitedefaultendpunct" => {}
             "mciteSetBstMidEndSepPunct" => {
                 let _ = self.read_macro_arg();
                 let _ = self.read_macro_arg();
@@ -2127,6 +2148,7 @@ impl<'a> TexVm<'a> {
                         LinkTarget::InternalDest(format!("target:{}", dest.trim())),
                         &text,
                         self.hyperref_cfg.link_rgba,
+                        self.hyperref_cfg.link_border_rgba,
                         false,
                         span,
                     );
@@ -2164,6 +2186,7 @@ impl<'a> TexVm<'a> {
                         LinkTarget::InternalDest(format!("label:{kt}")),
                         &formatted,
                         self.hyperref_cfg.link_rgba,
+                        self.hyperref_cfg.link_border_rgba,
                         false,
                         span,
                     );
@@ -2354,7 +2377,13 @@ impl<'a> TexVm<'a> {
                     let _ = self.read_macro_arg();
                 }
             }
-            "mciteBstWouldAddEndPuncttrue" | "mciteBstWouldAddEndPunctfalse" | "CurrentBib" => {}
+            "mciteBstWouldAddEndPuncttrue" => {
+                self.define_simple_macro("EndOfBibitem", 0, "\\unskip.", span);
+            }
+            "mciteBstWouldAddEndPunctfalse" => {
+                self.define_simple_macro("EndOfBibitem", 0, "", span);
+            }
+            "CurrentBib" => {}
             "authors" => {
                 let txt = self.read_braced_or_word_text();
                 if !txt.trim().is_empty() {
@@ -2420,19 +2449,75 @@ impl<'a> TexVm<'a> {
         None
     }
 
+    pub(in crate::vm) fn split_hypersetup_items(cfg: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        for (i, ch) in cfg.char_indices() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                ',' if brace_depth == 0 && bracket_depth == 0 => {
+                    out.push(&cfg[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&cfg[start..]);
+        out
+    }
+
     pub(in crate::vm) fn apply_hypersetup_str(&mut self, cfg: &str) {
-        for kv in cfg.split(',') {
+        for kv in Self::split_hypersetup_items(cfg) {
             let item = kv.trim();
-            if item == "colorlinks" {
+            if item.is_empty() {
+                continue;
+            }
+            if matches!(item, "colorlinks" | "ocgcolorlinks") {
                 self.hyperref_cfg.colorlinks = true;
+                self.hyperref_cfg.hidelinks = false;
+                continue;
+            }
+            if item == "hidelinks" {
+                self.hyperref_cfg.colorlinks = false;
+                self.hyperref_cfg.hidelinks = true;
                 continue;
             }
             if let Some((k_raw, v_raw)) = item.split_once('=') {
                 let k = k_raw.trim();
-                let v = v_raw.trim().trim_matches(|c| c == '{' || c == '}');
+                let v = v_raw.trim().trim_matches(|c| c == '{' || c == '}').trim();
                 match k {
-                    "colorlinks" => {
-                        self.hyperref_cfg.colorlinks = v != "false";
+                    "colorlinks" | "ocgcolorlinks" => {
+                        let b = !v.eq_ignore_ascii_case("false");
+                        self.hyperref_cfg.colorlinks = b;
+                        if b {
+                            self.hyperref_cfg.hidelinks = false;
+                        }
+                    }
+                    "hidelinks" => {
+                        let b = !v.eq_ignore_ascii_case("false");
+                        if b {
+                            self.hyperref_cfg.colorlinks = false;
+                            self.hyperref_cfg.hidelinks = true;
+                        } else {
+                            self.hyperref_cfg.hidelinks = false;
+                        }
+                    }
+                    "pdfborder" => {
+                        let toks: Vec<&str> = v.split_whitespace().collect();
+                        if !toks.is_empty()
+                            && toks
+                                .iter()
+                                .all(|&t| matches!(t, "0" | "0.0" | "0pt" | "0bp"))
+                        {
+                            self.hyperref_cfg.hidelinks = true;
+                        } else if !toks.is_empty() {
+                            self.hyperref_cfg.hidelinks = false;
+                        }
                     }
                     "linkcolor" => {
                         self.hyperref_cfg.link_rgba = self.color_palette.resolve(v);
@@ -2449,7 +2534,63 @@ impl<'a> TexVm<'a> {
                         self.hyperref_cfg.cite_rgba = c;
                         self.hyperref_cfg.url_rgba = c;
                     }
+                    "linkbordercolor" => {
+                        self.hyperref_cfg.link_border_rgba = self.color_palette.resolve(v);
+                    }
+                    "citebordercolor" => {
+                        self.hyperref_cfg.cite_border_rgba = self.color_palette.resolve(v);
+                    }
+                    "urlbordercolor" | "filebordercolor" => {
+                        self.hyperref_cfg.url_border_rgba = self.color_palette.resolve(v);
+                    }
+                    "allbordercolors" => {
+                        let c = self.color_palette.resolve(v);
+                        self.hyperref_cfg.link_border_rgba = c;
+                        self.hyperref_cfg.cite_border_rgba = c;
+                        self.hyperref_cfg.url_border_rgba = c;
+                    }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    pub(in crate::vm) fn push_breakable_url_tokens(
+        seq: &mut Vec<Token>,
+        text: &str,
+        penalty_id: CsId,
+        relax_id: CsId,
+        span: SourceSpan,
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            let cat = if ch == ' ' {
+                CatCode::Space
+            } else {
+                CatCode::Other
+            };
+            seq.push(Token::new(TokenKind::Char { ch, cat }, span));
+            if let Some(nx) = chars.get(i + 1).copied() {
+                let is_url_break = match ch {
+                    ':' => nx != '/',
+                    '/' => nx != '/',
+                    '.' | '?' | '&' | '=' | '_' | '%' | '#' | '~' | ',' | ';' | '-' => {
+                        nx != ' ' && nx != '/'
+                    }
+                    _ => false,
+                };
+                if is_url_break {
+                    seq.push(Token::new(TokenKind::ControlSeq(penalty_id), span));
+                    for d in ['2', '0', '0'] {
+                        seq.push(Token::new(
+                            TokenKind::Char {
+                                ch: d,
+                                cat: CatCode::Other,
+                            },
+                            span,
+                        ));
+                    }
+                    seq.push(Token::new(TokenKind::ControlSeq(relax_id), span));
                 }
             }
         }
@@ -2460,6 +2601,7 @@ impl<'a> TexVm<'a> {
         target: LinkTarget,
         text: &str,
         color_rgba: u32,
+        border_color_rgba: u32,
         typewriter: bool,
         span: SourceSpan,
     ) -> Option<StomachCommand> {
@@ -2501,13 +2643,19 @@ impl<'a> TexVm<'a> {
                 span,
             ));
         }
-        for ch in text.chars() {
-            let cat = if ch == ' ' {
-                CatCode::Space
-            } else {
-                CatCode::Other
-            };
-            seq.push(Token::new(TokenKind::Char { ch, cat }, span));
+        if matches!(target, LinkTarget::ExternalUrl(_)) || typewriter {
+            let pen_id = self.interner.intern("penalty");
+            let relax_id = self.interner.intern("relax");
+            Self::push_breakable_url_tokens(&mut seq, text, pen_id, relax_id, span);
+        } else {
+            for ch in text.chars() {
+                let cat = if ch == ' ' {
+                    CatCode::Space
+                } else {
+                    CatCode::Other
+                };
+                seq.push(Token::new(TokenKind::Char { ch, cat }, span));
+            }
         }
         seq.push(Token::new(
             TokenKind::Char {
@@ -2520,10 +2668,13 @@ impl<'a> TexVm<'a> {
         self.push_tokens(seq);
         self.in_hmode_hint = true;
 
-        let border = if self.hyperref_cfg.colorlinks {
+        let border = if !self.hyperref_cfg.enabled
+            || self.hyperref_cfg.colorlinks
+            || self.hyperref_cfg.hidelinks
+        {
             None
         } else {
-            Some(color_rgba)
+            Some(border_color_rgba)
         };
         let target = match target {
             LinkTarget::ExternalUrl(mut u) => {
@@ -2559,6 +2710,7 @@ impl<'a> TexVm<'a> {
         target: LinkTarget,
         body_toks: Vec<Token>,
         color_rgba: u32,
+        border_color_rgba: u32,
         typewriter: bool,
         span: SourceSpan,
     ) -> Option<StomachCommand> {
@@ -2634,10 +2786,13 @@ impl<'a> TexVm<'a> {
         self.push_tokens(seq);
         self.in_hmode_hint = true;
 
-        let border = if self.hyperref_cfg.colorlinks {
+        let border = if !self.hyperref_cfg.enabled
+            || self.hyperref_cfg.colorlinks
+            || self.hyperref_cfg.hidelinks
+        {
             None
         } else {
-            Some(color_rgba)
+            Some(border_color_rgba)
         };
         let target = match target {
             LinkTarget::ExternalUrl(mut u) => {

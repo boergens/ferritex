@@ -1819,7 +1819,16 @@ impl<'a> TexVm<'a> {
                 let lvl = lvl_s.trim().parse::<u8>().unwrap_or(3).clamp(1, 5);
                 let star = self.consume_optional_star();
                 let _toc = self.try_read_bracket_tokens();
-                let title = self.read_braced_or_word_text();
+                let title_toks = self.read_macro_arg();
+                let clean_toks = self.strip_label_groups(&title_toks);
+                let exp = self.expand_token_vec(clean_toks);
+                let title = self.tokens_to_plain_text(&exp).replace('$', "");
+                let rich_title = self.eval_tokens_to_inlines(
+                    title_toks,
+                    Scaled::from_pt_f64(self.base_font_pt.max(8.0)),
+                    false,
+                    span,
+                );
                 let (safe_offset, line) = self.current_safe_main_cursor();
                 let number = if star || lvl >= 4 {
                     None
@@ -1830,6 +1839,7 @@ impl<'a> TexVm<'a> {
                     level: lvl.min(3),
                     number,
                     title,
+                    rich_title,
                     span,
                     safe_offset,
                     line,
@@ -1884,6 +1894,7 @@ impl<'a> TexVm<'a> {
                     level: 1,
                     number: None,
                     title: "References".into(),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,
@@ -1946,6 +1957,7 @@ impl<'a> TexVm<'a> {
                     level: 1,
                     number: None,
                     title: String::from("Appendices"),
+                    rich_title: Vec::new(),
                     span,
                     safe_offset,
                     line,

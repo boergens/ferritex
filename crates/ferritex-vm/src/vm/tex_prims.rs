@@ -443,9 +443,14 @@ impl<'a> TexVm<'a> {
                 LinkTarget::InternalDest(String::from("top"))
             }
         };
+        let border_rgba = if self.hyperref_cfg.colorlinks || self.hyperref_cfg.hidelinks {
+            None
+        } else {
+            Some(self.hyperref_cfg.link_border_rgba)
+        };
         Some(StomachCommand::StartLink {
             target,
-            border_rgba: Some(self.hyperref_cfg.link_rgba),
+            border_rgba,
             span,
         })
     }
