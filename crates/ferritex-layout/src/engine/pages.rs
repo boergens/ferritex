@@ -121,7 +121,7 @@ impl StomachBuilder {
                 && !self.carryover.has_boxes_on_page
                 && self.hlist.is_empty()
                 && self.carryover.pending_spanning_floats.is_empty()
-                && self.carryover.pending_top_floats.is_empty()
+                && (cls_kind == 1 || self.carryover.pending_top_floats.is_empty())
                 && self.carryover.top_spanning_height + sep_before + float_h <= max_span_h
             {
                 if cur_span_floats > 0
@@ -261,7 +261,7 @@ impl StomachBuilder {
                     || (!self.carryover.has_boxes_on_page && !has_prev_top && float_h <= avail);
 
                 if self.carryover.pending_top_floats.is_empty()
-                    && self.carryover.pending_spanning_floats.is_empty()
+                    && (cls_kind == 1 || self.carryover.pending_spanning_floats.is_empty())
                     && cur_top_count < max_top_count
                     && fits_top_frac
                     && fits_col
@@ -418,11 +418,12 @@ impl StomachBuilder {
                 if front.placement == FloatPlacement::Page {
                     break;
                 }
-                if self
-                    .carryover
-                    .pending_top_floats
-                    .first()
-                    .is_some_and(|tf| tf.seq > 0 && front.seq > 0 && tf.seq < front.seq)
+                if cls_kind != 1
+                    && self
+                        .carryover
+                        .pending_top_floats
+                        .first()
+                        .is_some_and(|tf| tf.seq > 0 && front.seq > 0 && tf.seq < front.seq)
                 {
                     break;
                 }
@@ -1545,7 +1546,7 @@ impl StomachBuilder {
                 elements.push(LayoutElement::GlyphRun {
                     x: footer_x,
                     baseline_y: footer_y,
-                    text: pg_str,
+                    text: pg_str.clone(),
                     font: fn_fk,
                     width: pg_box.width,
                     color_rgba: 0x0000_00ff,

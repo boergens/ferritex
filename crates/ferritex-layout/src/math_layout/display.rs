@@ -278,6 +278,19 @@ fn multi_display(
             eqnshift = Scaled((dw - totwidth - Scaled(gaps * alignsep.0)).0 / 2);
         }
     }
+    let max_tag_w = rows
+        .iter()
+        .filter_map(|r| r.tag.as_deref())
+        .map(|t| text_pbox(ctx, t, dc.tag_font).width)
+        .max()
+        .unwrap_or(Scaled::ZERO);
+    let mintagsep = Scaled::from_pt_int(6);
+    if align && max_tag_w > Scaled::ZERO {
+        let content_span = totwidth + Scaled(gaps * alignsep.0);
+        if eqnshift + content_span + mintagsep + max_tag_w > dw {
+            eqnshift = (dw - content_span - mintagsep - max_tag_w).max(Scaled::ZERO);
+        }
+    }
     if eqnshift < Scaled::ZERO {
         eqnshift = Scaled::ZERO;
     }
@@ -335,17 +348,24 @@ fn multi_display(
                 list.push(Node::boxed(b));
             }
         }
+        let mut deferred_tag: Option<PBox> = None;
         if let Some(t) = row.tag.as_deref() {
             let a = text_pbox(ctx, t, dc.tag_font);
-            h = h.max(a.height);
-            d = d.max(a.depth);
-            let x = if kind == DisplayKind::Multline && nrows == 1 {
-                cursor + gap
+            if kind == DisplayKind::Multline && nrows == 1 {
+                h = h.max(a.height);
+                d = d.max(a.depth);
+                let x = cursor + gap;
+                list.push(Node::Kern(x - cursor));
+                list.push(Node::boxed(a));
+            } else if cursor + Scaled::from_pt_int(4) <= dw - a.width {
+                h = h.max(a.height);
+                d = d.max(a.depth);
+                let x = dw - a.width;
+                list.push(Node::Kern(x - cursor));
+                list.push(Node::boxed(a));
             } else {
-                dw - a.width
-            };
-            list.push(Node::Kern(x - cursor));
-            list.push(Node::boxed(a));
+                deferred_tag = Some(a);
+            }
         }
         let mut rb = hpack(list);
         rb.height = h;
@@ -366,6 +386,16 @@ fn multi_display(
                 first: r == 0 && kind != DisplayKind::Multline,
             },
         ));
+        if let Some(a) = deferred_tag {
+            out.push(DisplayPiece::Penalty(10_000));
+            out.push(line_piece(
+                &a,
+                s + dw - a.width,
+                color_rgba,
+                span,
+                DisplaySpacing::Spread { jot, first: false },
+            ));
+        }
     }
     out.push(DisplayPiece::Penalty(dc.post_display_penalty));
     out.push(DisplayPiece::Glue(dc.below_skip));

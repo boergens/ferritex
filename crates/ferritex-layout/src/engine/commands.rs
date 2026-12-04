@@ -333,8 +333,10 @@ impl StomachBuilder {
                     });
                     self.carryover.natural_height += height;
                     self.carryover.has_boxes_on_page = true;
-                    // tex.web §1056: `prev_depth := ignore_depth` after a rule in vertical mode.
-                    self.carryover.prev_depth = IGNORE_DEPTH;
+                    if !self.box_stack.is_empty() || (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) != 0 {
+                        // tex.web §1056: `prev_depth := ignore_depth` after a rule.
+                        self.carryover.prev_depth = IGNORE_DEPTH;
+                    }
                     self.push_vertical_glue(GlueSpec::fixed(vspace_after), false, span);
                     self.try_ship_pages(eqtb, fonts, false);
                 }
@@ -983,9 +985,25 @@ impl StomachBuilder {
                     self.carryover.left_margin_extra = Scaled::ZERO;
                     self.carryover.right_margin_extra = Scaled::ZERO;
                     if cls_kind == 1 {
-                        // IEEEtran.cls: `\endabstract` emits `0ex` in conference mode (and a subsequent
-                        // `\begin{IEEEkeywords}` sits flush underneath, while `\section` adds its own
-                        // `13.5pt +- 6.75pt` `\addvspace`).
+                        // IEEEtran.cls: `\endabstract` emits `0ex` in conference/technote mode, and
+                        // `\vspace{1.34\baselineskip}\par` (`13.73pt` + empty hbox) in journal mode.
+                        if (eqtb.count(SECTION_STYLE_REG) & (1 << 8)) == 0 {
+                            self.push_vertical_glue(
+                                GlueSpec::fixed(Scaled::from_pt_f64(13.73)),
+                                false,
+                                span,
+                            );
+                            self.carryover.pending_vitems.push(VItem::Line(BrokenLine {
+                                width: Scaled::ZERO,
+                                height: Scaled::ZERO,
+                                depth: Scaled::ZERO,
+                                left_offset: Scaled::ZERO,
+                                elements: Vec::new(),
+                                vadjusts: Vec::new(),
+                                footnotes: Vec::new(),
+                                span,
+                            }));
+                        }
                     } else if cls_kind == 5 {
                         self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(22.0)), true, span);
                     } else if cls_kind == 6 {
@@ -1270,8 +1288,11 @@ impl StomachBuilder {
                                 .iter()
                                 .any(|v| matches!(v, VItem::Line(_) | VItem::Rule { .. }))
                         });
-                    let post_cap_pt = if (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 10 {
+                    let c_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
+                    let post_cap_pt = if c_kind == 10 {
                         6.0
+                    } else if c_kind == 1 {
+                        2.0
                     } else if cap_at_float_top {
                         8.0
                     } else {
@@ -1320,7 +1341,9 @@ impl StomachBuilder {
                         span: SourceSpan::default(),
                     });
                     self.carryover.natural_height += Scaled::from_pt_f64(0.85);
-                    self.carryover.prev_depth = IGNORE_DEPTH;
+                    if (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 1 {
+                        self.carryover.prev_depth = IGNORE_DEPTH;
+                    }
                     self.push_vertical_glue(
                         GlueSpec::fixed(Scaled::from_pt_f64(2.0)),
                         false,

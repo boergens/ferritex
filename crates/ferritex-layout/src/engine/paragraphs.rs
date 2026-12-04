@@ -335,7 +335,31 @@ impl StomachBuilder {
         }
 
         let items = core::mem::take(&mut self.hlist);
-        let lines = break_paragraph_with_eqtb(&items, &params, Some(hyphen), Some(fonts), Some(eqtb));
+        let mut lines =
+            break_paragraph_with_eqtb(&items, &params, Some(hyphen), Some(fonts), Some(eqtb));
+        if eqtb.count(CountReg::COLUMN_COUNT) >= 2 && params.emergency_stretch == Scaled::ZERO {
+            let has_overfull = lines.iter().any(|l| {
+                let lim = params.hsize - l.left_offset - params.right_margin + Scaled::from_pt_int(8);
+                l.elements.iter().any(|el| match el {
+                    LayoutElement::GlyphRun { x, width, .. }
+                    | LayoutElement::Rule { x, width, .. }
+                    | LayoutElement::Image { x, width, .. }
+                    | LayoutElement::VectorGraphic { x, width, .. } => *x + *width > lim,
+                    _ => false,
+                })
+            });
+            if has_overfull {
+                let mut sloppy_params = params;
+                sloppy_params.emergency_stretch = Scaled::from_pt_int(36);
+                lines = break_paragraph_with_eqtb(
+                    &items,
+                    &sloppy_params,
+                    Some(hyphen),
+                    Some(fonts),
+                    Some(eqtb),
+                );
+            }
+        }
         let num_lines = lines.len();
 
         for (idx, mut line) in lines.into_iter().enumerate() {

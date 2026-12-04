@@ -1934,13 +1934,7 @@ impl StomachBuilder {
         }
 
         let body_sz = eqtb.font().size_sp.max(Scaled::from_pt_f64(7.0));
-        let body_bls = if is_algo2e {
-            Scaled::from_sp((body_sz.sp() as f64 * 1.22).round() as i32)
-        } else {
-            eqtb.skip(SkipReg::BASELINESKIP)
-                .width
-                .max(Scaled::from_sp((body_sz.sp() as f64 * 1.15).round() as i32))
-        };
+        let body_bls = Scaled::from_sp((body_sz.sp() as f64 * 1.22).round() as i32);
         let rm_fk = FontKey::styled(FontStyle::Roman, body_sz);
         let kw_fk = FontKey::styled(FontStyle::Bold, body_sz);
         let em = fonts.em_quad(rm_fk);
