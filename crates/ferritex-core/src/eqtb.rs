@@ -482,7 +482,9 @@ impl CountReg {
     pub const NEXT_CUSTOM_DIMEN: usize = 4236;
     /// Legacy scratch slot (every named LaTeX count/counter now has a dedicated slot below).
     pub const LATEX_MISC_COUNT: usize = 4237;
-    // Slot 4238 is reserved for LAYOUT_CLASS (Track B).
+    /// Active class kind (`bits 0..=7`) and layout flags (`bits 8..`), written by the VM's
+    /// native class layer and read by the layout engine.
+    pub const LAYOUT_CLASS: usize = 4238;
     /// Packed allocator state for `\newread`, `\newwrite`, `\newfam`, `\newinsert`.
     pub const NEXT_ALLOC_REG: usize = 4239;
     /// pdfTeX integer parameters Ferritex stores but does not act on (\pdfgamma, ...):
@@ -511,6 +513,8 @@ impl CountReg {
     pub const LATEX_TEMPCNT_B: usize = 4278;
     pub const LATEX_TEMPCNT_C: usize = 4279;
     pub const LATEX_MSCOUNT: usize = 4280;
+    /// `sectsty`/`titlesec` section font flags and the IEEE conference bit.
+    pub const SECTION_STYLE: usize = 4281;
     /// Packed caption, pagestyle, and `floatpag` flags (dedicated slot `4282`).
     pub const CAPTION_PAGESTYLE_FLAGS: usize = 4282;
     pub const CAP_FLAG_SMALL: i32 = 1 << 0;
@@ -525,6 +529,9 @@ impl CountReg {
     pub const PS_FLAG_P1_EMPTY: i32 = 1 << 9;
     pub const ARXIV_HDR_FLAG_RHEAD: i32 = 1 << 10;
     pub const CAP_FLAG_PKG_LOADED: i32 = 1 << 11;
+    /// Citation/bibliography mode and flags (`vm/latex/references.rs`). It shared slot 4282
+    /// with `CAPTION_PAGESTYLE_FLAGS` until 2026-12-04, so `\pagestyle` changed citations.
+    pub const CITE_STATE: usize = 4283;
     // Per-type register allocator cursors (`4284..=4289`)
     pub const NEXT_ALLOC_COUNT: usize = 4284;
     pub const NEXT_ALLOC_DIMEN: usize = 4285;
@@ -763,6 +770,12 @@ impl ToksReg {
     pub const LATEX_FOOTLINE: usize = 4115;
     /// `arxiv.sty` running header string (`<SHORT TITLE> - <DATE>`, dedicated slot `4123`).
     pub const ARXIV_RUNNING_HEADER: usize = 4123;
+    /// Conference info for `acmart`/`aamas` running headers (`ConfShort, Date, Venue`).
+    pub const ACM_CONF: usize = 4120;
+    /// Short title, short authors and publication metadata for journal running heads.
+    pub const RUNNING_TITLE: usize = 4124;
+    pub const RUNNING_AUTHOR: usize = 4125;
+    pub const PUBYEAR: usize = 4126;
     pub const ALLOC_BASE: usize = 4128;
     pub const ALLOC_LIMIT: usize = 4352;
     pub const TOTAL_SLOTS: usize = 4352;
@@ -1932,6 +1945,34 @@ impl Eqtb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every named register slot of a bank (`impl CountReg { .. }` etc.) must be distinct:
+    /// two features sharing a slot corrupt each other silently (citation mode and caption
+    /// flags shared count 4282 until 2026-12-04). Range markers (`*_BASE`, `*_LIMIT`,
+    /// `TOTAL_SLOTS`) may coincide with a register. Engine-private registers belong in this
+    /// file, so this test sees all of them.
+    #[test]
+    fn named_register_slots_are_unique_per_bank() {
+        let src = include_str!("eqtb.rs");
+        for bank in ["CountReg", "DimenReg", "SkipReg", "MuskipReg", "ToksReg", "BoxReg"] {
+            let start = src.find(&format!("\nimpl {bank} {{")).expect(bank);
+            let body = &src[start..];
+            let body = &body[..body.find("\n}\n").expect(bank)];
+            let mut seen: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+            for line in body.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("pub const ") else { continue };
+                let Some((name, rest)) = rest.split_once(": usize = ") else { continue };
+                let Ok(value) = rest.trim_end_matches(';').trim().parse::<u64>() else { continue };
+                if name.ends_with("_BASE") || name.ends_with("_LIMIT") || name == "TOTAL_SLOTS" {
+                    continue;
+                }
+                if let Some(other) = seen.insert(value, name) {
+                    panic!("{bank}: {other} and {name} share slot {value}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn global_assignment_survives_enclosing_group_end() {

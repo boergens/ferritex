@@ -1345,9 +1345,9 @@ impl StomachBuilder {
                 let headsep = eqtb.dimen(DimenReg::LATEX_HEADSEP);
                 let hdr_y = (voffset - headsep - Scaled::from_pt_f64(2.8))
                     .max(Scaled::from_pt_f64(20.0));
-                let sh_ti = read_toks_str(4124);
-                let sh_au = read_toks_str(4125);
-                let conf_info = read_toks_str(4120);
+                let sh_ti = read_toks_str(ferritex_core::eqtb::ToksReg::RUNNING_TITLE);
+                let sh_au = read_toks_str(ferritex_core::eqtb::ToksReg::RUNNING_AUTHOR);
+                let conf_info = read_toks_str(ferritex_core::eqtb::ToksReg::ACM_CONF);
 
                 let fit_to_width = |txt: &str, max_w: Scaled| -> (String, LayoutBox) {
                     let b = self.text_box(txt, hdr_fk, 0x0000_00ff, SourceSpan::default(), fonts);
@@ -1639,7 +1639,7 @@ impl StomachBuilder {
             // - pages 2+ (`\ps@headings`): `12pt` (`\Large`) page number + `1.5em` + italic short
             //   author (even) / short title (odd), plus `8pt` (`\small`) footer
             //   `© <pubyear> RAS, MNRAS <vol>, <pagerange>` (flush-right on even, flush-left on odd).
-            let raw_meta = read_toks_str(4126);
+            let raw_meta = read_toks_str(ferritex_core::eqtb::ToksReg::PUBYEAR);
             let mut parts = raw_meta.split('\x1f');
             let pubyr = parts.next().unwrap_or("").trim();
             let vol = parts.next().unwrap_or("000").trim();
@@ -1695,7 +1695,7 @@ impl StomachBuilder {
                 let mut hdr_elems: Vec<LayoutElement> = Vec::new();
                 if display_num % 2 == 0 {
                     blit_box(&mut hdr_elems, &pg_box, hoffset, hdr_y);
-                    let sh_au = read_toks_str(4125);
+                    let sh_au = read_toks_str(ferritex_core::eqtb::ToksReg::RUNNING_AUTHOR);
                     if !sh_au.is_empty() {
                         let au_box =
                             self.text_box(&sh_au, it_hdr, 0x0000_00ff, SourceSpan::default(), fonts);
@@ -1703,7 +1703,7 @@ impl StomachBuilder {
                     }
                 } else {
                     let pg_x = hoffset + full_tw - pg_box.width;
-                    let sh_ti = read_toks_str(4124);
+                    let sh_ti = read_toks_str(ferritex_core::eqtb::ToksReg::RUNNING_TITLE);
                     if !sh_ti.is_empty() {
                         let ti_box =
                             self.text_box(&sh_ti, it_hdr, 0x0000_00ff, SourceSpan::default(), fonts);
@@ -1798,7 +1798,7 @@ impl StomachBuilder {
                         span: SourceSpan::default(),
                     },
                 );
-                let sh_ti = read_toks_str(4124);
+                let sh_ti = read_toks_str(ferritex_core::eqtb::ToksReg::RUNNING_TITLE);
                 if !sh_ti.is_empty() {
                     let ti_box =
                         self.text_box(&sh_ti, it_fk, 0x0000_00ff, SourceSpan::default(), fonts);

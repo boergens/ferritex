@@ -9,7 +9,7 @@ use crate::vm::*;
 
 /// Engine-private count register storing the active class kind (`bits 0..=7`) and
 /// layout flags (`bits 8..=15`). Written exclusively by the VM; read by `ferritex-layout`.
-pub(in crate::vm) const LAYOUT_CLASS_REG: usize = 4238;
+pub(in crate::vm) const LAYOUT_CLASS_REG: usize = CountReg::LAYOUT_CLASS;
 pub(in crate::vm) const LAYOUT_FLAG_EXPLICIT_DATE: i32 = 1 << 8;
 pub(in crate::vm) const LAYOUT_FLAG_NONACM: i32 = 1 << 9;
 pub(in crate::vm) const LAYOUT_FLAG_REVTEX_PREPRINT: i32 = 1 << 10;
@@ -24,9 +24,9 @@ pub(in crate::vm) const LAYOUT_FLAG_ACM_JOURNAL: i32 = 1 << 18;
 pub(in crate::vm) const LAYOUT_FLAG_ACM_LARGE: i32 = 1 << 19;
 pub(in crate::vm) const LAYOUT_FLAG_SIG_ALTERNATE: i32 = 1 << 20;
 pub(in crate::vm) const LAYOUT_FLAG_AAMAS: i32 = 1 << 21;
-/// Engine-private count register (`4281`) storing `sectsty` / `titlesec` section font flags
+/// Engine-private count register (`CountReg::SECTION_STYLE`) storing `sectsty` / `titlesec` section font flags
 /// (`bits 0..=3`: sans-serif `cmssbx10` enabled for section levels `1..=4`, `bit 8`: IEEE conference/technote mode).
-pub(in crate::vm) const SECTION_STYLE_REG: usize = 4281;
+pub(in crate::vm) const SECTION_STYLE_REG: usize = CountReg::SECTION_STYLE;
 pub(in crate::vm) const SECTION_STYLE_IEEE_CONF: i32 = 1 << 8;
 
 const GEOM_STATE_MACRO: &str = "__ftx_geom_state";

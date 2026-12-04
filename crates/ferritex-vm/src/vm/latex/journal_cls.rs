@@ -16,9 +16,9 @@ pub(in crate::vm) const CLS_KIND_ACHEMSO: i32 = 26;
 
 /// Engine-private `Eqtb` token registers (`4116..4127` below `ToksReg::ALLOC_BASE = 4128`)
 /// read directly by `ferritex-layout` (`pages.rs`) for running headers and footers.
-pub(in crate::vm) const TOKS_RUNNING_TITLE: usize = 4124;
-pub(in crate::vm) const TOKS_RUNNING_AUTHOR: usize = 4125;
-pub(in crate::vm) const TOKS_PUBYEAR: usize = 4126;
+pub(in crate::vm) const TOKS_RUNNING_TITLE: usize = ToksReg::RUNNING_TITLE;
+pub(in crate::vm) const TOKS_RUNNING_AUTHOR: usize = ToksReg::RUNNING_AUTHOR;
+pub(in crate::vm) const TOKS_PUBYEAR: usize = ToksReg::PUBYEAR;
 
 impl<'a> TexVm<'a> {
     #[inline]

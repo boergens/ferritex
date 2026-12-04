@@ -2368,7 +2368,7 @@ impl<'a> TexVm<'a> {
     // =========================================================================
 
     pub(in crate::vm) fn is_revtex_class(&self) -> bool {
-        (self.eqtb.count(4238) & 0xFF) == 2
+        (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 2
     }
 
     pub(in crate::vm) fn revtex_maketitle_done(&mut self) -> bool {
@@ -2769,7 +2769,7 @@ impl<'a> TexVm<'a> {
         if is_immediate_end {
             return;
         }
-        let preprint = (self.eqtb.count(4238) & (1 << 10)) != 0
+        let preprint = (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & (1 << 10)) != 0
             || self.eqtb.count(CountReg::CLASS_PT) == 12;
         let setup_snip = if preprint {
             String::from("\\baselineskip=18pt\\parindent=12pt\\kern12pt\\ignorespaces ")
@@ -3180,7 +3180,7 @@ impl<'a> TexVm<'a> {
             return self.build_acmart_maketitle_command(span);
         }
         let class_pt = self.eqtb.count(CountReg::CLASS_PT);
-        let cls_flags = self.eqtb.count(4238);
+        let cls_flags = self.eqtb.count(super::classes::LAYOUT_CLASS_REG);
         let cls_kind = cls_flags & 0xFF;
         let is_sigalt = self.is_sig_alternate_class();
         let revtex_preprint = (cls_flags & (1 << 10)) != 0 || class_pt == 12;
@@ -3236,8 +3236,8 @@ impl<'a> TexVm<'a> {
         if cls_kind == 24 {
             if let Some(tb_sp) = self.lookup_acl_titlebox_sp() {
                 let half_pt = (((tb_sp as f64) / 65536.0) * 2.0).round().clamp(1.0, 511.0) as i32;
-                let cur = self.eqtb.count(4238) & !(0x1FF << 22);
-                self.eqtb.set_count(4238, cur | (half_pt << 22), true);
+                let cur = self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & !(0x1FF << 22);
+                self.eqtb.set_count(super::classes::LAYOUT_CLASS_REG, cur | (half_pt << 22), true);
             }
         }
 

@@ -5,7 +5,7 @@ use super::classes::LAYOUT_CLASS_REG;
 
 /// Engine-private `Eqtb` count slot storing active citation/bibliography mode and flags.
 /// Automatically snapshotted and hashed by `Checkpoint` with zero extra `TexVm` fields.
-pub(in crate::vm) const CITE_STATE_REG: usize = 4282;
+pub(in crate::vm) const CITE_STATE_REG: usize = CountReg::CITE_STATE;
 const CITE_MODE_MASK: i32 = 0x07;
 const CITE_MODE_PLAIN: i32 = 0;
 const CITE_MODE_NUMBERS: i32 = 1;

@@ -907,7 +907,7 @@ impl<'a> TexVm<'a> {
                 let _ = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
                 self.set_date_tokens(raw, span);
-                self.eqtb.set_count(4238, self.eqtb.count(4238) | 256, true);
+                self.eqtb.set_count(CountReg::LAYOUT_CLASS, self.eqtb.count(CountReg::LAYOUT_CLASS) | 256, true);
                 None
             }
             PrimId::MakeTitle => self.prim_maketitle(cs_id, span),

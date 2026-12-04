@@ -17,7 +17,7 @@ use super::journal_cls::{TOKS_RUNNING_AUTHOR, TOKS_RUNNING_TITLE};
 
 /// Reserved engine-private `Eqtb` token register (`4120`, below `ToksReg::ALLOC_BASE = 4128`)
 /// storing formatted conference info (`ConfShort, Date, Venue`) for `acmart` / `aamas` running headers.
-pub(in crate::vm) const TOKS_ACM_CONF: usize = 4120;
+pub(in crate::vm) const TOKS_ACM_CONF: usize = ToksReg::ACM_CONF;
 
 #[derive(Clone, Default)]
 struct ParsedAcmAffil {
