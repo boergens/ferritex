@@ -182,17 +182,13 @@ impl<'a> TexVm<'a> {
             self.last_ref_kind = String::from("Figure");
             format!("Figure {s}:")
         };
+        let is_acmart_main_cap = !in_subfigure && !in_algorithm && self.is_acmart_class();
         let std_12pt_main_cap = !in_subfigure
             && (self.eqtb.count(super::classes::LAYOUT_CLASS_REG) & 0xFF) == 0
             && self.eqtb.count(CountReg::STANDARD_CLASS) != 0
             && self.eqtb.count(CountReg::CLASS_PT) == 12;
-        let sz_cs_id = self.interner.intern(if std_12pt_main_cap {
-            "normalsize"
-        } else {
-            "footnotesize"
-        });
         let end_cap_id = self.interner.intern("__ferritex_endcaption");
-        let mut wrapped = Vec::with_capacity(body_toks.len() + 6);
+        let mut wrapped = Vec::with_capacity(body_toks.len() + 16);
         wrapped.push(Token {
             kind: TokenKind::Char {
                 ch: '{',
@@ -201,10 +197,21 @@ impl<'a> TexVm<'a> {
             span,
         });
         if !in_algorithm {
-            wrapped.push(Token {
-                kind: TokenKind::ControlSeq(sz_cs_id),
-                span,
-            });
+            if is_acmart_main_cap {
+                wrapped.extend(
+                    self.tokenize_tex_snippet("\\fontsize{9}{10.5}\\selectfont\\bfseries ", span),
+                );
+            } else {
+                let sz_cs_id = self.interner.intern(if std_12pt_main_cap {
+                    "normalsize"
+                } else {
+                    "footnotesize"
+                });
+                wrapped.push(Token {
+                    kind: TokenKind::ControlSeq(sz_cs_id),
+                    span,
+                });
+            }
         }
         wrapped.extend(body_toks);
         wrapped.push(Token {
@@ -253,10 +260,24 @@ impl<'a> TexVm<'a> {
             } else {
                 format!("Figure {n}: ")
             };
-            let mut seq = self.tokenize_tex_snippet(&format!("\\par\\noindent\\textbf{{{prefix}}}"), span);
-            seq.extend(body);
-            seq.extend(self.tokenize_tex_snippet("\\par", span));
-            self.push_tokens(seq);
+            let mut seq = if self.is_acmart_class() {
+                let mut s = self.tokenize_tex_snippet(
+                    &format!(
+                        "\\par{{\\noindent\\fontsize{{9}}{{10.5}}\\selectfont\\bfseries {prefix}"
+                    ),
+                    span,
+                );
+                s.extend(body);
+                s.extend(self.tokenize_tex_snippet("\\par}", span));
+                s
+            } else {
+                let mut s =
+                    self.tokenize_tex_snippet(&format!("\\par\\noindent\\textbf{{{prefix}}}"), span);
+                s.extend(body);
+                s.extend(self.tokenize_tex_snippet("\\par", span));
+                s
+            };
+            self.push_tokens(core::mem::take(&mut seq));
             return None;
         }
         // `\subfloat[list_cap][subcap]{body}` or `\subfigure[subcap]{body}`

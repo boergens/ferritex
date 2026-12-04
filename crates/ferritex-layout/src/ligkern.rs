@@ -57,7 +57,25 @@ pub fn lk_to_hitems(
         }
         match node {
             LkNode::Char { code, src: i } => {
-                let gm = fonts.glyph(font, code);
+                let mut gm = fonts.glyph(font, code);
+                if code == b'|' {
+                    // `acmart` / `aamas` load `T1` (`LinLibertine*` / `LinBiolinum*`), where `|` is
+                    // `/bar` (`0.205em..0.22em`), matching `ferritex-pdf`'s `/bar` glyph mapping rather
+                    // than OT1's slot `0x7C` (`\textemdash`, `0.742em`).
+                    let tfm_name = fonts.slot_tfm_name(font.tfm_id);
+                    if tfm_name.starts_with("Lin") {
+                        let w_em = if tfm_name.starts_with("LinLibertineTB") {
+                            0.220
+                        } else if tfm_name.starts_with("LinBiolinum") {
+                            0.210
+                        } else {
+                            0.205
+                        };
+                        gm.width = Scaled::from_sp(((font.size_sp.sp() as f64) * w_em).round() as i32);
+                        gm.height = Scaled::from_sp(((font.size_sp.sp() as f64) * 0.687).round() as i32);
+                        gm.depth = Scaled::from_sp(((font.size_sp.sp() as f64) * 0.231).round() as i32);
+                    }
+                }
                 let (color_rgba, span) = src(i);
                 out.push(HItem::Glyph {
                     ch: code as char,

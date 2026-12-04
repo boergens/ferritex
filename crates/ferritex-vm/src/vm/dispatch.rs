@@ -887,6 +887,7 @@ impl<'a> TexVm<'a> {
             PrimId::Title => {
                 let opt = self.try_read_bracket_tokens();
                 let raw = self.read_macro_arg();
+                self.capture_acm_title(opt.as_deref(), &raw, span);
                 self.capture_science_title(opt, raw.clone(), span);
                 self.set_title_tokens(raw, span);
                 None

@@ -1026,12 +1026,23 @@ impl StomachBuilder {
                         && !prefix.starts_with("Table ")
                         && !prefix.starts_with("TABLE ")
                         && !is_subcap);
+                let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
                 let above_pt = if is_algo {
                     3.0
                 } else if is_subcap {
                     if self.carryover.has_boxes_on_page { 4.0 } else { 1.0 }
                 } else if self.carryover.has_boxes_on_page {
-                    if cls_kind == 3 { 5.0 } else { 10.0 }
+                    if cls_kind == 3 {
+                        if (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) != 0 {
+                            5.0
+                        } else if prefix.starts_with("Table ") {
+                            2.5
+                        } else {
+                            9.0
+                        }
+                    } else {
+                        10.0
+                    }
                 } else {
                     2.0
                 };
@@ -1104,9 +1115,7 @@ impl StomachBuilder {
                         && self.subfig_stack.is_empty();
                     let (cap_pt, _) = if is_algo || std_12pt_cap {
                         latex_size_pt(class_pt, LatexSize::Normal)
-                    } else if cls_kind == 3
-                        && (cls_flags & (LAYOUT_FLAG_SIG_ALTERNATE | LAYOUT_FLAG_ACM_LARGE)) != 0
-                    {
+                    } else if cls_kind == 3 && !is_subcap {
                         (9.0, 10.5)
                     } else {
                         latex_size_pt(class_pt, LatexSize::Footnote)
@@ -1136,8 +1145,17 @@ impl StomachBuilder {
                         }
                     }
                     self.flush_char_run(fonts);
+                    let post_prefix_fk = if cls_kind == 3
+                        && (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0
+                        && !is_subcap
+                        && !is_algo
+                    {
+                        bold_fk
+                    } else {
+                        rm_fk
+                    };
                     self.hlist.push(HItem::Glue {
-                        spec: fonts.space_glue(rm_fk),
+                        spec: fonts.space_glue(post_prefix_fk),
                         span,
                     });
                 }

@@ -898,12 +898,22 @@ impl StomachBuilder {
         };
 
         let in_float = !self.float_stack.is_empty();
+        let has_h_rules = bd_m.iter().any(|r| {
+            matches!(
+                r,
+                LocalTableRow::Measured(
+                    MeasuredTableRow::Rule { .. } | MeasuredTableRow::PartialRules { .. }
+                )
+            )
+        });
         let outer_glue = if has_section_marks {
             Scaled::from_pt_f64(5.0)
         } else if in_float {
             Scaled::from_pt_f64(3.0)
-        } else {
+        } else if has_h_rules {
             Scaled::from_pt_f64(1.0)
+        } else {
+            Scaled::ZERO
         };
         if outer_glue > Scaled::ZERO {
             self.push_vertical_glue(GlueSpec::fixed(outer_glue), true, span);
@@ -1745,7 +1755,7 @@ impl StomachBuilder {
             return LayoutBox {
                 width: wrap_w,
                 height: strut_h,
-                depth: strut_d + extra_vspace,
+                depth: strut_d.max(extra_vspace),
                 elements: Vec::new(),
                 span,
             };

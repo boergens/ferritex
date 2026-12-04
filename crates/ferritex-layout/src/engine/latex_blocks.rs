@@ -12,7 +12,7 @@ const CONF_FLAG_PREPRINT: i32 = 1 << 20;
 const CONF_FLAG_LOCATA_HDR: i32 = 1 << 21;
 
 impl StomachBuilder {
-    fn find_named_or_styled_font(
+    pub(in crate::engine) fn find_named_or_styled_font(
         fonts: &FontSystem,
         candidates: &[&str],
         fallback_style: FontStyle,
@@ -1050,25 +1050,41 @@ impl StomachBuilder {
         span: SourceSpan,
     ) {
         self.flush_paragraph(eqtb, fonts, hyphen);
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = cls_flags & 0xFF;
+        let is_acmart_list = cls_kind == 3 && (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0;
         let std_12pt = eqtb.count(CountReg::STANDARD_CLASS) != 0
-            && (eqtb.count(LAYOUT_CLASS_REG) & 0xFF) == 0
+            && cls_kind == 0
             && eqtb.count(CountReg::CLASS_PT) == 12;
         if marker == "\x00endlist" {
             self.carryover.left_margin_extra = indent;
             self.carryover.suppress_next_indent = false;
-            let post_pt = if indent.sp() == 0 && std_12pt { 10.0 } else { 6.0 };
-            self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(post_pt)), true, span);
+            if is_acmart_list {
+                self.push_vertical_glue(
+                    GlueSpec::new(
+                        Scaled::from_pt_f64(2.1),
+                        Scaled::from_pt_f64(2.1),
+                        Scaled::ZERO,
+                    ),
+                    true,
+                    span,
+                );
+            } else {
+                let post_pt = if indent.sp() == 0 && std_12pt { 10.0 } else { 6.0 };
+                self.push_vertical_glue(GlueSpec::fixed(Scaled::from_pt_f64(post_pt)), true, span);
+            }
             self.try_ship_pages(eqtb, fonts, false);
             return;
         }
         let is_bib_item = dest.as_deref().is_some_and(|d| d.starts_with("cite:"));
-        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
         // Measured from pdflatex: REVTeX (`cls_kind == 2`), IEEEtran (`cls_kind == 1`), ACM /
         // `sig-alternate` (`cls_kind == 3`), and `mn2e` (`cls_kind == 10`) use `\itemsep = 0pt`
-        // in `thebibliography`; `elsarticle`/`iopart` use `1pt`; `NeurIPS`/`arxiv.sty`/`ICML`
-        // already contribute `\parskip = 5.5pt..6pt` per item; `ACL` (`\@normalsize` in
-        // `acl2016.sty`) uses `~8.5pt` (`itemsep + parsep`); `INTERSPEECH`/`spconf` use `2.5pt`;
-        // 12pt standard article lists use `10pt` `\topsep` and `8pt` `\itemsep + \parsep`.
+        // in `thebibliography`; `acmart` / `aamas` also use `\topsep = 2.1pt plus 2.1pt` and
+        // `\itemsep = \parsep = 0pt` in `itemize`/`enumerate`/`description`; `elsarticle`/`iopart`
+        // use `1pt`; `NeurIPS`/`arxiv.sty`/`ICML` already contribute `\parskip = 5.5pt..6pt` per
+        // item; `ACL` (`\@normalsize` in `acl2016.sty`) uses `~8.5pt` (`itemsep + parsep`);
+        // `INTERSPEECH`/`spconf` use `2.5pt`; 12pt standard article lists use `10pt` `\topsep` and
+        // `8pt` `\itemsep + \parsep`.
         let bib_glue_opt = if is_bib_item {
             match cls_kind {
                 1 | 2 | 3 | 10 => None,
@@ -1089,6 +1105,20 @@ impl StomachBuilder {
                     Scaled::from_pt_f64(1.0),
                 )),
                 _ => Some(GlueSpec::fixed(Scaled::from_pt_f64(3.0))),
+            }
+        } else if is_acmart_list {
+            let hsize_chk = eqtb.dimen(DimenReg::HSIZE);
+            let avail_chk =
+                (hsize_chk - self.carryover.right_margin_extra).max(Scaled::from_pt_f64(72.0));
+            let target_left = indent.min((avail_chk - Scaled::from_pt_f64(36.0)).max(Scaled::ZERO));
+            if self.carryover.left_margin_extra < target_left {
+                Some(GlueSpec::new(
+                    Scaled::from_pt_f64(2.1),
+                    Scaled::from_pt_f64(2.1),
+                    Scaled::ZERO,
+                ))
+            } else {
+                None
             }
         } else if std_12pt {
             let pt = if self.carryover.left_margin_extra.sp() == 0 {
@@ -4196,7 +4226,7 @@ impl StomachBuilder {
         let is_sigconf = !is_sigalt && (cls_flags & LAYOUT_FLAG_ACM_SIGCONF) != 0;
 
         if !self.carryover.has_boxes_on_page {
-            if !self.in_spanning_header {
+            if !self.in_spanning_header && !is_journal {
                 let top = eqtb.skip(SkipReg::TOPSKIP).width;
                 self.push_vertical_glue(GlueSpec::fixed(top), false, span);
             }
@@ -4280,9 +4310,8 @@ impl StomachBuilder {
 
         if is_journal {
             // `acmlarge` / `acmsmall` / `manuscript` (`\@mktitle@i` + `\@mkauthors@i`):
-            // flush-left bold sans-serif title (`14.4pt/17pt` or `12pt/15pt`), `10pt` skip,
-            // flush-left wrapped author+affiliation rows, `10pt` post-author skip.
-            self.push_vertical_glue(GlueSpec::fixed(pt(4.0)), false, span);
+            // flush-left bold sans-serif title (`14.4pt/17pt` or `12pt/15pt`), `16pt` skip,
+            // flush-left wrapped author+affiliation rows (`14pt` baselineskip), `9pt` post-author skip.
             let (t_pt, t_bls) = if !is_large && class_pt == 9 {
                 (12.0, 15.0)
             } else {
@@ -4311,7 +4340,7 @@ impl StomachBuilder {
             let (body_pt, row_bls) = if !is_large && class_pt == 9 {
                 (9.0, 13.0)
             } else {
-                (10.0, 13.5)
+                (10.0, 14.0)
             };
             let row_fk = FontKey::styled(FontStyle::Roman, pt(body_pt));
             let mut emitted_any = false;
@@ -4320,9 +4349,10 @@ impl StomachBuilder {
                     if row.items.is_empty() {
                         continue;
                     }
-                    let g = if !emitted_any { pt(11.0) } else { pt(2.5) };
-                    emitted_any = true;
-                    self.push_vertical_glue(GlueSpec::fixed(g), false, span);
+                    if !emitted_any {
+                        self.push_vertical_glue(GlueSpec::fixed(pt(16.0)), false, span);
+                        emitted_any = true;
+                    }
                     self.typeset_rich_standalone_block(
                         &row.items,
                         row_fk,
@@ -4337,7 +4367,7 @@ impl StomachBuilder {
                     );
                 }
             }
-            self.push_vertical_glue(GlueSpec::fixed(pt(11.0)), false, span);
+            self.push_vertical_glue(GlueSpec::fixed(pt(9.0)), false, span);
             return;
         }
 
@@ -4603,7 +4633,7 @@ pub(in crate::engine) fn class_float_seps(cls_kind: i32, class_pt: i32) -> (Glue
     };
     match cls_kind {
         1 => (g(10.2, 2.4, 2.4), g(18.6, 2.4, 4.8), g(10.2, 2.4, 2.4)),
-        3 => (g(7.0, 3.0, 2.0), g(9.0, 4.0, 3.0), g(7.0, 3.0, 2.0)),
+        3 => (g(12.0, 6.0, 4.0), g(15.0, 8.0, 5.0), g(12.0, 6.0, 4.0)),
         CONF_CLS_NEURIPS | CONF_CLS_ARXIV_STY => {
             (g(10.0, 2.0, 2.0), g(14.0, 2.0, 4.0), g(10.0, 2.0, 2.0))
         }

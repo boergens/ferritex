@@ -548,7 +548,9 @@ fn can_relocate_pages(
         return false;
     }
     let cls_kind = cls_raw & 0xFF;
-    if matches!(cls_kind, 1 | 2 | 8 | 10 | 12) {
+    if matches!(cls_kind, 1 | 2 | 8 | 10 | 12)
+        || (cls_kind == 3 && (cls_raw & LAYOUT_FLAG_SIG_ALTERNATE) == 0)
+    {
         return false;
     }
     let nonacm = (cls_raw & 512) != 0;

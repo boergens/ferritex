@@ -36,6 +36,29 @@ impl StomachBuilder {
             .max(Scaled::from_pt_int(72))
     }
 
+    #[inline]
+    fn effective_float_seps(eqtb: &Eqtb, spanning: bool) -> (GlueSpec, GlueSpec, GlueSpec) {
+        let cls_flags = eqtb.count(LAYOUT_CLASS_REG);
+        let cls_kind = cls_flags & 0xFF;
+        if cls_kind == 3 && (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0 {
+            if spanning {
+                (
+                    eqtb.skip(SkipReg::LATEX_DBLFLOATSEP),
+                    eqtb.skip(SkipReg::LATEX_DBLTEXTFLOATSEP),
+                    eqtb.skip(SkipReg::LATEX_INTEXTSEP),
+                )
+            } else {
+                (
+                    eqtb.skip(SkipReg::LATEX_FLOATSEP),
+                    eqtb.skip(SkipReg::LATEX_TEXTFLOATSEP),
+                    eqtb.skip(SkipReg::LATEX_INTEXTSEP),
+                )
+            }
+        } else {
+            class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT))
+        }
+    }
+
     pub(in crate::engine) fn enqueue_or_place_float(
         &mut self,
         spec_str: &str,
@@ -53,7 +76,7 @@ impl StomachBuilder {
             3 => (0.97, 0.97),
             _ => (0.70, 0.72),
         };
-        let (floatsep, textfloatsep, intextsep) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let (floatsep, textfloatsep, intextsep) = Self::effective_float_seps(eqtb, spanning);
         let bang = spec_str.contains('!');
         let placement = if spec_str.contains('H') || spec_str.contains('h') {
             FloatPlacement::Here
@@ -349,7 +372,8 @@ impl StomachBuilder {
             3 => (0.97, 0.97),
             _ => (0.70, 0.72),
         };
-        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let (floatsep, textfloatsep, _) = Self::effective_float_seps(eqtb, false);
+        let (dbl_floatsep, dbl_textfloatsep, _) = Self::effective_float_seps(eqtb, true);
 
         if self.carryover.active_column == 0 && !self.carryover.pending_spanning_floats.is_empty() {
             let vsize = eqtb.dimen(DimenReg::VSIZE);
@@ -370,7 +394,7 @@ impl StomachBuilder {
                     break;
                 }
                 let eff_max_h = if front.bang { bang_span_h } else { norm_span_h };
-                let sep = if count > 0 { floatsep.width } else { Scaled::ZERO };
+                let sep = if count > 0 { dbl_floatsep.width } else { Scaled::ZERO };
                 if self.carryover.top_spanning_height + batch_h + sep + front.natural_height <= eff_max_h
                     || (self.carryover.top_spanning_height.sp() == 0
                         && count == 0
@@ -379,11 +403,11 @@ impl StomachBuilder {
                     let fl = self.carryover.pending_spanning_floats.remove(0);
                     if count > 0 {
                         batch.push(VItem::Glue {
-                            spec: floatsep,
+                            spec: dbl_floatsep,
                             discardable: false,
                             span: SourceSpan::default(),
                         });
-                        batch_h += floatsep.width;
+                        batch_h += dbl_floatsep.width;
                     }
                     batch_h += fl.natural_height;
                     batch.extend(fl.vitems);
@@ -394,7 +418,7 @@ impl StomachBuilder {
             }
             if !batch.is_empty() {
                 batch.push(VItem::Glue {
-                    spec: textfloatsep,
+                    spec: dbl_textfloatsep,
                     discardable: false,
                     span: SourceSpan::default(),
                 });
@@ -621,8 +645,7 @@ impl StomachBuilder {
         eqtb: &mut Eqtb,
         fonts: &FontSystem,
     ) {
-        let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let (floatsep, textfloatsep, _) = Self::effective_float_seps(eqtb, false);
         self.carryover.col_top_float_height = Scaled::ZERO;
         self.carryover.col_top_float_items_len = 0;
         // Attach any `[b]` bottom floats destined for this column
@@ -841,7 +864,7 @@ impl StomachBuilder {
     ) {
         let is_twocol = eqtb.count(CountReg::COLUMN_COUNT) >= 2;
         let cls_kind = eqtb.count(LAYOUT_CLASS_REG) & 0xFF;
-        let (floatsep, textfloatsep, _) = class_float_seps(cls_kind, eqtb.count(CountReg::CLASS_PT));
+        let (floatsep, textfloatsep, _) = Self::effective_float_seps(eqtb, false);
         let fpsep_w = if cls_kind == 1 {
             Scaled::from_pt_f64(9.0)
         } else {
@@ -1194,7 +1217,233 @@ impl StomachBuilder {
             }
             s
         };
-        if (cls_kind == 3 && nonacm) || ieee_conf_empty {
+        let is_acm_acmart = cls_kind == 3 && (cls_flags & LAYOUT_FLAG_SIG_ALTERNATE) == 0;
+        let is_acm_journal = is_acm_acmart && (cls_flags & LAYOUT_FLAG_ACM_JOURNAL) != 0;
+        if is_acm_acmart {
+            // `acmart` / `aamas`: pages 2+ render an `8pt` Biolinum sans-serif running header:
+            // - `acmlarge` / `acmsmall` (`is_acm_journal`): even `<page>  •  <ShortAuthors>` left,
+            //   odd `<ShortTitle>  •  <page>` right, and NO bottom center page number!
+            // - `sigconf` / `aamas` / `sigplan`: even `ConfInfo` left + `ShortAuthors` right,
+            //   odd `ShortTitle` left + `ConfInfo` right; bottom page number only if `!nonacm`.
+            if display_num >= 2 {
+                let hdr_fk = Self::find_named_or_styled_font(
+                    fonts,
+                    &["LinBiolinumT-tlf-ot1", "cmss8", "cmss10"],
+                    FontStyle::Roman,
+                    Scaled::from_pt_f64(8.0),
+                );
+                let headsep = eqtb.dimen(DimenReg::LATEX_HEADSEP);
+                let hdr_y = (voffset - headsep - Scaled::from_pt_f64(2.8))
+                    .max(Scaled::from_pt_f64(20.0));
+                let sh_ti = read_toks_str(4124);
+                let sh_au = read_toks_str(4125);
+                let conf_info = read_toks_str(4120);
+
+                let fit_to_width = |txt: &str, max_w: Scaled| -> (String, LayoutBox) {
+                    let b = self.text_box(txt, hdr_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+                    if b.width <= max_w || max_w <= Scaled::from_pt_f64(24.0) {
+                        return (txt.to_string(), b);
+                    }
+                    let mut words: Vec<&str> = txt.split_whitespace().collect();
+                    while words.len() > 1 {
+                        words.pop();
+                        let cand = format!("{}...", words.join(" "));
+                        let cb =
+                            self.text_box(&cand, hdr_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+                        if cb.width <= max_w {
+                            return (cand, cb);
+                        }
+                    }
+                    (txt.to_string(), b)
+                };
+
+                if is_acm_journal {
+                    let quad = Scaled::from_pt_f64(8.0);
+                    let bullet_fk = FontKey::styled(FontStyle::MathSymbol, Scaled::from_pt_f64(6.5));
+                    let bul_gm = fonts.glyph(bullet_fk, 0x0f);
+                    let bul_w = bul_gm.width;
+                    let pg_box =
+                        self.text_box(&pg_str, hdr_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+
+                    if display_num % 2 == 0 {
+                        let mut cur_x = hoffset;
+                        let mut ins_i = 0usize;
+                        if !nonacm {
+                            elements.insert(
+                                ins_i,
+                                LayoutElement::GlyphRun {
+                                    x: cur_x,
+                                    baseline_y: hdr_y,
+                                    text: pg_str.clone(),
+                                    font: hdr_fk,
+                                    width: pg_box.width,
+                                    color_rgba: 0x0000_00ff,
+                                    span: SourceSpan::default(),
+                                },
+                            );
+                            ins_i += 1;
+                            cur_x += pg_box.width;
+                            if !sh_au.is_empty() {
+                                cur_x += quad;
+                                elements.insert(
+                                    ins_i,
+                                    LayoutElement::GlyphRun {
+                                        x: cur_x,
+                                        baseline_y: hdr_y,
+                                        text: String::from("\u{2022}"),
+                                        font: bullet_fk,
+                                        width: bul_w,
+                                        color_rgba: 0x0000_00ff,
+                                        span: SourceSpan::default(),
+                                    },
+                                );
+                                ins_i += 1;
+                                cur_x += bul_w + quad;
+                            }
+                        }
+                        if !sh_au.is_empty() {
+                            let max_au_w = (hoffset + full_tw - cur_x).max(Scaled::from_pt_f64(40.0));
+                            let (au_txt, au_box) = fit_to_width(&sh_au, max_au_w);
+                            elements.insert(
+                                ins_i,
+                                LayoutElement::GlyphRun {
+                                    x: cur_x,
+                                    baseline_y: hdr_y,
+                                    text: au_txt,
+                                    font: hdr_fk,
+                                    width: au_box.width,
+                                    color_rgba: 0x0000_00ff,
+                                    span: SourceSpan::default(),
+                                },
+                            );
+                        }
+                    } else {
+                        let right_edge = hoffset + full_tw;
+                        let mut ins_i = 0usize;
+                        let mut left_limit_x = right_edge;
+                        if !nonacm {
+                            let pg_x = right_edge - pg_box.width;
+                            elements.insert(
+                                ins_i,
+                                LayoutElement::GlyphRun {
+                                    x: pg_x,
+                                    baseline_y: hdr_y,
+                                    text: pg_str.clone(),
+                                    font: hdr_fk,
+                                    width: pg_box.width,
+                                    color_rgba: 0x0000_00ff,
+                                    span: SourceSpan::default(),
+                                },
+                            );
+                            ins_i += 1;
+                            left_limit_x = pg_x;
+                            if !sh_ti.is_empty() {
+                                let bul_x = pg_x - quad - bul_w;
+                                elements.insert(
+                                    ins_i,
+                                    LayoutElement::GlyphRun {
+                                        x: bul_x,
+                                        baseline_y: hdr_y,
+                                        text: String::from("\u{2022}"),
+                                        font: bullet_fk,
+                                        width: bul_w,
+                                        color_rgba: 0x0000_00ff,
+                                        span: SourceSpan::default(),
+                                    },
+                                );
+                                ins_i += 1;
+                                left_limit_x = bul_x - quad;
+                            }
+                        }
+                        if !sh_ti.is_empty() {
+                            let max_ti_w = (left_limit_x - hoffset).max(Scaled::from_pt_f64(40.0));
+                            let (ti_txt, ti_box) = fit_to_width(&sh_ti, max_ti_w);
+                            let ti_x = (left_limit_x - ti_box.width).max(hoffset);
+                            elements.insert(
+                                ins_i,
+                                LayoutElement::GlyphRun {
+                                    x: ti_x,
+                                    baseline_y: hdr_y,
+                                    text: ti_txt,
+                                    font: hdr_fk,
+                                    width: ti_box.width,
+                                    color_rgba: 0x0000_00ff,
+                                    span: SourceSpan::default(),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    let (left_raw, right_raw) = if display_num % 2 == 0 {
+                        (conf_info.as_str(), sh_au.as_str())
+                    } else {
+                        (sh_ti.as_str(), conf_info.as_str())
+                    };
+                    let mut ins_i = 0usize;
+                    let mut right_w = Scaled::ZERO;
+                    if !right_raw.is_empty() {
+                        let (r_txt, r_box) = fit_to_width(right_raw, full_tw);
+                        right_w = r_box.width;
+                        let r_x = (hoffset + full_tw - r_box.width).max(hoffset);
+                        elements.insert(
+                            ins_i,
+                            LayoutElement::GlyphRun {
+                                x: r_x,
+                                baseline_y: hdr_y,
+                                text: r_txt,
+                                font: hdr_fk,
+                                width: r_box.width,
+                                color_rgba: 0x0000_00ff,
+                                span: SourceSpan::default(),
+                            },
+                        );
+                        ins_i += 1;
+                    }
+                    if !left_raw.is_empty() {
+                        let max_left_w = if right_w.sp() > 0 {
+                            (full_tw - right_w - Scaled::from_pt_f64(14.0))
+                                .max(Scaled::from_pt_f64(48.0))
+                        } else {
+                            full_tw
+                        };
+                        let (l_txt, l_box) = fit_to_width(left_raw, max_left_w);
+                        if right_w.sp() == 0
+                            || hoffset + l_box.width + Scaled::from_pt_f64(6.0)
+                                <= hoffset + full_tw - right_w
+                        {
+                            elements.insert(
+                                ins_i,
+                                LayoutElement::GlyphRun {
+                                    x: hoffset,
+                                    baseline_y: hdr_y,
+                                    text: l_txt,
+                                    font: hdr_fk,
+                                    width: l_box.width,
+                                    color_rgba: 0x0000_00ff,
+                                    span: SourceSpan::default(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if !nonacm && !is_acm_journal {
+                let fn_fk = FontKey::styled(FontStyle::Roman, Scaled::from_pt_f64(8.0));
+                let pg_box =
+                    self.text_box(&pg_str, fn_fk, 0x0000_00ff, SourceSpan::default(), fonts);
+                let footer_x = hoffset + Scaled::from_sp((full_tw.sp() - pg_box.width.sp()) / 2);
+                let footer_y = voffset + vsize + Scaled::from_pt_int(24);
+                elements.push(LayoutElement::GlyphRun {
+                    x: footer_x,
+                    baseline_y: footer_y,
+                    text: pg_str,
+                    font: fn_fk,
+                    width: pg_box.width,
+                    color_rgba: 0x0000_00ff,
+                    span: SourceSpan::default(),
+                });
+            }
+        } else if (cls_kind == 3 && nonacm) || ieee_conf_empty {
             // acmart [nonacm] and IEEEtran [conference] / ieeeconf (\pagestyle{empty}): no page number.
         } else if cls_kind == 2 && display_num == 1 {
             // revtex4-2 page 1 (\thispagestyle{titlepage}): no page number.

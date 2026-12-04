@@ -489,3 +489,226 @@ W. A. Woods. 1973. Progress in natural language understanding.
         assert_eq!(a.content_hash, b.content_hash);
     }
 }
+
+#[test]
+fn acmart_sigconf_bold_9pt_captions_running_headers_float_skips_and_incremental_parity() {
+    let vfs = MemoryVfs::new();
+    let make_doc = |adj: &str| {
+        format!(
+            r#"\documentclass[sigconf]{{acmart}}
+\acmConference[AAMAS'20]{{Proc.\ of the 19th International Conference on Autonomous Agents and Multiagent Systems}}{{May 2020}}{{Auckland, New Zealand}}
+\title[Crowd-Steer Navigation]{{Realtime {adj} Collision-Free Robot Navigation in Dense Crowds}}
+\author{{Jing Liang}}
+\affiliation{{\institution{{University of Maryland}}}}
+\author{{Utsav Patel}}
+\affiliation{{\institution{{University of Maryland}}}}
+\author{{Adarsh Jagan Sathyamoorthy}}
+\affiliation{{\institution{{University of Maryland}}}}
+\author{{Dinesh Manocha}}
+\affiliation{{\institution{{University of Maryland}}}}
+\begin{{document}}
+\maketitle
+\begin{{abstract}}
+We present a {adj} multi-sensor navigation algorithm for dense dynamic environments.
+\end{{abstract}}
+\section{{Introduction}}
+\begin{{figure}}[t]
+\centering
+\rule{{180pt}}{{45pt}}
+\caption{{System architecture overview showing lidar fusion and policy network.}}
+\label{{fig:arch}}
+\end{{figure}}
+First body paragraph below the top-placed figure verifying clean post-float vertical separation in column one.
+\begin{{table}}[h]
+\caption{{Quantitative navigation benchmark results.}}
+\begin{{tabular}}{{ll}}
+Method & Success \\
+Ours & 98.4\% \\
+\end{{tabular}}
+\end{{table}}
+\clearpage
+Second page content exercising even-page running headers in ACM sigconf style.
+\clearpage
+Third page content exercising odd-page running headers in ACM sigconf style.
+\end{{document}}
+"#
+        )
+    };
+
+    let v1 = make_doc("Adaptive");
+    let v2 = make_doc("Resilient");
+    let mut engine = IncrementalEngine::new(&vfs);
+    engine.job_date = ferritex_vm::JobDate::from_unix_seconds(1_796_220_300);
+    let res = engine.compile_cold(v1.as_bytes(), &vfs);
+    assert!(
+        res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        res.diagnostics
+    );
+    assert_eq!(engine.pages().len(), 3);
+
+    // 1. Entire figure & table caption text (`Figure 1:` + body, `Table 1:` + body) is `9pt` Bold!
+    let g_p1 = page_glyphs(&engine, 0);
+    for word in ["Figure", "overview", "network.", "Table", "Quantitative"] {
+        let g = g_p1
+            .iter()
+            .find(|g| g.2.contains(word))
+            .unwrap_or_else(|| panic!("missing caption word `{word}` on p.1: {g_p1:?}"));
+        assert_eq!(g.3, FontStyle::Bold, "caption word `{word}` must be Bold: {g:?}");
+        assert!(
+            (g.4.to_pt_f64() - 9.0).abs() < 0.2,
+            "caption word `{word}` must be 9pt, got {:.2}pt",
+            g.4.to_pt_f64()
+        );
+    }
+
+    // 2. Post-top-float `\textfloatsep` (`~15pt`) leaves clean breathing room before body text!
+    let g_cap_last = g_p1.iter().find(|g| g.2.contains("network.")).unwrap();
+    let g_body_first = g_p1.iter().find(|g| g.2.contains("First")).unwrap();
+    let gap_pt = (g_body_first.1 - g_cap_last.1).to_pt_f64();
+    assert!(
+        gap_pt >= 20.0,
+        "expected >=20pt baseline gap (`15pt` textfloatsep + height) below top figure caption, got {gap_pt:.2}pt"
+    );
+
+    // 3. Page 2 (even): `AAMAS'20, May 2020, Auckland, New Zealand` left, 4-author `and` list right, 8pt, no bottom folio!
+    let g_p2 = page_glyphs(&engine, 1);
+    let hdr_p2: Vec<_> = g_p2.iter().filter(|g| g.1.to_pt_f64() < 75.0).collect();
+    let hdr_p2_txt: String = hdr_p2.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+    assert!(
+        hdr_p2_txt.contains("AAMAS'20, May 2020, Auckland, New Zealand"),
+        "missing conference running header on even page 2: {hdr_p2_txt}"
+    );
+    assert!(
+        hdr_p2_txt.contains("Jing Liang, Utsav Patel, Adarsh Jagan Sathyamoorthy, and Dinesh Manocha"),
+        "missing formatted 4-author running header on even page 2: {hdr_p2_txt}"
+    );
+    assert!(hdr_p2.iter().all(|g| (g.4.to_pt_f64() - 8.0).abs() < 0.2));
+    assert!(
+        g_p2.iter().all(|g| g.1.to_pt_f64() < 735.0),
+        "sigconf must not emit bottom page numbers: {g_p2:?}"
+    );
+
+    // 4. Page 3 (odd): short title `Crowd-Steer Navigation` left, conference info right!
+    let g_p3 = page_glyphs(&engine, 2);
+    let hdr_p3_txt: String = g_p3
+        .iter()
+        .filter(|g| g.1.to_pt_f64() < 75.0)
+        .map(|g| g.2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        hdr_p3_txt.contains("Crowd-Steer Navigation")
+            && hdr_p3_txt.contains("AAMAS'20, May 2020, Auckland, New Zealand"),
+        "missing odd-page running header on page 3: {hdr_p3_txt}"
+    );
+
+    // 5. Incremental == cold parity!
+    let _ = engine.compile_incremental(v2.as_bytes(), &vfs);
+    let mut oracle = IncrementalEngine::new(&vfs);
+    oracle.job_date = ferritex_vm::JobDate::from_unix_seconds(1_796_220_300);
+    oracle.compile_cold(v2.as_bytes(), &vfs);
+    assert_eq!(engine.pages().len(), oracle.pages().len());
+    for (a, b) in engine.pages().iter().zip(oracle.pages().iter()) {
+        assert_eq!(a.content_hash, b.content_hash);
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn acmart_acmlarge_running_headers_fancyhdr_bar_width_and_parallel_parity() {
+    let vfs = ferritex_vfs::native::NativeVfs::new(".");
+    let mut body = String::new();
+    for sec in 1..=14 {
+        body.push_str(&format!(
+            "\\section{{Canto Analysis {sec}}}\n\
+             Nel|mez|zo|del|cam|min|di|no|stra|vi|ta --- mi|ri|tro|vai|per|u|na|sel|va|o|scu|ra.\n\n\
+             \\begin{{center}}\n\
+             \\begin{{tabular}}{{p{{6cm}}p{{5cm}}}}\n\
+             Nel mezzo del cammin di nostra vita & Nel|mez|zo \\\n\
+             mi ritrovai per una selva oscura, & mi|ri|tro|vai \\\\\\smallskip\n\
+             & \\emph{{Inferno}} I, {sec} \\\n\
+             \\end{{tabular}}\n\
+             \\end{{center}}\n\n"
+        ));
+    }
+    let src = format!(
+        r#"\documentclass[acmlarge]{{acmart}}
+\usepackage{{fancyhdr}}
+\title[Syllabification of the Divine Comedy]{{Syllabification of the Divine Comedy: Operationalizing Dante's Metric}}
+\author{{Andrea Asperti}}
+\affiliation{{\institution{{University of Bologna}}\country{{Italy}}}}
+\begin{{document}}
+\begin{{abstract}}
+Computational analysis of hendecasyllabic verse structure in Dante's Commedia.
+\end{{abstract}}
+\maketitle
+{body}
+\end{{document}}
+"#
+    );
+
+    let mut ser = IncrementalEngine::new(&vfs);
+    ser.job_date = ferritex_vm::JobDate::from_unix_seconds(1_796_220_300);
+    let upd_ser = ser.compile_cold_serial(src.as_bytes(), &vfs);
+    // `fancyhdr` must NOT emit an unsupported-package warning under `acmart`!
+    assert!(
+        upd_ser.diagnostics.is_empty(),
+        "expected 0 warnings/errors on acmlarge + fancyhdr, got {:?}",
+        upd_ser.diagnostics
+    );
+    assert!(ser.pages().len() >= 3);
+
+    // 1. T1 `|` width check on Page 1: `Nel|mez|zo|del|cam|min|di|no|stra|vi|ta` (10 pipes) must stay narrow
+    //    (far narrower than `10 * 7.4pt = 74pt` OT1 em-dash inflation), while `---` still ligatures to `\u{2014}`!
+    let g_p1 = page_glyphs(&ser, 0);
+    let p1_txt: String = g_p1.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+    assert!(
+        p1_txt.contains('\u{2014}'),
+        "`---` must still ligature to em-dash in LinLibertine: {p1_txt}"
+    );
+    let g_emdash = g_p1.iter().find(|g| g.2.contains('\u{2014}')).unwrap();
+    let g_nel = g_p1.iter().find(|g| g.2.starts_with("Nel|mez")).unwrap();
+    let span_to_emdash_pt = (g_emdash.0 - g_nel.0).to_pt_f64();
+    assert!(
+        span_to_emdash_pt < 185.0,
+        "T1 `|` in LinLibertine must use ~2.05pt `/bar` width (not 7.4pt emdash), span was {span_to_emdash_pt:.1}pt"
+    );
+
+    // 2. Page 2 (even): `<page>  •  Andrea Asperti` at top-left (`y ≈ 80pt`), NO bottom footer page number!
+    let g_p2 = page_glyphs(&ser, 1);
+    let hdr_p2: Vec<_> = g_p2.iter().filter(|g| g.1.to_pt_f64() < 90.0).collect();
+    let hdr_p2_txt: String = hdr_p2.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+    assert!(
+        hdr_p2_txt.contains('2')
+            && hdr_p2_txt.contains('\u{2022}')
+            && hdr_p2_txt.contains("Andrea Asperti"),
+        "expected `2 • Andrea Asperti` top-left header on even page 2, got {hdr_p2_txt}"
+    );
+    assert!(hdr_p2[0].0.to_pt_f64() < 90.0, "even acmlarge header must start at left margin");
+    assert!(
+        g_p2.iter().all(|g| g.1.to_pt_f64() < 670.0),
+        "acmlarge must suppress bottom center page numbers: {g_p2:?}"
+    );
+
+    // 3. Page 3 (odd): `Syllabification of the Divine Comedy  •  3` at top-right (`y ≈ 80pt`)!
+    let g_p3 = page_glyphs(&ser, 2);
+    let hdr_p3: Vec<_> = g_p3.iter().filter(|g| g.1.to_pt_f64() < 90.0).collect();
+    let hdr_p3_txt: String = hdr_p3.iter().map(|g| g.2).collect::<Vec<_>>().join(" ");
+    assert!(
+        hdr_p3_txt.contains("Syllabification of the Divine Comedy")
+            && hdr_p3_txt.contains('\u{2022}')
+            && hdr_p3_txt.contains('3'),
+        "expected `ShortTitle • 3` top-right header on odd page 3, got {hdr_p3_txt}"
+    );
+    assert!(hdr_p3[0].0.to_pt_f64() > 250.0, "odd acmlarge header must be right-aligned");
+
+    // 4. Parallel Pass-2 == Serial compilation determinism!
+    let mut par = IncrementalEngine::new(&vfs);
+    par.job_date = ferritex_vm::JobDate::from_unix_seconds(1_796_220_300);
+    let _ = par.compile_cold_with_parallel(src.as_bytes(), &vfs, true);
+    assert_eq!(par.pages().len(), ser.pages().len());
+    for (a, b) in par.pages().iter().zip(ser.pages().iter()) {
+        assert_eq!(a.content_hash, b.content_hash);
+    }
+}

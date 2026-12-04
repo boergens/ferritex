@@ -100,6 +100,7 @@ impl<'a> TexVm<'a> {
                 && !Self::is_emulated_package(single_pkg)
                 && !Self::is_emulated_package(base_pkg)
                 && !Self::is_emulated_package(&pkg_lower)
+                && !(pkg_lower == "fancyhdr" && self.is_acm_or_sigalt_class())
             {
                 if self.try_load_local_package(
                     single_pkg,

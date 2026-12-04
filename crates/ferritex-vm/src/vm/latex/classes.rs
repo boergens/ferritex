@@ -2066,9 +2066,6 @@ impl<'a> TexVm<'a> {
             }
         }
         self.eqtb.set_count(LAYOUT_CLASS_REG, flags, true);
-        if prof.cls_kind == 3 {
-            self.init_acm_class_state(&opts, span);
-        }
         self.eqtb
             .set_count(CountReg::STANDARD_CLASS, i32::from(prof.standard), true);
 
@@ -2090,6 +2087,9 @@ impl<'a> TexVm<'a> {
         self.eqtb
             .set_count(CountReg::COLUMN_COUNT, if twocol { 2 } else { 1 }, true);
         self.apply_latex_class_lengths();
+        if prof.cls_kind == 3 {
+            self.init_acm_class_state(&opts, span);
+        }
 
         let mut norm_fsize = self.eqtb.font().size_sp;
         let norm_bls: Scaled;

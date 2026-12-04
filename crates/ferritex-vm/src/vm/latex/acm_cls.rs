@@ -6,11 +6,18 @@
 //! incremental, and parallel Pass-2 checkpoints stay bit-for-bit identical without adding fields
 //! to `TexVm`.
 
+use std::sync::Arc;
+
 use crate::vm::*;
 use super::classes::{
     LAYOUT_CLASS_REG, LAYOUT_FLAG_AAMAS, LAYOUT_FLAG_ACM_JOURNAL, LAYOUT_FLAG_ACM_LARGE,
     LAYOUT_FLAG_ACM_SIGCONF, LAYOUT_FLAG_SIG_ALTERNATE,
 };
+use super::journal_cls::{TOKS_RUNNING_AUTHOR, TOKS_RUNNING_TITLE};
+
+/// Reserved engine-private `Eqtb` token register (`4120`, below `ToksReg::ALLOC_BASE = 4128`)
+/// storing formatted conference info (`ConfShort, Date, Venue`) for `acmart` / `aamas` running headers.
+pub(in crate::vm) const TOKS_ACM_CONF: usize = 4120;
 
 #[derive(Clone, Default)]
 struct ParsedAcmAffil {
@@ -110,8 +117,35 @@ impl<'a> TexVm<'a> {
             "__ftx_acm_conf_venue",
             "__ftx_acm_printacmref",
             "__ftx_acm_printccs",
+            "__ftx_acm_short_title",
         ] {
             self.set_internal_str(key, "", span);
+        }
+        self.eqtb.set_toks(TOKS_ACM_CONF, None, true);
+        self.eqtb.set_toks(TOKS_RUNNING_TITLE, None, true);
+        self.eqtb.set_toks(TOKS_RUNNING_AUTHOR, None, true);
+        if self.is_acmart_class() {
+            let g = |w: f64, st: f64, sh: f64| {
+                GlueSpec::new(
+                    Scaled::from_pt_f64(w),
+                    Scaled::from_pt_f64(st),
+                    Scaled::from_pt_f64(sh),
+                )
+            };
+            let fs = g(12.0, 6.0, 4.0);
+            let tfs = g(15.0, 8.0, 5.0);
+            self.eqtb.set_skip(SkipReg::LATEX_FLOATSEP, fs, true);
+            self.eqtb.set_skip(SkipReg::LATEX_TEXTFLOATSEP, tfs, true);
+            self.eqtb.set_skip(SkipReg::LATEX_INTEXTSEP, fs, true);
+            self.eqtb.set_skip(SkipReg::LATEX_DBLFLOATSEP, fs, true);
+            self.eqtb.set_skip(SkipReg::LATEX_DBLTEXTFLOATSEP, tfs, true);
+            self.eqtb.set_skip(
+                SkipReg::LATEX_ABOVECAPTIONSKIP,
+                GlueSpec::fixed(Scaled::from_pt_f64(12.0)),
+                true,
+            );
+            self.eqtb
+                .set_skip(SkipReg::LATEX_BELOWCAPTIONSKIP, GlueSpec::ZERO, true);
         }
         self.set_internal_toks("__ftx_acm_subtitle_toks", Vec::new());
         self.set_internal_toks("__ftx_acm_keywords_toks", Vec::new());
@@ -274,6 +308,80 @@ impl<'a> TexVm<'a> {
     pub(in crate::vm) fn reset_acm_maketitle_flag(&mut self, span: SourceSpan) {
         if self.is_acm_or_sigalt_class() {
             self.set_internal_str("__ftx_acm_maketitle_done", "0", span);
+        }
+    }
+
+    fn set_acm_hdr_toks(&mut self, reg: usize, s: &str, span: SourceSpan) {
+        let collapsed: String = s
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("---", "\u{2014}")
+            .replace("--", "\u{2013}");
+        if collapsed.is_empty() {
+            self.eqtb.set_toks(reg, None, true);
+        } else {
+            let toks = Self::str_to_other_tokens(&collapsed, span);
+            self.eqtb.set_toks(reg, Some(Arc::new(toks)), true);
+        }
+    }
+
+    pub(in crate::vm) fn capture_acm_title(
+        &mut self,
+        opt: Option<&[Token]>,
+        raw: &[Token],
+        span: SourceSpan,
+    ) {
+        if !self.is_acmart_class() || self.in_local_pkg_or_cls() {
+            return;
+        }
+        let short_s = opt
+            .map(|t| self.preview_tokens_without_thanks(t))
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let full = self.preview_tokens_without_thanks(raw);
+                full.split_whitespace().collect::<Vec<_>>().join(" ")
+            });
+        self.set_internal_str("__ftx_acm_short_title", &short_s, span);
+        self.set_acm_hdr_toks(TOKS_RUNNING_TITLE, &short_s, span);
+    }
+
+    fn sync_acm_conf_hdr_toks(&mut self, span: SourceSpan) {
+        let explicit_nonacm = self
+            .get_internal_str("__ftx_acm_explicit_nonacm")
+            .is_some_and(|v| v == "1");
+        if explicit_nonacm || !self.is_acmart_class() {
+            self.eqtb.set_toks(TOKS_ACM_CONF, None, true);
+            return;
+        }
+        let cs = self
+            .get_internal_str("__ftx_acm_conf_short")
+            .unwrap_or_default();
+        let cd = self
+            .get_internal_str("__ftx_acm_conf_date")
+            .unwrap_or_default();
+        let cv = self
+            .get_internal_str("__ftx_acm_conf_venue")
+            .unwrap_or_default();
+        let joined = [cs.trim(), cd.trim(), cv.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.set_acm_hdr_toks(TOKS_ACM_CONF, &joined, span);
+    }
+
+    fn format_acm_short_authors(names: &[String]) -> String {
+        match names.len() {
+            0 => String::new(),
+            1 => names[0].clone(),
+            2 => format!("{} and {}", names[0], names[1]),
+            3 | 4 => {
+                let head = names[..names.len() - 1].join(", ");
+                format!("{head}, and {}", names[names.len() - 1])
+            }
+            _ => format!("{} et al.", names[0]),
         }
     }
 
@@ -612,6 +720,7 @@ impl<'a> TexVm<'a> {
                 self.set_internal_str("__ftx_acm_conf_short", n.trim(), span);
                 self.set_internal_str("__ftx_acm_conf_name", n.trim(), span);
                 self.set_internal_str("__ftx_acm_conf_date", dv.trim(), span);
+                self.sync_acm_conf_hdr_toks(span);
                 true
             }
             "acmConference" => {
@@ -631,6 +740,7 @@ impl<'a> TexVm<'a> {
                 self.set_internal_str("__ftx_acm_conf_name", cname.trim(), span);
                 self.set_internal_str("__ftx_acm_conf_date", cdate.trim(), span);
                 self.set_internal_str("__ftx_acm_conf_venue", cvenue.trim(), span);
+                self.sync_acm_conf_hdr_toks(span);
                 true
             }
             "setcopyright" => {
@@ -1206,7 +1316,7 @@ impl<'a> TexVm<'a> {
                 .position(|d| d.tfm_name == "LinBiolinumT-tlf-ot1" || d.tfm_name == "cmss10")
                 .map(|i| i as u16);
             let body_pt: f64 = if is_large || class_pt >= 10 { 10.0 } else { 9.0 };
-            let au_pt: f64 = if is_large { 12.0 } else { 10.95 };
+            let au_pt: f64 = if is_large { 11.2 } else { 10.4 };
             let au_scale = ((au_pt / body_pt) * 1000.0).round() as u16;
             let au_style = match sans_slot {
                 Some(slot) => RichStyleKind::Ts1(slot),
@@ -1733,6 +1843,44 @@ impl<'a> TexVm<'a> {
             self.author_text = flat_author.clone();
             self.set_internal_str("__ftx_author_sync", &flat_author, span);
         }
+
+        // Populate running header token registers (`4124` short title, `4125` short authors, `4120` conf info)
+        let explicit_short_ti = self
+            .eval_macro_plain_if_defined("shorttitle")
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty());
+        let saved_short_ti = self
+            .get_internal_str("__ftx_acm_short_title")
+            .filter(|s| !s.trim().is_empty());
+        let eff_short_title = explicit_short_ti
+            .or(saved_short_ti)
+            .unwrap_or_else(|| {
+                self.title_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+        self.set_acm_hdr_toks(TOKS_RUNNING_TITLE, &eff_short_title, span);
+
+        let eff_short_authors = if anonymous {
+            String::from("Anon.")
+        } else {
+            self.eval_macro_plain_if_defined("shortauthors")
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !plain_author_names.is_empty() {
+                        Self::format_acm_short_authors(&plain_author_names)
+                    } else {
+                        self.author_text
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                })
+        };
+        self.set_acm_hdr_toks(TOKS_RUNNING_AUTHOR, &eff_short_authors, span);
+        self.sync_acm_conf_hdr_toks(span);
 
         StomachCommand::MakeTitle {
             title: self.title_text.clone(),
